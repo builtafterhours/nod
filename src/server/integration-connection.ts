@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { IntegrationProvider } from '../ports/integrations.ts';
-import { normalizedEmail } from './email-code.ts';
+import { normalizedEmail } from './email-address.ts';
 
 export class IntegrationError extends Error {
   constructor(
@@ -54,10 +54,10 @@ export async function verifyIntegrationCompletion(options: {
     options.ownerId,
     pending.verifyOwner || query.pendingAccountId ? { verifyOwner: true } : undefined,
   );
-  if (!remote.active || remote.service !== pending.service)
-    throw new IntegrationError('App sign-in is incomplete. Connect again.', 409);
   if (query.pendingAccountId && query.pendingAccountId !== query.accountId)
     options.verifiedAccount?.(query.accountId);
+  if (!remote.active || remote.service !== pending.service)
+    throw new IntegrationError('App sign-in is incomplete. Connect again.', 409);
   if (
     (pending.originalEmail !== undefined &&
       (!pending.originalEmail ||

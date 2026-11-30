@@ -69,6 +69,12 @@ export const skillName = z
   .max(64);
 export const skillDescription = line(skillDescriptionChars);
 export const skillBody = lines(skillChars);
+const skillVersionSchema = z.object({
+  version: z.number().int().positive(),
+  description: skillDescription,
+  body: skillBody,
+  updated: timestamp,
+});
 const skillSchema = z.object({
   name: skillName,
   description: skillDescription,
@@ -78,6 +84,11 @@ const skillSchema = z.object({
   used: timestamp.optional(),
   edited: timestamp.optional(),
   turn: z.uuid().optional(),
+  overlayFor: skillName.optional(),
+  version: z.number().int().positive().optional(),
+  history: z.array(skillVersionSchema).max(5).optional(),
+  failures: z.number().int().nonnegative().optional(),
+  stale: z.boolean().optional(),
 });
 
 export const factSchema = z
@@ -164,7 +175,7 @@ const bySlug = (a: Entry, b: Entry) => a.slug.localeCompare(b.slug);
 export const locate = (tree: Tree, target: string) =>
   tree.entries.find((entry) => pathOf(entry) === target);
 export const fold = (value: string) =>
-  value.normalize('NFD').replace(/\p{M}/gu, '').replace(/\s+/g, ' ').toLowerCase();
+  value.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').toLowerCase();
 export const foldQuote = (value: string) =>
   fold(value.replace(/[“”«»„‟]/g, '"').replace(/[‘’‚‛‹›]/g, "'"));
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
@@ -173,9 +184,10 @@ const tokens = (value: string) =>
   [...segmenter.segment(fold(value))].filter((part) => part.isWordLike).map((part) => part.segment);
 const words = (value: string) =>
   tokens(value).filter((word) => word.length > 1 || /\p{N}/u.test(word) || cjk.test(word));
+export const sameKey = (value: string) => tokens(value).join(' ');
 export const same = (a: string, b: string) => {
-  const left = tokens(a).join(' ');
-  return !!left && left === tokens(b).join(' ');
+  const left = sameKey(a);
+  return !!left && left === sameKey(b);
 };
 
 const abstractOf = (entry: Entry) => entry.abstract ?? entry.text;
@@ -307,7 +319,31 @@ export function render(tree: Tree) {
   return bytes;
 }
 
-export function fits(tree: Tree) {
+export function fits(tree: Tree, { preserveArchive = false }: { preserveArchive?: boolean } = {}) {
+  if (preserveArchive) {
+    const bytes = new TextEncoder().encode(
+      JSON.stringify(
+        {
+          version: 2,
+          enabled: tree.enabled,
+          sensitive: tree.sensitive,
+          reflected: tree.reflected,
+          generation: tree.generation,
+          retries: tree.retries,
+          entries: tree.entries.toSorted(
+            (a, b) => areas.indexOf(a.area) - areas.indexOf(b.area) || bySlug(a, b),
+          ),
+          archive: tree.archive,
+          ...(tree.skills.length
+            ? { skills: tree.skills.toSorted((a, b) => a.name.localeCompare(b.name)) }
+            : {}),
+        },
+        null,
+        1,
+      ),
+    );
+    return bytes.length <= maxBytes;
+  }
   try {
     render(tree);
     return true;
@@ -441,6 +477,10 @@ export function view(
         updated: skill.updated,
         edited: skill.edited ?? null,
         task: task(skill.turn),
+        ...(skill.overlayFor ? { overlayFor: skill.overlayFor } : {}),
+        ...(skill.version ? { version: skill.version } : {}),
+        ...(skill.stale ? { stale: true } : {}),
+        ...(skill.history?.length ? { history: skill.history } : {}),
       })),
   };
 }

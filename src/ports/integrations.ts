@@ -11,6 +11,7 @@ export interface IntegrationConnectionBrowser {
       origin: string,
       native?: { returnPath: string },
     ) => Promise<string>,
+    app?: string,
   ): Promise<string>;
   owns(url: string): boolean;
   remote(url: string): string | undefined;
@@ -28,7 +29,6 @@ export type ConnectedApp = Pick<
   | 'supportsTriggers'
   | 'triggersEnabled'
   | 'triggerStatus'
-  | 'browserState'
   | 'checkedAt'
 > & { access: Array<'api' | 'http' | 'mcp' | 'browser' | 'cli'> };
 export interface IntegrationFile {
@@ -261,20 +261,6 @@ export interface IntegrationBackoff {
   status: number;
   code?: IntegrationConnectionError['code'];
 }
-export interface VerificationEmailQuery {
-  recipient: string;
-  senderDomain: string;
-  after: number;
-  before: number;
-}
-export interface VerificationEmail {
-  id: string;
-  receivedAt: number;
-  sender: string;
-  recipients: string[];
-  authenticatedDomain: string;
-  text: string;
-}
 export interface SentEmail {
   from: string;
   to: string[];
@@ -323,7 +309,7 @@ export interface IntegrationProvider {
     ownerId: string,
     url: string,
     signal?: AbortSignal,
-  ): Promise<{ pairingConfirmed: boolean }>;
+  ): Promise<{ pairingConfirmed: boolean; failed?: true }>;
   createSession(
     ownerId: string,
     accounts: Partial<Record<IntegrationService, string | string[]>>,
@@ -348,11 +334,6 @@ export interface IntegrationProvider {
     authConfigId?: string;
   }>;
   deleteAccount(id: string, ownerId?: string): Promise<void>;
-  verificationEmails?(
-    accountId: string,
-    query: VerificationEmailQuery,
-    signal: AbortSignal,
-  ): Promise<VerificationEmail[] | undefined>;
   sentEmails?(accountId: string, signal: AbortSignal): Promise<SentEmail[]>;
   inboxSnippets?(accountId: string, signal: AbortSignal): Promise<InboxSnippet[]>;
   inboxThreads?(accountId: string, signal: AbortSignal): Promise<InboxThread[]>;

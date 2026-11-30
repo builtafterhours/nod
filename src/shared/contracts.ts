@@ -17,7 +17,7 @@ export type AgentReactionResult =
   | { status: 'updated' | 'unchanged' }
   | {
       status: 'skipped';
-      reason: 'cooldown' | 'already_reacted' | 'unavailable' | 'unsupported' | 'delivery_failed';
+      reason: 'already_reacted' | 'unavailable' | 'unsupported' | 'delivery_failed';
     };
 export interface Message {
   id: string;
@@ -38,9 +38,17 @@ export interface Message {
   answerChoices?: AnswerChoices;
   answerChoicesPending?: boolean;
   choiceAnswer?: { choiceIds: string[]; text?: string };
+  interaction?: {
+    id: string;
+    status: 'open' | 'selected' | 'fulfilled' | 'superseded' | 'expired' | 'cancelled';
+    selectedOptionIds?: string[];
+    validUntil?: string;
+  };
   approval?: MessageApproval;
   cardAnswer?: true;
-  work?: { kind: 'task' | 'schedule'; id: string; title: string };
+  cardChoice?: true;
+  retryable?: boolean;
+  work?: { kind: 'task' | 'schedule'; id: string; title: string; turnId?: string };
 }
 export type ApprovalState = 'pending' | 'working' | 'done' | 'declined' | 'expired' | 'uncertain';
 export interface MessageApproval {
@@ -48,11 +56,13 @@ export interface MessageApproval {
   state: ApprovalState;
   failure?: string;
   title: string;
+  decline?: string;
   app: string;
   slug: string;
   fields?: Array<{ label: string; value: string }>;
   body?: string;
   bodyCut?: true;
+  cardQuestion?: string;
 }
 export interface SubmitMessageResponse {
   threadId: string;
@@ -66,7 +76,7 @@ export interface SubmitMessageResponse {
 export interface VerificationRequest {
   id: string;
   turnId: string;
-  kind: 'otp' | 'payment';
+  kind: 'payment';
 }
 export interface Turn {
   id: string;
@@ -189,35 +199,6 @@ export interface VaultImportResult {
   authenticatorKeys: number;
 }
 
-export interface VaultSession {
-  kind: 'session';
-  id: string;
-  label: string;
-  origin: string;
-  url: string;
-  state: 'pending' | 'saved' | 'needs_sign_in' | 'disconnecting';
-  checkedAt?: string;
-}
-export interface CredentialRequest {
-  id: string;
-  turnId: string;
-  origin: string;
-  label: string;
-  kind: 'identifier' | 'password' | 'otp' | 'method';
-  methods?: { id: string; label: string }[];
-  fields?: { kind: 'identifier' | 'password' | 'otp'; selector: string; label: string }[];
-  status: 'pending' | 'entering' | 'uncertain' | 'filled' | 'expired';
-  notEntered?: boolean;
-  savedEntries?: (VaultLoginEntry & { username: string })[];
-  username?: string;
-  passwordManager?: { name: string; account?: string };
-}
-export interface PasswordManagerLogin {
-  id: string;
-  title: string;
-  username: string;
-  website: string;
-}
 export interface Connection {
   canReconnect?: boolean;
   canRename?: boolean;
@@ -240,7 +221,6 @@ export interface Connection {
   description?: string;
   supportsTriggers?: boolean;
   accessPaths?: Array<{ id: string; kind: 'http' | 'mcp' | 'browser' | 'cli'; endpoint: string }>;
-  browserState?: 'pending' | 'saved' | 'needs_sign_in' | 'disconnecting';
   checkedAt?: string;
   browserUrl?: string;
 }
@@ -282,14 +262,19 @@ export interface AppState {
   messages: Message[];
   turns: Turn[];
   activity?: Activity[];
+  phoneOffer?: PhoneOffer;
   configuration: Configuration;
+}
+export interface PhoneOffer {
+  turnId?: string;
+  channels: Extract<ChannelProvider, 'telegram' | 'whatsapp'>[];
 }
 export interface MessageHistoryPage {
   messages: Message[];
   hasMore: boolean;
 }
 export interface CurrentBrowser {
-  threadId: string;
+  browserId: string;
   title: string;
   status: string;
   lastActivityAt: string;
@@ -371,6 +356,7 @@ export interface Schedule {
   nextRun: string | null;
   lastRun: ScheduleRun | null;
   activeRun: {
+    runId: string;
     turnId: string;
     status: 'queued' | 'running' | 'waiting';
     questionMessageId: string | null;
@@ -399,6 +385,7 @@ export interface ScheduleRun {
   messageId: string | null;
   messagePreview: string | null;
   messageText: string | null;
+  attachmentMessageId: string | null;
   costUsd?: number | null;
 }
 export interface ScheduleHistory {
@@ -446,14 +433,12 @@ export interface ChannelSetupSummary {
   accountName?: string;
   accountHandle?: string;
   mode?: 'polling' | 'webhook' | 'linked' | 'socket';
-  linkMode?: 'bot' | 'self-chat';
   connectionState?: ChannelLinkStatus['state'];
   webhookStatus?: 'registered' | 'manual_setup' | 'registration_pending';
   webhookUrl?: string;
   pairedUser?: string;
   pairedUsername?: string;
   allowedUserId?: string;
-  pairingCandidate?: { id: string; name: string; username?: string };
   pairingExpiresAt?: string;
 }
 export interface PaymentRequest {

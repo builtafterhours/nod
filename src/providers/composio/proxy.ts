@@ -15,6 +15,7 @@ import {
   type IntegrationFile,
   type IntegrationConnectionBrowser,
 } from '../../ports/integrations.ts';
+import { defaultConnectionService } from '../../shared/integrations.ts';
 import type { CredentialKeyStore } from '../../ports/key-store.ts';
 import type { IntegrationIdentityCheckpoint } from '../../ports/integration-identity.ts';
 import { loadIntegrationIdentity } from './identity.ts';
@@ -47,7 +48,7 @@ export function createComposioProxy(options: {
   url?: string;
   request?: typeof fetch;
 }) {
-  const endpoint = new URL(options.url || 'https://composio.n8n.cloud');
+  const endpoint = new URL(options.url || defaultConnectionService);
   if (
     (endpoint.protocol !== 'https:' &&
       !(
@@ -187,10 +188,15 @@ export function createComposioProxy(options: {
     disableVersionCheck: true,
     fileUploadDirs: false,
   });
+  const verbs = ['get', 'post', 'patch', 'put', 'delete'] as const;
   function signedClient<TClient extends ComposioClient>(raw: TClient): TClient {
     const derive = raw.withOptions.bind(raw);
     raw.withOptions = (value) => signedClient(derive({ ...value, maxRetries: 0 }));
-    raw.request = <T>(value: Parameters<ComposioClient['request']>[0]) => {
+    const send = <T>(
+      verb: (typeof verbs)[number],
+      path: string,
+      value: Parameters<ComposioClient['post']>[1] = {},
+    ) => {
       const signal = value.signal;
       const controller = new AbortController();
       const abort = () => controller.abort(new APIUserAbortError());
@@ -238,7 +244,7 @@ export function createComposioProxy(options: {
                     signal: AbortSignal.any([input.signal, controller.signal]),
                   }),
               },
-            }).request<T>({ ...value, signal: controller.signal, maxRetries: 0 });
+            })[verb]<T>(path, { ...value, signal: controller.signal, maxRetries: 0 });
             resolve(operation.asResponse());
           } catch (error) {
             reject(error);
@@ -266,6 +272,7 @@ export function createComposioProxy(options: {
         }
       });
     };
+    for (const verb of verbs) raw[verb] = (path, value) => send(verb, path, value);
     return raw;
   }
   signedClient(client.getClient());
@@ -290,6 +297,7 @@ export function createComposioProxy(options: {
           signal.throwIfAborted();
           return undefined;
         });
+      refused({ status: response.status, error: refusal });
       throw new IntegrationConnectionError(
         connectionReason(response.status, false, false) ?? 'unavailable',
         'link',
@@ -426,11 +434,15 @@ export function createComposioProxy(options: {
       )
         throw new Error('The integration connection link is invalid.');
       return z
-        .object({ pairingConfirmed: z.boolean() })
+        .object({ pairingConfirmed: z.boolean(), failed: z.literal(true).optional() })
         .strict()
         .parse(await rpc('/v2/connect/status', { ticket }, { signal, timeout: 5_000 }));
     },
-    async authorize(toolkit: string, callbackUrl: string, reconnectAccountId?: string) {
+    async authorize(
+      toolkit: string,
+      callbackUrl: string,
+      { reconnectAccountId, app }: { reconnectAccountId?: string; app?: string } = {},
+    ) {
       const callback = new URL(callbackUrl);
       const transactionId = stateSchema.parse(callback.searchParams.get('state'));
       const host =
@@ -511,6 +523,7 @@ export function createComposioProxy(options: {
             throw new Error('The app sign-in address could not be verified.');
           return redirect.href;
         },
+        app,
       );
       return { accountId: `${pendingPrefix}${transactionId}`, url, verificationSecret: challenge };
     },

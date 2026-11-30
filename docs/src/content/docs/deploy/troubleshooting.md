@@ -71,7 +71,7 @@ The Flatpak uses `xdg-desktop-portal` for Trash. Check that your desktop's porta
 
 ### Linux does not find an app update
 
-Nod's update checks are off on Linux. Download and install the next bundle with the [Linux install procedure](/get-started/install-desktop/#linux). The published bundles have no Nod update repository, so `flatpak update` alone does not update Nod.
+On Linux, a Flatpak installed from a Nod repository updates itself once such a repository is published; none is yet. Once published, the portal checks about every 30 minutes, and **Check for Updates…** cannot force an earlier check. If Nod says your desktop does not let it update itself, allow it in your privacy settings or run `flatpak permission-reset io.n8n.Nod`; if the refusal says the release added permissions, install it with `flatpak install --user --reinstall io.n8n.Nod//stable`. A Flatpak installed from a bundle file has no repository, so download and install the next bundle with the [Linux install procedure](/get-started/install-desktop/#linux). `flatpak update` alone does not fetch a new Nod bundle. An RPM install never updates itself: Nod shows a notice, or a dialog with **Copy command**, that says to run `sudo dnf upgrade nod`, which needs a `dnf` package repository; none is published yet, so the command currently finds nothing.
 
 ### macOS blocks the first launch
 
@@ -109,17 +109,39 @@ On Mac and Linux, Nod records new first setups and marks them complete after the
 
 An interrupted Mac setup from an older version can lack that record. If retry still fails, keep its files and [report a bug with the startup log](#report-a-bug-with-a-diagnostic-report).
 
-If the background service does not respond within two minutes, the startup log records the elapsed wait and the last health check failure. It also records whether the service reported its port. An unexpected service exit has a separate log entry.
+The background service reports each startup step, and the startup log records each step with the time since the service started. Loading its code can take up to ten minutes on a slow or busy computer. Each later step can take two minutes. If a step takes longer, Nod stops waiting, and the log records the elapsed wait, the last health check failure, the last startup step and whether the service reported its port. An unexpected service exit has a separate log entry.
+
+On Windows, an unfinished import is replaced on the next attempt. Nod removes its registration and imports the computer into a new, empty disk folder. This avoids a location conflict with an older disk or another WSL registration. A failed setup keeps its verified download, so **Try again** does not download it again.
+
+Before another import, Nod removes a partial disk only from a generated folder named in its valid unfinished-import record. Older and unknown folders are kept.
+
+Startup repairs the private computer instead of stopping:
+
+- If the workspace or browser stops right after it starts, Nod deletes its container images and loads them again from the runtime files. It does this once per start. Your data stays.
+- If WSL no longer lists a completed computer, Nod registers its saved disk again. Your data stays.
+- If that disk is gone or WSL can't open it, Nod sets up a new computer and leaves the old disk where it was.
+- If the saved configuration is missing, damaged or invalid while WSL still lists the computer, Nod can't open it. It removes that computer, which deletes its workspace files, and sets up a new one. Conversations and settings stay in your database, unless its data had not moved out of that computer yet.
+- If WSL lists the computer but still reports it as installing or uninstalling, its disk is unfinished. Nod removes it, which deletes its workspace files, and sets up a new one.
+
+If setup needs more disk space, select a folder on another drive or free space. A different folder on the same drive still needs space for both the setup files and the private computer. Nod keeps a verified download for the next attempt.
 
 On a Mac, setup keeps runtime files that passed their checks, even if a later download fails. **Try again** checks and reuses those files. It does not remove a verified image while the private computer loads it.
 
-On Windows, database errors show whether PostgreSQL stopped, reached a memory limit, or failed its TCP check inside WSL. If PostgreSQL answers inside WSL, the error names the Windows connection that failed. Open **Technical details** to read the original error, its code, its stack, and available native command output. These details also appear in the startup log. Saved secrets are removed.
+Database errors name the step that failed: reading its saved settings (`NOD_DATABASE_STATE_INVALID`), finding free disk space (`NOD_DATABASE_STORAGE_FULL`), creating the database (`NOD_DATABASE_SETUP_FAILED`), starting it (`NOD_DATABASE_START_FAILED`), connecting to it (`NOD_DATABASE_CONNECTION_FAILED`), or moving data out of the private computer (`NOD_DATABASE_MOVE_FAILED`). A failed move changes nothing; select **Try again** or open Nod again to retry it. Before a move, Nod checks for free disk space of about twice the data's size plus 256 MB and reports `NOD_DATABASE_STORAGE_FULL` when there isn't enough. Open **Details** to read the original error, its code, its stack, the last lines of the database log and available native command output. These details also appear in the startup log. Saved secrets are removed.
 
-On a Mac, **Technical details** and the startup log also show the cause of a runtime download failure. This includes a connection error inside `fetch failed` or a damaged archive error. Select **Try again** after you restore the connection. If Nod can keep the saved part, an interrupted download resumes. Otherwise it starts again.
+During use, Nod waits up to 30 seconds for each query reply after it gets a database connection. The wait for a connection has a separate timeout. If the connection stops returning data, Nod closes it and reports the failure. Nod does not repeat the failed work. After the connection is restored, a new request can use a new connection. Check the result of an action before you ask Nod to do it again.
 
-Quit Nod and open it again. If the error continues, restart Windows. Keep your app data. WSL setup errors also include the original Windows error.
+**Details** and the startup log also show the cause of a runtime download failure, such as a connection error or a damaged archive. Downloads use the same network settings as the app window, including your system proxy. Select **Try again** after you restore the connection. If Nod can keep the saved part, an interrupted download resumes. Otherwise it starts again.
+
+Choose **Turn Off Nod** in the tray and open Nod again. If the error continues, restart Windows. Keep your app data. WSL setup errors also include the original Windows error.
 
 To start over, select **Remove all data…** in the **Nod** menu. Nod deletes your profile and private computer, then restarts and opens setup. See [Remove Nod](/get-started/install-desktop/#remove-nod) for what it keeps.
+
+On Windows, removal stops if WSL cannot list or remove the private computer. Nod keeps the profile so you can restore WSL and retry.
+
+### Windows setup says Nod needs more free disk space
+
+Setup needs room for the private computer's disk and for the files it downloads and unpacks. If your system drive is too full for the private computer during first setup, select **Choose folder** and pick a folder on another drive. Nod keeps the private computer there and tries again. The download and unpacked files still use the system drive, so if the same message returns, free space there and select **Try again**. Your profile, keys and settings stay where they are. **Remove all data…** removes the private computer from that folder too.
 
 ### Windows keeps offering the same update
 
@@ -127,11 +149,15 @@ Nod versions before 0.7.0 on Windows can't install their own updates. Quit Nod f
 
 ### Windows says WSL is missing
 
-Select **Install WSL** in Nod, approve the administrator request, restart the PC and open Nod again. A device policy can block WSL installation.
+Nod needs WSL 2 only for its workspace and browser. Chat, apps, memory and schedules work without it. Nod says it could not start WSL 2 when WSL is missing, when Windows has not turned on its virtual machine feature, or when WSL needs an update. The message ends with the error from Windows, in your language.
 
-### PostgreSQL fails after a Mac VM kernel update
+When WSL is missing, Nod starts installing it once after setup. Approve the administrator request, then restart the PC. If you declined or the install failed, select **Install WSL** in Nod's notice. This installs or updates WSL and turns on the features it needs. A device policy can block WSL installation. If the Windows error says virtualization is turned off, turn it on in your PC's firmware settings first.
 
-Ubuntu kernels `7.0.0-42` and `7.0.0-43` can block signals inside containers. The PostgreSQL user-switch process then waits forever, and Nod reports `NOD_DATABASE_CONNECTION_FAILED`.
+A recognized WSL location conflict, access error, or import error keeps its specific cause. These errors do not offer **Install WSL**.
+
+### Moving data fails after a Mac VM kernel update
+
+Ubuntu kernels `7.0.0-42` and `7.0.0-43` can block signals inside containers. When Nod starts the old PostgreSQL inside the private computer to move your data, its user-switch process then waits forever, and Nod reports `NOD_DATABASE_MOVE_FAILED`.
 
 Install a Nod build with the container profile repair, then quit and reopen Nod. The repair keeps AppArmor active and preserves the database volume. It also prevents further automatic kernel changes and VM restarts. A restart alone does not repair the old profile. Do not delete the VM or database to fix this failure.
 
@@ -145,7 +171,9 @@ Return to **Apps** and select **Connect** again. Keep the sign-in page and any w
 
 If the connection service refuses the request, the sign-in page names its reason and HTTP status, such as `public_budget_exceeded` and `HTTP 429`. If the connection service is unavailable or reports a limit, try again later. If the problem persists, [report a bug with a diagnostic report](/deploy/troubleshooting/#report-a-bug-with-a-diagnostic-report).
 
-A sign-in link expires after 10 minutes. The diagnostic report then records the step where the sign-in stopped: opening the sign-in page, starting the sign-in, approving access in the app, or returning to Nod. A sign-in that returns after its link expired is recorded as a timeout.
+A sign-in link expires after 10 minutes. The diagnostic report then records the step where the sign-in stopped: opening the sign-in page, starting the sign-in, pairing the browser with the connection service, or signing in and approving access in the app. On a server you host, the last two are recorded as one step. A sign-in that expires while Nod is running, or returns after its link expired, is recorded once as a timeout.
+
+If you cancel in the app, or the app refuses access, the connection service marks the sign-in as failed. While Nod waits for the sign-in, it sees this within a few seconds, ends the sign-in and records it as cancelled. You can connect again at once.
 
 ### An app tool fails with HTTP 403
 
@@ -173,7 +201,7 @@ Update the server to a version with [remote app sign-in](/deploy/self-host/#conn
 
 For HTTPS, use your public origin, such as `https://nod.example.com`. For an SSH tunnel, keep the tunnel open and use its local Nod address, such as `http://localhost:4310`. App sign-in uses that same port.
 
-Start a fresh connection from **Apps**. Keep its first page open and select **Continue to sign in**. Allow popups for Nod if no sign-in window opens. A page opened before a server restart or URL change cannot complete the connection.
+Start a fresh connection from **Apps**. Keep its first page open and select **Continue to** and the app's name, such as **Continue to Gmail**. Allow popups for Nod if no sign-in window opens. A page opened before a server restart or URL change cannot complete the connection.
 
 ChatGPT model sign-in uses a separate flow. Follow its [remote callback instructions](/connect/models/#connect-a-service); you don't need to expose its callback port publicly.
 
@@ -193,7 +221,7 @@ The bot was set up with a webhook elsewhere. Remove that webhook to use local po
 
 ### A scheduled task didn't run
 
-For a local desktop assistant, scheduled tasks run only while Nod is open and your computer is awake. Closing the window keeps Nod running in the menu bar or tray, but **Quit Nod** stops it. **Open at login** is on after setup; keep it on in **Settings → General** if you rely on schedules. After a restart or power cut, Nod starts only once you sign in to your computer, and a Mac with FileVault turned on never signs in automatically. For a remote assistant, check that the server is running; closing a desktop client does not stop its schedules.
+For a local desktop assistant, scheduled tasks run only while Nod is on and your computer is awake. Closing the window or pressing `Cmd+Q` keeps Nod on in the menu bar or tray, but **Turn Off Nod** stops it. **Open at login** and **Keep this computer awake when plugged in** are on after setup; keep them on in **Settings → General** if you rely on schedules. Closing a laptop's lid still puts it to sleep. After a restart or power cut, Nod starts only once you sign in to your computer, and a Mac with FileVault turned on never signs in automatically. For a remote assistant, check that the server is running; closing a desktop client does not stop its schedules.
 
 A run that starts while the computer has no internet connection, such as right after it wakes, fails with "Nod couldn't reach Anthropic because this computer had no internet connection", naming your model provider, with the code (such as `ENOTFOUND`) beside it. The chat shows when the run was due, which runs were skipped and when Nod tried. OpenAI-compatible, Azure OpenAI and Amazon Bedrock connections keep their usual error, because their address or Region may be wrong, and so do providers that report no network code, such as Google. Nod doesn't run it again on its own; select **Run now** once you're online, or wait for the next run. To keep schedules running while your computer sleeps, [run Nod on a server](/deploy/self-host/).
 
@@ -220,9 +248,9 @@ Select **Report bug** in the chat. When something in Nod itself fails, Nod also 
 
 If the workspace crashes, use **Report bug** on the error screen before **Reload Nod** to include the captured error.
 
-In the desktop app, if Nod's background service or its window stops, Nod shows its error screen. Select **Report bug** there. A separate report form opens without restarting the failed service. The menu bar **Report bug…** entry opens the same form while startup has failed.
+In the desktop app, if Nod's background service stops after it was running, Nod restarts it by itself up to three times in 10 minutes. If it keeps stopping, or the window stops, Nod shows its error screen. Select **Report bug** there. A separate report form opens without restarting the failed service. The menu bar **Report bug…** entry opens the same form while startup has failed.
 
-Describe the failure, then select **Review**. The startup report contains only fixed startup states, error classes and codes, versions, counts and event ages. Nod omits startup prose, log text, paths, URLs, account details and message content. It keeps up to 100 technical events and 48 KB in memory. It does not read a log file or earlier disk history for the report. Unknown fields are omitted. Error codes come from structured error fields, never from a message. Your description stays exactly as you wrote it. Review the exact attachment, then select **Send report**. You can untick **Include startup report** to send only your description. Keep the form open until you send it; the startup form does not save an unsent draft.
+Describe the failure, then select **Review**. The startup report contains only fixed startup states and steps, error classes and codes, exit codes, versions, counts and event ages. Nod omits startup prose, log text, paths, URLs, account details and message content. It keeps up to 100 technical events and 48 KB in memory. It does not read a log file or earlier disk history for the report. Unknown fields are omitted. The report reads error codes only from structured fields. The Windows runtime puts WSL error codes in a separate field. The report keeps the step that failed, the exit code, and values shaped like error codes or class names, such as `ENOSPC`, `NOD_WSL_REQUIRED`, `ERROR_FILE_EXISTS` or `TimeoutError`. It drops values with spaces, lowercase text, paths or other characters. A runtime command that runs out of time is marked as a timeout. The report also reads codes from an error's cause, such as the connection error behind a failed download. If cleanup fails after a startup failure, the report keeps the startup failure's code. Your description stays exactly as you wrote it. Review the exact attachment, then select **Send report**. You can untick **Include startup report** to send only your description. Keep the form open until you send it; the startup form does not save an unsent draft.
 
 If the send result is unknown, select **Check status** while the startup form is open. An unknown or rejected result shows the collector's HTTP status when it is available. The code alone does not confirm delivery. If Nod restarts into the startup error screen, reopen **Report bug** to check the saved submission instead of sending it again. **Show startup log** still opens the local log when you need it.
 
@@ -242,22 +270,22 @@ To report a bug, use the [bug report form](https://github.com/n8n-io/nod/issues/
 
 The `nod-feedback-report-v3` JSON attachment connects the steps before a failure with the affected chat, agent work, app usage, and connections. It helps with support, debugging, and product improvement. It combines technical metadata with recent content after best-effort redaction.
 
-| Section                 | What it shows                                                                                                                                                                                          |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Runtime                 | App version, release, platform, known model provider, model family, selected model ID, reasoning effort, model routes, and the trust check mode.                                                       |
-| System                  | The time the report was prepared, time zone, operating system and its version, CPU count, memory, Node.js, Electron and database versions, runtime uptime, and whether Nod runs in a container.        |
-| Settings                | Locale, time zone, quiet hours, whether automatic preparation, local files, a notification rule or rules are set, spending limits, and each chat app's mode and link state. Rule text isn't included.  |
-| Chat                    | Recent user and assistant message text, roles, character and attachment counts, and reply metadata.                                                                                                    |
-| Turns and agent work    | Request source, channel, outcome, waiting state, queue and run duration, tool category, parent-child relationships, and whether a background check stopped at screening (its outcome shows the rest).  |
-| Model usage             | Request outcomes, duration, token counts, recorded cost and estimates, model IDs, known model categories and operations, and a 24-hour summary by model and operation.                                 |
-| Tasks and schedules     | State, progress counts, enabled state, overdue work, and recent run and failure counts.                                                                                                                |
-| Connections             | Managed app, browser, direct connection, and model connection state, plus reconnect and event-delivery health.                                                                                         |
-| Channels                | Receiving and delivery states, with a permitted failure reason.                                                                                                                                        |
-| Runtime logs            | Recent tool inputs and results, and connection activity.                                                                                                                                               |
-| Failures                | Application and background failures with error class, message, stack with source file names, status, exit code and process output. A repeated failure appears once with a count.                       |
-| Startup log             | Desktop startup, runtime preparation and update steps: versions, update check, download, install and restart results, and exit codes.                                                                  |
-| App activity and errors | Recent screen categories, API failure categories and status codes, UI errors, failed requests with the server's reason, live update disconnects, and captured app error messages and stacks.           |
-| App window              | Whether the window was online and visible, the live update connection state, the age of the last update, saved and displayed message counts, window size, locale, and clock difference to the runtime. |
+| Section                 | What it shows                                                                                                                                                                                            |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Runtime                 | App version, release, platform, known model provider, model family, selected model ID, reasoning effort, model routes, and the trust check mode.                                                         |
+| System                  | The report time, time zone, operating system, CPU count, memory, Node.js, Electron and database versions, runtime uptime, container state, and database connection counts (limit, total, idle, waiting). |
+| Settings                | Locale, time zone, quiet hours, whether automatic preparation, local files, a notification rule or rules are set, spending limits, and each chat app's mode and link state. Rule text isn't included.    |
+| Chat                    | Recent user and assistant message text, roles, character and attachment counts, and reply metadata.                                                                                                      |
+| Turns and agent work    | Request source, channel, outcome, waiting state, queue and run duration, tool category, parent-child relationships, and whether a background check stopped at screening (its outcome shows the rest).    |
+| Model usage             | Request outcomes, duration, token counts, recorded cost and estimates, model IDs, known model categories and operations, and a 24-hour summary by model and operation.                                   |
+| Tasks and schedules     | State, progress counts, enabled state, overdue work, and recent run and failure counts.                                                                                                                  |
+| Connections             | Managed app, browser, direct connection, and model connection state, plus reconnect and event-delivery health.                                                                                           |
+| Channels                | Receiving and delivery states, with a permitted failure reason.                                                                                                                                          |
+| Runtime logs            | Recent tool inputs and results, and connection activity.                                                                                                                                                 |
+| Failures                | Application and background failures with error class, message, stack with source file names, status, exit code and process output. A repeated failure appears once with a count.                         |
+| Startup log             | Desktop startup, runtime preparation and update steps: versions, update check, download, install and restart results, and exit codes.                                                                    |
+| App activity and errors | Recent screen categories, API failure categories and status codes, UI errors, failed requests with the server's reason, live update disconnects, and captured app error messages and stacks.             |
+| App window              | Whether the window was online and visible, the live update connection state, the age of the last update, saved and displayed message counts, window size, locale, and clock difference to the runtime.   |
 
 Database activity covers the latest 24 hours for your account across its conversations and background work. Each database section includes at most 200 entries, or 400 for agent execution events. Connection and schedule sections show current state. Report-local labels preserve execution relationships without exporting their original IDs. Activity uses relative ages and durations. The report carries one absolute time: when it was prepared.
 

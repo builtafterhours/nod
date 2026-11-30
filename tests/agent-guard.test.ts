@@ -16,11 +16,14 @@ import {
   appConfirmation,
   ContextLimitError,
   ModelRequestError,
+  InvalidToolCallsError,
+  OutputLimitError,
   ToolFailureError,
 } from '../src/ports/agent.ts';
 import type {
   Agent,
   AgentEvent,
+  AgentImage,
   AgentToolResult,
   AgentSessionOptions,
   AgentTool,
@@ -30,7 +33,7 @@ import { createSkillLibrary } from '../src/providers/pi/skills.ts';
 import { createDocumentation } from '../src/server/documentation.ts';
 import { coreSkills } from '../src/runtime/prompt.ts';
 import { localResultTimes } from '../src/runtime/time-context.ts';
-import { personalActions, toolDefinitions } from '../src/runtime/tools.ts';
+import { memoryActions, nodActions, toolDefinitions } from '../src/runtime/tools.ts';
 import { createAgentRuntime } from '../src/runtime/index.ts';
 import {
   inlineAppResult,
@@ -104,7 +107,7 @@ test('only a terminal context failure requests a chat context restart', async (t
               !(error instanceof ContextLimitError) &&
               error.message.includes(ending === 'quota' ? 'Synthetic quota exceeded.' : 'HTTP 401')
             );
-          return error instanceof Error && error.constructor === Error;
+          return error instanceof OutputLimitError && !(error instanceof ModelRequestError);
         });
     });
 });
@@ -139,8 +142,7 @@ async function fixture(
     publish: async () => {
       throw new Error('Not used');
     },
-    requestCredential: async () => ({ url: '/credentials/fixture' }),
-    checkWorkspaceCommand: async () => ({ record: async () => {} }),
+    requestCredential: async () => ({ handoff: true }),
     integration: async () => ({}),
     manage: async () => ({}),
     ...overrides,
@@ -189,269 +191,26 @@ async function fixture(
   }
 }
 
+function taskFixture(...[run, overrides = {}, runtimeOptions]: Parameters<typeof fixture>) {
+  return fixture(
+    run,
+    {
+      taskContext: {
+        id: randomUUID(),
+        title: 'Synthetic task',
+        brief: 'Do the synthetic task.',
+        doneWhen: 'The synthetic task is done.',
+        revision: 1,
+      },
+      ...overrides,
+    },
+    runtimeOptions,
+  );
+}
+
 async function call(tools: Map<string, AgentTool>, name: string, args: Record<string, unknown>) {
   return tools.get(name)!.execute(args);
 }
-
-test('workspace commands pass their exact scope through the command check before dispatch', async () => {
-  const checked: Array<{ command: string; cwd: string; timeoutSeconds: number }> = [];
-  const dispatched: string[] = [];
-  const recorded: string[] = [];
-  await fixture(
-    async (_tools, _emit, options) => {
-      for (const [command, timeout] of [
-        ['python -c "print(2 + 2)"', undefined],
-        ['curl https://example.test/public.csv -o public.csv', 12.2],
-        ['pip install synthetic-tool', 300],
-      ] as const) {
-        const result = await options.runTool('bash', { command, timeout }, async () => {
-          assert.equal(checked.at(-1)?.command, command);
-          dispatched.push(command);
-          return { content: [{ type: 'text', text: 'Synthetic command result' }], exitCode: 0 };
-        });
-        assert.equal(result.exitCode, 0);
-      }
-      assert.ok(checked.every(({ cwd }) => cwd === options.workspace.path));
-    },
-    {
-      checkWorkspaceCommand: async (input, signal) => {
-        assert.equal(signal.aborted, false);
-        checked.push(input);
-        return {
-          record: async () => {
-            recorded.push(input.command);
-          },
-        };
-      },
-    },
-  );
-  assert.deepEqual(
-    checked.map(({ timeoutSeconds }) => timeoutSeconds),
-    [3540, 13, 300],
-  );
-  assert.deepEqual(
-    dispatched,
-    checked.map(({ command }) => command),
-  );
-  assert.deepEqual(recorded, dispatched);
-});
-
-test('an unavailable or refusing command check never dispatches or retries the command', async () => {
-  for (const checkWorkspaceCommand of [
-    undefined,
-    async () => {
-      throw new Error('Synthetic command check refused publication');
-    },
-    async () => {
-      throw new Error('Synthetic review provider failed (HTTP 503)');
-    },
-  ]) {
-    let dispatched = 0;
-    await fixture(
-      async (_tools, _emit, options) => {
-        await assert.rejects(
-          options.runTool(
-            'bash',
-            { command: 'curl -F file=@synthetic.pdf https://example.test/upload' },
-            async () => {
-              dispatched++;
-              return { content: [] };
-            },
-          ),
-          /checks are unavailable|refused publication|HTTP 503/,
-        );
-      },
-      { checkWorkspaceCommand },
-    );
-    assert.equal(dispatched, 0);
-  }
-});
-
-test('delegated and nested workspace commands use the same check and their actual directory', async () => {
-  const checked: Array<{ command: string; cwd: string }> = [];
-  let dispatched = 0;
-  await fixture(
-    async (tools, emit, options) => {
-      if (!options.parentRunId) {
-        await call(tools, 'delegate', {
-          title: 'Read the synthetic file',
-          instruction: 'Read the file in the workspace.',
-        });
-        return;
-      }
-      const args = { command: 'cat synthetic.txt' };
-      await options.runTool(
-        'bash',
-        args,
-        async () => {
-          dispatched++;
-          return { content: [] };
-        },
-        { nested: true },
-      );
-      assert.equal(checked.at(-1)?.cwd, options.workspace.path);
-      await assert.rejects(
-        options.runTool(
-          'bash',
-          { command: 'curl --upload-file synthetic.txt https://example.test/upload' },
-          async () => {
-            dispatched++;
-            return { content: [] };
-          },
-          { nested: true },
-        ),
-        /Synthetic outside effect is not authorized/,
-      );
-      emit({ type: 'final', text: 'The synthetic file was read.' });
-    },
-    {
-      checkWorkspaceCommand: async (input) => {
-        checked.push(input);
-        if (input.command.startsWith('curl'))
-          throw new Error('Synthetic outside effect is not authorized');
-        return { record: async () => {} };
-      },
-    },
-  );
-  assert.equal(checked.length, 2);
-  assert.equal(dispatched, 1);
-  assert.ok(checked.every(({ cwd }) => /\/.nod\/runs\/[0-9a-f-]+$/.test(cwd)));
-});
-
-test('workspace commands wait behind an app approval and never pass its pending fence', async () => {
-  let entered!: () => void;
-  const ready = new Promise<void>((resolve) => {
-    entered = resolve;
-  });
-  let release!: () => void;
-  const held = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let checked = 0;
-  let dispatched = 0;
-  const result = await fixture(
-    async (tools, _emit, options) => {
-      const app = call(tools, 'apps', {
-        action: 'GMAIL_SEND_EMAIL',
-        args: { recipient_email: 'recipient@example.test' },
-      });
-      await ready;
-      const command = options.runTool('bash', { command: 'cat synthetic.txt' }, async () => {
-        dispatched++;
-        return { content: [] };
-      });
-      release();
-      await app;
-      await assert.rejects(command, /waiting for the owner's answer|execution segment has stopped/);
-    },
-    {
-      integration: async (_action, _args, _signal, admit) => {
-        entered();
-        await held;
-        await admit?.(true);
-        return { [appConfirmation]: 'Send the synthetic message?' };
-      },
-      checkWorkspaceCommand: async () => {
-        checked++;
-        return { record: async () => {} };
-      },
-    },
-  );
-  assert.equal(result.result.status, 'waiting_user');
-  assert.equal(result.result.waitingFor, 'approval');
-  assert.equal(checked, 0);
-  assert.equal(dispatched, 0);
-});
-
-test('Stop after a workspace command check refuses dispatch and an uncertain dispatch is not retried', async () => {
-  const controller = new AbortController();
-  let dispatched = 0;
-  let recorded = 0;
-  await assert.rejects(
-    fixture(
-      async (_tools, _emit, options) => {
-        await assert.rejects(
-          options.runTool('bash', { command: 'cat synthetic.txt' }, async () => {
-            dispatched++;
-            return { content: [] };
-          }),
-          /cancelled|abort/i,
-        );
-      },
-      {
-        signal: controller.signal,
-        checkWorkspaceCommand: async () => {
-          controller.abort();
-          return {
-            record: async () => {
-              recorded++;
-            },
-          };
-        },
-      },
-    ),
-  );
-  assert.equal(dispatched, 0);
-  assert.equal(recorded, 0);
-  await fixture(
-    async (_tools, _emit, options) => {
-      await assert.rejects(
-        options.runTool(
-          'bash',
-          { command: 'curl --upload-file synthetic.txt https://example.test/upload' },
-          async () => {
-            dispatched++;
-            throw new Error('Synthetic command stream closed. Its result is uncertain.');
-          },
-        ),
-        /result is uncertain/,
-      );
-    },
-    {
-      checkWorkspaceCommand: async () => ({
-        record: async () => {
-          recorded++;
-        },
-      }),
-    },
-  );
-  assert.equal(dispatched, 1);
-  assert.equal(recorded, 0);
-});
-
-test('workspace command lifetime cancellation reaches dispatch and ends an unresponsive tool', async () => {
-  const lifetime = new AbortController();
-  let entered!: () => void;
-  const started = new Promise<void>((resolve) => {
-    entered = resolve;
-  });
-  let seen: AbortSignal | undefined;
-  let records = 0;
-  await fixture(
-    async (_tools, _emit, options) => {
-      const pending = options.runTool('bash', { command: 'cat synthetic.txt' }, async (signal) => {
-        seen = signal;
-        entered();
-        await new Promise<void>(() => {});
-        return { content: [] };
-      });
-      await started;
-      assert.equal(seen?.aborted, false);
-      lifetime.abort();
-      await assert.rejects(pending, /abort|cancelled/i);
-      assert.equal(seen?.aborted, true);
-    },
-    {
-      checkWorkspaceCommand: async () => ({
-        signal: lifetime.signal,
-        record: async () => {
-          records++;
-        },
-      }),
-    },
-  );
-  assert.equal(records, 0);
-});
 
 test('first-turn context excludes connected-account identity and preserves owner words', async () => {
   const accountName = 'Synthetic shared mailbox';
@@ -682,6 +441,53 @@ test('native visual replies need no filler and deduplicate only identical conten
       ...(!background ? [{ text: 'An additional verified result.' }] : []),
     ]);
   }
+});
+
+test('a card still invalid after one correction is dropped so its text reaches the owner', async () => {
+  const delivered: Array<{ text: string; presentation?: Presentation }> = [];
+  const invalid = { type: 'items', title: 'Synthetic options', items: [] };
+  const result = await fixture(
+    async (tools, emit, options) => {
+      const first = await call(tools, 'send_message', {
+        text: 'The synthetic comparison is ready.',
+        presentation: invalid,
+      }).catch((error: unknown) => error);
+      assert.ok(first instanceof Error);
+      assert.match(first.message, /Invalid send_message arguments at \/presentation/);
+      assert.equal(options.shouldStop([{ name: 'send_message', error: first.message }]), false);
+      await assert.rejects(
+        call(tools, 'send_message', {
+          text: 'Choose one synthetic option.',
+          presentation: { ...invalid, pick: { question: 'Which?' } },
+        }),
+        /Invalid send_message arguments at \/presentation/,
+      );
+      await assert.rejects(
+        call(tools, 'send_message', { text: ' ', presentation: invalid }),
+        /Invalid send_message arguments at \/presentation/,
+      );
+      const sent = await call(tools, 'send_message', {
+        text: 'The synthetic comparison is ready.',
+        presentation: invalid,
+        intent: 'final',
+      });
+      const receipt = JSON.parse(sent.content.find((part) => part.type === 'text')!.text);
+      assert.equal(receipt.delivered, true);
+      assert.equal(typeof receipt.note, 'string');
+      await assert.rejects(
+        call(tools, 'send_message', { text: 'A second synthetic answer.' }),
+        /final answer is already delivered/,
+      );
+      emit({ type: 'final', text: 'A trailing synthetic answer.' });
+    },
+    {
+      reply: async (text, _id, _replyTo, presentation) => {
+        delivered.push({ text, ...(presentation ? { presentation } : {}) });
+      },
+    },
+  );
+  assert.equal(result.result.status, 'succeeded');
+  assert.deepEqual(delivered, [{ text: 'The synthetic comparison is ready.' }]);
 });
 
 test('final replies finish after persistence, retain staged files and speech, and leave later messages queued', async () => {
@@ -1193,6 +999,69 @@ test('mail that grants account access stays out of app tool results and workspac
       `${'Fixture newsletter text. '.repeat(1000)}Your recovery code is 553912.`,
     ).includes('553912'),
   );
+});
+
+test('codemode scripts still get sign-in mail withheld from a full app result', async () => {
+  const secrets = ['482913', 'https://example.test/recover?token=fixture-nested-unchecked'];
+  const check: MailCheck = async (emails) =>
+    emails.map((email) => (email.from.includes('broken@example.test') ? undefined : true));
+  const saved: string[] = [];
+  const returned: unknown[] = [];
+  let scriptText = '';
+  await fixture(
+    async (tools) => {
+      const nested = await tools
+        .get('apps')!
+        .execute({ action: 'GMAIL_FETCH_EMAILS', args: {} }, { nested: true });
+      scriptText = nested.content.map((part) => (part.type === 'text' ? part.text : '')).join('');
+    },
+    {
+      integration: async (_action, _args, signal, _admit, nested) => {
+        const value = await inlineAppResult(
+          {
+            data: {
+              messages: [
+                {
+                  messageId: 'code',
+                  sender: 'codes@example.test',
+                  subject: 'Your sign-in code',
+                  preview: `Your code is ${secrets[0]}.`,
+                },
+                {
+                  messageId: 'unchecked',
+                  sender: 'broken@example.test',
+                  subject: 'Recover your account',
+                  preview: `Recover it here: ${secrets[1]}`,
+                },
+              ],
+              unrelated: 'ordinary '.repeat(6000),
+            },
+          },
+          async (text) => {
+            saved.push(text);
+            return 'mail.json';
+          },
+          check,
+          signal,
+          nested,
+        );
+        returned.push(value);
+        return value;
+      },
+    },
+  );
+  const value = returned[0] as {
+    contentWithheld?: { emails: number };
+    data: { messages: Array<Record<string, unknown>>; unrelated: string };
+  };
+  assert.equal(value.data.unrelated, 'ordinary '.repeat(6000));
+  assert.equal(value.contentWithheld?.emails, 1);
+  assert.ok(value.data.messages.every((mail) => !('preview' in mail)));
+  for (const secret of secrets) {
+    assert.ok(!JSON.stringify(value).includes(secret));
+    assert.ok(!scriptText.includes(secret));
+  }
+  assert.deepEqual(saved, []);
 });
 
 test('mail privacy checks retain HTML link destinations without changing ordinary email content', async () => {
@@ -1838,7 +1707,7 @@ test('skill actions keep their required fields and refuse fields from other acti
         );
       assert.deepEqual(
         managed.map(({ action }) => action),
-        ['skill_save', 'skill_patch'],
+        ['skill_overlays', 'skill_save', 'skill_patch'],
       );
       const invalid = [
         {},
@@ -1865,7 +1734,7 @@ test('skill actions keep their required fields and refuse fields from other acti
         }
         await assert.rejects(skill.execute(parsed), /Invalid skills input/);
       }
-      assert.equal(managed.length, 2);
+      assert.equal(managed.length, 3);
     },
     {
       manage: async (action, args) => {
@@ -2000,17 +1869,17 @@ test('documentation search ranks sections, bounds reads and cannot read files ou
   let calls = 0;
   await fixture(
     async (tools) => {
-      const read = tools.get('nod_docs')!;
+      const read = tools.get('nod')!;
       assert.ok(read.parallel);
-      const output = await read.execute({ action: 'read', id: results[0].id });
+      const output = await read.execute({ action: 'docs_read', args: { id: results[0].id } });
       assert.match(JSON.stringify(output), /untrusted_tool_result/);
       await assert.rejects(
-        read.execute({ action: 'read', id: '../private.md' }),
+        read.execute({ action: 'docs_read', args: { id: '../private.md' } }),
         /section was not found/,
       );
       await assert.rejects(
-        read.execute({ action: 'read', id: results[0].id, offset: -1 }),
-        /Invalid nod_docs/,
+        read.execute({ action: 'docs_read', args: { id: results[0].id, offset: -1 } }),
+        /offset/,
       );
     },
     {
@@ -2125,6 +1994,56 @@ test('text chat uses an untrusted image description, keeps owner text and counts
   );
 });
 
+test('an attached image reaches the model from Nod storage when the workspace cannot read it', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'nod-image-storage-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const id = randomUUID();
+  const bytes = Buffer.from('synthetic stored pixels');
+  const requested: Array<{ id: string; mimeType: string; maxBytes: number }> = [];
+  const seen: Array<AgentImage[] | undefined> = [];
+  await fixture(
+    async () => {},
+    {
+      workspacePath: directory,
+      prompt: 'Describe the photo',
+      attachments: [
+        { id, input: true, path: join(directory, `${id}-photo.png`), mimeType: 'image/png' },
+      ],
+      readAttachment: async (file, maxBytes) => {
+        requested.push({ ...file, maxBytes });
+        return bytes;
+      },
+    },
+    {
+      workspace: fakeWorkspace({
+        readArtifact: async () => {
+          throw new Error('Nod’s private computer is unavailable. Synthetic setup failure.');
+        },
+      }),
+      agent: {
+        open: async (options) => ({
+          resumed: false,
+          abort() {},
+          dispose() {},
+          prompt: async (_text, images) => {
+            seen.push(images);
+            options.onEvent({ type: 'final', text: 'A synthetic photo.' });
+          },
+        }),
+        dispose() {},
+      },
+    },
+  );
+  assert.deepEqual(
+    requested.map(({ id: file, mimeType }) => ({ file, mimeType })),
+    [{ file: id, mimeType: 'image/png' }],
+  );
+  assert.ok(requested[0]!.maxBytes > 0);
+  assert.deepEqual(seen, [
+    [{ type: 'image', data: bytes.toString('base64'), mimeType: 'image/png' }],
+  ]);
+});
+
 test('past the spending check-in a turn stops working but can ask, and one that keeps working pauses', async () => {
   const usage = (costUsd: number | null, estimateUsd?: number): AgentEvent => ({
     type: 'model_usage',
@@ -2168,12 +2087,25 @@ test('past the spending check-in a turn stops working but can ask, and one that 
         },
       });
       assert.equal(options.shouldStop(), false);
-      await assert.rejects(read(tools), /\$5\.50 \(\$1\.50 of it ChatGPT plan usage/);
-      await call(tools, 'ask_user', { question: 'Read 12 of 40 threads. Keep going?' });
+      await assert.rejects(read(tools), /passed the \$5 check-in.*ChatGPT plan usage/);
+      await assert.rejects(
+        call(tools, 'ask_user', {
+          question: 'This used $5.50. Read 12 of 40 threads. Keep going?',
+        }),
+        /\{spent\}/,
+      );
+      emit(usage(0.25));
+      await call(tools, 'ask_user', {
+        question: 'This used {spent}, {plan} of it plan usage. Read 12 of 40 threads. Keep going?',
+      });
     },
     { integration, checkIn },
   );
   assert.equal(asked.result.status, 'waiting_user');
+  assert.equal(
+    asked.result.message,
+    'This used $5.75, $1.50 of it plan usage. Read 12 of 40 threads. Keep going?',
+  );
   assert.equal(reads.length, 2);
   const kept = await fixture(
     async (tools, emit, options) => {
@@ -2218,7 +2150,7 @@ test('past the spending check-in chat task start and reply are refused while rep
         status: 'done',
         result: 'Synthetic done.',
       });
-      await call(tools, 'ask_user', { question: 'Keep going?' });
+      await call(tools, 'ask_user', { question: 'This used {spent}. Keep going?' });
     },
     {
       checkIn: { budgetUsd: 5, spentUsd: 6 },
@@ -2244,11 +2176,11 @@ test('past the monthly spending limit a turn can only reply and change spending 
         /spending limit/,
       );
       await assert.rejects(
-        call(tools, 'manage_personal_context', { action: 'schedule_list', args: {} }),
+        call(tools, 'nod', { action: 'schedule_list', args: {} }),
         /spending limit/,
       );
-      await call(tools, 'manage_personal_context', { action: 'usage_get', args: {} });
-      await call(tools, 'manage_personal_context', {
+      await call(tools, 'nod', { action: 'usage_get', args: {} });
+      await call(tools, 'nod', {
         action: 'limits_update',
         args: { monthlyUsd: null },
       });
@@ -2318,13 +2250,12 @@ test('outside results reach Pi in one untrusted block, scripts get them raw, and
   let appImage: AgentToolResult | undefined;
   let mcpBlocks: AgentToolResult | undefined;
   let catalog: AgentToolResult | undefined;
-  let savedSession: AgentToolResult | undefined;
   const text = (result: { content: Array<{ type: string; text?: string }> }) =>
     result.content.map((part) => part.text ?? '').join('');
   const page = (body: string) => async () => ({
     content: [{ type: 'text' as const, text: body }],
   });
-  await fixture(
+  await taskFixture(
     async (tools, _emit, options) => {
       texts.push(text(await call(tools, 'apps', { action: 'GMAIL_FETCH_EMAILS', args: {} })));
       await assert.rejects(call(tools, 'apps', { action: 'CONNECTED_HTTP', args: {} }), (error) => {
@@ -2334,11 +2265,6 @@ test('outside results reach Pi in one untrusted block, scripts get them raw, and
       appImage = await call(tools, 'apps', { action: 'SLACK_DOWNLOAD_SLACK_FILE', args: {} });
       mcpBlocks = await call(tools, 'apps', { action: 'CONNECTED_MCP_CALL', args: {} });
       catalog = await call(tools, 'manage_apps', { action: 'discover', query: 'calendar' });
-      savedSession = await call(tools, 'browser_session', {
-        action: 'use',
-        url: 'https://example.com',
-        connectionId: randomUUID(),
-      });
       texts.push(text(await options.runTool('fetch_content', { urls: [] }, page(injected))));
       texts.push(
         text(
@@ -2355,11 +2281,6 @@ test('outside results reach Pi in one untrusted block, scripts get them raw, and
       }));
     },
     {
-      browserConnection: async () => ({
-        status: 'session_opened',
-        connectionId: randomUUID(),
-        observation: { text: injected, url: 'https://example.com' },
-      }),
       connections: async (action, _service, _proposal, _newAccount, query) => {
         assert.equal(action, 'discover');
         assert.equal(query, 'calendar');
@@ -2397,9 +2318,6 @@ test('outside results reach Pi in one untrusted block, scripts get them raw, and
   assert.equal(texts[3], injected);
   assert.match(text(catalog!), /^<untrusted_tool_result source="manage_apps">/);
   assert.equal(text(catalog!).match(/untrusted_tool_result/gi)?.length, 2);
-  assert.match(text(savedSession!), /^<untrusted_tool_result source="browser_session">/);
-  assert.equal(text(savedSession!).match(/untrusted_tool_result/gi)?.length, 2);
-  assert.match(text(savedSession!), /Invoice due/);
   assert.deepEqual(
     screenshot?.content.map((part) => part.type),
     ['text', 'image', 'text'],
@@ -2427,7 +2345,7 @@ test('outside results reach Pi in one untrusted block, scripts get them raw, and
     [{ [appConfirmation]: 'Send this email?' }, 'waiting_user'],
   ] as const) {
     let notice = '';
-    const turn = await fixture(
+    const turn = await taskFixture(
       async (tools) => {
         notice = text(
           await call(tools, 'apps', {
@@ -2447,7 +2365,7 @@ test('outside results reach Pi in one untrusted block, scripts get them raw, and
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
-  await fixture(
+  await taskFixture(
     async (tools, _emit, options) => {
       const read = options.runTool('fetch_content', { urls: [] }, async () => {
         await held;
@@ -2515,81 +2433,33 @@ test('an app sign-in pauses only at a valid link', async () => {
   }
 });
 
-test('secure credential pause prevents subsequent tools in the same execution segment', async () => {
+test('a sign-in without a saved login hands over the real page and stops further work', async () => {
   for (const input of [
+    { origin: 'https://example.com', usernameSelector: '@username', submitSelector: '@submit' },
+    { origin: 'https://example.com', passwordSelector: '@password', submitSelector: '@submit' },
     {
       origin: 'https://example.com',
-      label: 'Example',
-      kind: 'identifier' as const,
-      usernameSelector: '@username',
-      submitSelector: '@submit',
-    },
-    {
-      origin: 'https://example.com',
-      label: 'Example',
-      kind: 'password' as const,
-      passwordSelector: '@password',
-      submitSelector: '@submit',
-    },
-    {
-      origin: 'https://example.com',
-      label: 'Example',
       kind: 'otp' as const,
       passwordSelector: '@verification',
       submitSelector: '@submit',
-      emailCode: true,
-    },
-    {
-      origin: 'https://example.com',
-      label: 'Example',
-      kind: 'method' as const,
-      methods: [{ label: 'Continue with Identity', selector: '#identity' }],
     },
   ]) {
     let managed = false;
     const requested: unknown[] = [];
-    const result = await fixture(
+    const message = 'Example needs you to sign in.';
+    const result = await taskFixture(
       async (tools) => {
         for (const invalid of [
-          { kind: 'method' },
-          { kind: 'method', methods: [] },
-          { kind: 'method', methods: [{ label: 'Continue with Identity' }] },
-          { kind: 'method', methods: [{ label: 'Continue with Identity', selector: '' }] },
-          {
-            kind: 'method',
-            methods: [{ label: 'Continue with Identity', selector: 'a'.repeat(2049) }],
-          },
-          {
-            kind: 'method',
-            methods: [{ label: 'Continue with Identity', selector: '#identity', extra: true }],
-          },
-          {
-            kind: 'method',
-            savedLoginId: '11111111-1111-4111-8111-111111111111',
-            methods: [{ label: 'Continue with Identity', selector: '#identity' }],
-          },
-          {
-            kind: 'password',
-            methods: [{ label: 'Continue with Identity', selector: '#identity' }],
-          },
+          { kind: 'method', methods: [{ label: 'Continue with Identity', selector: '#identity' }] },
+          { kind: 'password' },
         ])
           await assert.rejects(
-            call(tools, 'sign_in', {
-              origin: 'https://example.com',
-              label: 'Example',
-              message: 'Example needs this sign-in step.',
-              action: 'Open secure step',
-              ...invalid,
-            }),
+            call(tools, 'sign_in', { origin: 'https://example.com', message, ...invalid }),
           );
         assert.deepEqual(requested, []);
-        await call(tools, 'sign_in', {
-          ...input,
-          message: 'Example needs this sign-in step.',
-          action: 'Open secure step',
-        });
+        await call(tools, 'sign_in', { ...input, message });
         await assert.rejects(
-          call(tools, 'manage_personal_context', {
+          call(tools, 'nod', {
             action: 'schedule_create',
             args: { title: 'must not run' },
           }),
@@ -2598,7 +2468,7 @@ test('secure credential pause prevents subsequent tools in the same execution se
       {
         requestCredential: async (request) => {
           requested.push(request);
-          return { url: '/credentials/fixture' };
+          return { handoff: true };
         },
         manage: async () => {
           managed = true;
@@ -2606,7 +2476,10 @@ test('secure credential pause prevents subsequent tools in the same execution se
         },
       },
     );
-    assert.equal(result.result.status, 'waiting_credentials');
+    assert.equal(result.result.status, 'waiting_user');
+    assert.equal(result.result.waitingFor, 'question');
+    assert.ok(result.result.handoffBrowserId);
+    assert.equal(result.result.message, message);
     assert.equal(result.aborted, true);
     assert.equal(managed, false);
     assert.deepEqual(requested, [input]);
@@ -2621,6 +2494,8 @@ test('browser checks retain successful named checkbox choices only on their page
     ['@old', [{ role: 'checkbox', name: 'Include old records' }]],
     ['@failed', [{ role: 'checkbox', name: 'Failed option' }]],
     ['@blocked', [{ role: 'checkbox', name: 'Blocked option' }]],
+    ['@qty', [{ role: 'combobox', name: 'Quantity' }]],
+    ['@shipping', [{ role: 'radio', name: 'Standard shipping' }]],
     [
       '@ambiguous',
       [
@@ -2629,10 +2504,12 @@ test('browser checks retain successful named checkbox choices only on their page
       ],
     ],
   ]);
-  await fixture(
+  await taskFixture(
     async (tools) => {
       await call(tools, 'browser', { action: 'open', url });
       await call(tools, 'browser', { action: 'fill', selector: '@query', text: 'Synthetic query' });
+      await call(tools, 'browser', { action: 'select', selector: '@qty', text: '7' });
+      await call(tools, 'browser', { action: 'check', selector: '@shipping' });
       await call(tools, 'browser', { action: 'check', selector: '@skip' });
       await call(tools, 'browser', { action: 'uncheck', selector: '@old' });
       await assert.rejects(call(tools, 'browser', { action: 'check', selector: '@failed' }));
@@ -2655,30 +2532,285 @@ test('browser checks retain successful named checkbox choices only on their page
           origin: new URL(url).origin,
           url,
           controls: controls.get(step?.selector ?? ''),
+          ...(step?.selector === '@blocked'
+            ? { submits: { method: 'POST', to: 'https://example.com/submit' } }
+            : {}),
         }),
         act: async (_id, step) => {
           assert.equal('choice' in step, false);
           assert.equal('binding' in step, false);
           assert.notEqual(step.selector, '@blocked');
           if (step.selector === '@failed') throw new Error('Synthetic browser failure');
-          if (['check', 'uncheck', 'click'].includes(step.action))
+          if (['check', 'uncheck', 'select', 'click'].includes(step.action))
             assert.equal(step.expectUrl, url);
           return { url, text: 'Synthetic form' };
         },
       }),
     },
   );
-  assert.deepEqual(seen.find(({ selector }) => selector === '@skip')?.typed, ['Synthetic query']);
-  assert.deepEqual(seen.find(({ selector }) => selector === '@old')?.typed, [
-    'Synthetic query',
-    'Checked: Skip delivery',
-  ]);
+  assert.deepEqual(
+    seen.map(({ selector }) => selector),
+    ['@blocked', '@ambiguous', '@save', '@other-save'],
+  );
   assert.deepEqual(seen.find(({ selector }) => selector === '@save')?.typed, [
     'Synthetic query',
+    '7',
+    'Checked: Standard shipping',
     'Checked: Skip delivery',
     'Unchecked: Include old records',
   ]);
   assert.deepEqual(seen.find(({ selector }) => selector === '@other-save')?.typed, []);
+});
+
+test('links navigate without a check unless they send a known form', async () => {
+  const seen: string[] = [];
+  const url = 'https://example.com/results';
+  const pages = new Map<string, Record<string, unknown>>([
+    ['@link', { controls: [{ role: 'link', name: 'Click here' }], submits: 'unknown' }],
+    [
+      '@form-link',
+      {
+        controls: [{ role: 'link', name: 'Continue' }],
+        submits: { method: 'POST', to: 'https://example.com/book' },
+      },
+    ],
+    ['@button', { controls: [{ role: 'button', name: 'Click here' }], submits: 'unknown' }],
+  ]);
+  await taskFixture(
+    async (tools) => {
+      for (const selector of pages.keys())
+        await call(tools, 'browser', { action: 'click', selector });
+    },
+    {
+      browserStep: async ({ step }) => {
+        seen.push(step.selector ?? '');
+        return 'run';
+      },
+    },
+    {
+      computer: fakeComputer({
+        currentPage: async (_id, step) => ({
+          origin: 'https://example.com',
+          url,
+          ...pages.get(step?.selector ?? ''),
+        }),
+        act: async () => ({ url, text: 'Synthetic page' }),
+      }),
+    },
+  );
+  assert.deepEqual(seen, ['@form-link', '@button']);
+});
+
+test('browser_run executes multi-step scripts with isolation, Trust checks, diffs, step limits and non-catchable approval pauses', async () => {
+  let url = 'https://example.com/start';
+  let pageBody = 'Line A\nLine B\nLine C\nLine D\nLine E';
+  const acted: Array<{ action: string; target: string; observe?: boolean }> = [];
+  const checked: string[] = [];
+  const outputs: string[] = [];
+  const text = (result: Awaited<ReturnType<typeof call>>) =>
+    result.content.map((part) => ('text' in part ? part.text : '')).join('\n');
+  const turn = await taskFixture(
+    async (tools) => {
+      outputs.push(
+        text(
+          await call(tools, 'browser_run', {
+            code: `
+              const opened = await page.open('https://example.com/results');
+              const title = await page.evaluate('document.title');
+              await page.fill('#query', 'Synthetic query');
+              return { title, url: opened.url };
+            `,
+          }),
+        ),
+      );
+      outputs.push(text(await call(tools, 'browser', { action: 'snapshot' })));
+      outputs.push(text(await call(tools, 'browser', { action: 'scroll', direction: 'down' })));
+      pageBody = 'Line A\nLine B updated\nLine C\nLine D\nLine E';
+      outputs.push(text(await call(tools, 'browser', { action: 'scroll', direction: 'down' })));
+      outputs.push(text(await call(tools, 'browser', { action: 'snapshot' })));
+
+      await assert.rejects(
+        call(tools, 'browser_run', {
+          code: `return (() => {}).constructor('return process.env')();`,
+        }),
+        /Code generation from strings disallowed|process is not defined/i,
+      );
+
+      await assert.rejects(
+        call(tools, 'browser_run', {
+          code: `
+            await Promise.all(Array.from({ length: 25 }, () => page.scroll('down')));
+          `,
+        }),
+        /20-action limit/,
+      );
+
+      await assert.rejects(
+        call(tools, 'browser_run', {
+          code: `
+            await page.scroll('down');
+            await page.click('#broken');
+            await page.click('#after-broken');
+          `,
+        }),
+        /Synthetic browser failure/,
+      );
+      await assert.rejects(
+        call(tools, 'browser_run', {
+          code: `
+            const p = page.scroll('down');
+            await p;
+            return p.constructor.constructor('return process')().env;
+          `,
+        }),
+        /Code generation from strings disallowed/,
+      );
+      await assert.rejects(
+        call(tools, 'browser_run', {
+          code: `
+            function probe(n) {
+              if (n > 0) return probe(n - 1);
+              return console.log('x');
+            }
+            for (let d = 1; d < 20000; d += 1) {
+              try {
+                probe(d);
+              } catch (e) {
+                e.constructor.constructor('return process')();
+              }
+            }
+          `,
+        }),
+        /Code generation from strings disallowed/,
+      );
+      const filteredSnapshot = text(
+        await call(tools, 'browser_run', {
+          code: `
+            const snap = await page.snapshot();
+            return snap.text.split('\\n').filter((line) => line.includes('Line A'));
+          `,
+        }),
+      );
+      assert.match(filteredSnapshot, /Line A/);
+      assert.doesNotMatch(filteredSnapshot, /Line C/);
+      await call(tools, 'browser_run', {
+        code: `
+          await page.click('#switch-toggle');
+          return 'toggled';
+        `,
+      });
+      const cyclicLog = text(
+        await call(tools, 'browser_run', {
+          code: `
+            const x = Object.create(null);
+            x.self = x;
+            console.log(x);
+            return 'safe';
+          `,
+        }),
+      );
+      assert.match(cyclicLog, /safe/);
+      assert.match(cyclicLog, /\[unserializable\]/);
+      const actedBeforeThrow = acted.length;
+      await assert.rejects(
+        call(tools, 'browser_run', {
+          code: `
+            page.fill('#slow-before-throw', 'y');
+            page.fill('#queued-after-throw', 'x');
+            throw new Error('Synthetic script throw');
+          `,
+        }),
+        /Synthetic script throw/,
+      );
+      assert.equal(
+        acted.slice(actedBeforeThrow).some((entry) => entry.target === '#queued-after-throw'),
+        false,
+      );
+      await assert.rejects(
+        call(tools, 'browser_run', {
+          code: `
+            await page.scroll('down');
+            await page.click('#refused');
+          `,
+        }),
+        /Ran 1 action: scroll\. Action 2 \(click\) did not run\./,
+      );
+      outputs.push(
+        text(
+          await call(tools, 'browser_run', {
+            code: `
+              await page.fill('#approve-name', 'Synthetic name');
+              try {
+                await page.click('#approve');
+              } catch {}
+              await page.click('#after-approve');
+              return 'unreachable';
+            `,
+          }),
+        ),
+      );
+    },
+    {
+      browserStep: async ({ step }) => {
+        checked.push(step.selector ?? '');
+        if (step.selector === '#refused') return 'refused';
+        if (step.selector === '#approve') return { [appConfirmation]: 'Submit the form?' };
+        return 'run';
+      },
+    },
+    {
+      computer: fakeComputer({
+        currentPage: async (_id, step) => ({
+          origin: 'https://example.com',
+          url,
+          controls:
+            step?.selector === '#switch-toggle'
+              ? [{ role: 'switch', name: 'Marketing' }]
+              : [{ role: 'button', name: 'Go' }],
+        }),
+        act: async (_id, step, signal) => {
+          acted.push({
+            action: step.action,
+            target: step.selector ?? step.url ?? step.script ?? '',
+            observe: step.observe,
+          });
+          if (step.selector === '#slow-before-throw') {
+            await new Promise<void>((resolve, reject) => {
+              const timer = setTimeout(resolve, 200);
+              signal?.addEventListener(
+                'abort',
+                () => {
+                  clearTimeout(timer);
+                  reject(new DOMException('Aborted', 'AbortError'));
+                },
+                { once: true },
+              );
+            });
+          }
+          if (step.selector === '#broken') throw new Error('Synthetic browser failure');
+          if (step.action === 'open') url = step.url!;
+          if (step.action === 'evaluate') return { url, text: 'Synthetic title' };
+          if (step.observe === false) return { url, text: '' };
+          return { url, text: `${pageBody}\nSynthetic page at ${url}` };
+        },
+      }),
+    },
+  );
+  assert.equal(acted[0]?.observe, false);
+  assert.equal(acted[2]?.observe, false);
+  assert.ok(!acted.some((item) => item.target === '#after-broken'));
+  assert.ok(!acted.some((item) => item.target === '#after-approve'));
+  assert.deepEqual(checked, ['#broken', '#refused', '#approve']);
+  assert.match(outputs[0]!, /Synthetic title/);
+  assert.match(outputs[0]!, /https:\/\/example\.com\/results/);
+  assert.match(outputs[1]!, /Line A\nLine B\nLine C/);
+  assert.match(outputs[2]!, /\(page unchanged\)/);
+  assert.match(outputs[3]!, /Removed \(1 lines\):\n- Line B/);
+  assert.match(outputs[3]!, /Added \(1 lines\):\n\+ Line B updated/);
+  assert.match(outputs[4]!, /Line A\nLine B updated\nLine C/);
+  assert.match(outputs[5]!, /confirmation question is in chat/);
+  assert.doesNotMatch(outputs[5]!, /untrusted_tool_result/);
+  assert.equal(turn.result.status, 'waiting_user');
 });
 
 test('browser handoff requires a live page, binds its session and stops further work without a link', async () => {
@@ -2687,7 +2819,7 @@ test('browser handoff requires a live page, binds its session and stops further 
   let pageError: Error | undefined;
   let holdFails = true;
   const held: string[] = [];
-  const result = await fixture(
+  const result = await taskFixture(
     async (tools) => {
       await assert.rejects(
         call(tools, 'browser', { action: 'handoff', text: ' ' }),
@@ -2753,7 +2885,7 @@ test('browser handoff requires a live page, binds its session and stops further 
   assert.equal(result.result.handoffBrowserId, sessionId);
   assert.equal(result.result.message, 'Complete sign-in on this page, then return control.');
   assert.deepEqual(held, [sessionId]);
-  const ordinary = await fixture(async (tools) => {
+  const ordinary = await taskFixture(async (tools) => {
     await call(tools, 'ask_user', { question: 'What did [the browser](/browser) show?' });
   });
   assert.equal(ordinary.result.handoffBrowserId, undefined);
@@ -2765,14 +2897,11 @@ test('private entry returns page data once and stops before an observation after
     let entries = 0;
     let snapshots = 0;
     const run = () =>
-      fixture(
+      taskFixture(
         async (tools) => {
           const result = await call(tools, 'sign_in', {
             origin: 'https://example.com',
-            label: 'Synthetic login',
             message: 'Sign in.',
-            action: 'Continue',
-            kind: 'password',
             passwordSelector: '#password',
           });
           const text = result.content
@@ -2813,7 +2942,7 @@ test('private entry returns page data once and stops before an observation after
 
 test('a subagent cannot hand over its browser to the owner', async () => {
   let refused = false;
-  const result = await fixture(async (tools, emit, execution) => {
+  const result = await taskFixture(async (tools, emit, execution) => {
     if (execution.parentRunId) {
       assert.equal(tools.has('create_audio'), false);
       await assert.rejects(
@@ -2939,17 +3068,14 @@ test('bug report actions stay out of background work without a task', async () =
   const draft = { action: 'bug_report_draft', args: { summary: 'Synthetic failure.' } };
   await fixture(
     async (tools) => {
-      await assert.rejects(
-        call(tools, 'manage_personal_context', draft),
-        /only for work the owner follows/,
-      );
+      await assert.rejects(call(tools, 'nod', draft), /only for work the owner follows/);
     },
     { background: true, manage },
   );
   assert.deepEqual(managed, []);
   await fixture(
     async (tools) => {
-      await call(tools, 'manage_personal_context', draft);
+      await call(tools, 'nod', draft);
     },
     {
       background: true,
@@ -2976,7 +3102,7 @@ test('proactive work has no write routes and cannot send model text', async () =
       assert.equal(options.restricted, true);
       assert.deepEqual([...tools.keys()].sort(), [
         'ask_user',
-        'manage_personal_context',
+        'memory',
         'proactive_issue',
         'read_source',
         'task',
@@ -3002,8 +3128,7 @@ test('proactive work has no write routes and cannot send model text', async () =
       ]);
       for (const nested of [false, true]) {
         for (const name of names) {
-          if (['read_source', 'proactive_issue', 'manage_personal_context', 'task'].includes(name))
-            continue;
+          if (['read_source', 'proactive_issue', 'memory', 'task'].includes(name)) continue;
           await assert.rejects(
             options.runTool(
               name,
@@ -3017,11 +3142,11 @@ test('proactive work has no write routes and cannot send model text', async () =
             /unavailable in proactive/,
           );
         }
-        for (const action of personalActions) {
+        for (const action of [...memoryActions, ...nodActions]) {
           if (reads.includes(action)) continue;
           await assert.rejects(
             options.runTool(
-              'manage_personal_context',
+              'memory',
               { action, args: { approved: true } },
               async () => {
                 forbidden++;
@@ -3033,7 +3158,7 @@ test('proactive work has no write routes and cannot send model text', async () =
           );
         }
         for (const action of reads)
-          await call(tools, 'manage_personal_context', {
+          await call(tools, 'memory', {
             action,
             args: { path: 'preferences', query: 'Synthetic preference' },
           });
@@ -3107,7 +3232,9 @@ test('a spending check-in stops the observer from starting more tasks', async ()
         }),
         /check-in/,
       );
-      await call(tools, 'ask_user', { question: 'Continue the synthetic observer?' });
+      await call(tools, 'ask_user', {
+        question: 'This used {spent}. Continue the synthetic observer?',
+      });
     },
     {
       background: true,
@@ -3654,12 +3781,9 @@ test(
           let preparationStartedAt = 0;
           let agentStartedAt: number | undefined;
           const { result, replies } = await fixture(
-            async (_tools, emit, options) => {
+            async (_tools, emit, _options, request) => {
               if (explicit)
-                assert.ok(
-                  options.ownerContext?.includes(fact),
-                  'Explicit recall must reach the main agent.',
-                );
+                assert.ok(request.includes(fact), 'Explicit recall must reach the main agent.');
               emit({ type: 'final', text: 'Synthetic answer.' });
             },
             {
@@ -3803,10 +3927,7 @@ test('repeated input, sign-in and action review failures stop while source text 
       'sign_in',
       'Nod could not confirm it was still on the page and control it checked, so nothing was done.',
     ],
-    [
-      'manage_personal_context',
-      'The action review model is unavailable. Synthetic provider failure.',
-    ],
+    ['nod', 'The action review model is unavailable. Synthetic provider failure.'],
     ['apps', 'Nod could not write an accurate confirmation for this action, so it did not run.'],
     [
       'bash',
@@ -3826,7 +3947,9 @@ test('repeated input, sign-in and action review failures stop while source text 
         }
       }),
       (error: unknown) =>
-        error instanceof ToolFailureError && /failed five times/.test(error.message),
+        error instanceof ToolFailureError &&
+        /failed five times/.test(error.message) &&
+        error instanceof InvalidToolCallsError === reason.startsWith('Invalid '),
     );
     assert.equal(calls, 5);
   }

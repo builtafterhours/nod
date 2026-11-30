@@ -238,9 +238,12 @@ const event=client.capture('settings_viewed',{
 assert.ok(event,'The product-neutral settings_viewed event must be captured');
 check('NR3-bounded',event.properties.tab==='general'&&!Object.keys(event.properties).some(key=>/snapshot|recording|rrweb|sdk_debug_replay/.test(key)));
 check('NR3-session',event.properties.$session_id==='synthetic-session'&&event.properties.$window_id==='synthetic-window');
+const phoneOffer=client.capture('phone_offer_answered',{choice:'telegram',path:'form',schedule:'PRIVATE_SCHEDULE_CANARY',turnId:'PRIVATE_TURN_CANARY'});
+check('PO-bounded',phoneOffer?.properties.choice==='telegram'&&phoneOffer.properties.path==='form'&&!JSON.stringify(phoneOffer).includes('PRIVATE_'));
+check('PO-viewed',client.capture('phone_offer_viewed',{path:'chat',turnId:'PRIVATE_TURN_CANARY'})?.properties.path==='chat'&&client.capture('phone_offer_viewed',{path:'PRIVATE_PATH_CANARY'})===null);
+check('PO-unknown',client.capture('phone_offer_answered',{choice:'PRIVATE_CHOICE_CANARY',path:'chat'})===null&&client.capture('phone_offer_answered',{choice:'not_now',path:'PRIVATE_PATH_CANARY'})===null);
 for(const [path,route] of [
  ['https://private-host.example.test/payments/private-id?code=PRIVATE_URL_CANARY#PRIVATE_FRAGMENT_CANARY','/payments'],
- ['/credentials/private-id?key=PRIVATE_URL_CANARY','/credentials'],
  ['/prepared/00000000-0000-4000-8000-000000000705?token=PRIVATE_URL_CANARY','/prepared'],
 ]){
  capturePageview(path);
@@ -299,8 +302,8 @@ window.nodDesktop={
   calls.push({consented,distinctId});
   if(!consented)return Promise.resolve(null);
   if(++accepted===1)return first;
-  if(nativeFallback)return Promise.resolve({openedAt:1700000002000,uuid:accepted===3?'00000000-0000-4000-8000-000000000004':'00000000-0000-4000-8000-000000000006',entry:'native_setup',...(nativeMarker?{serverConnectionTelemetryAvailable:true}:{})});
-  return Promise.resolve({openedAt:1700000001000,uuid:'00000000-0000-4000-8000-000000000002',entry:'app_ui'});
+  if(nativeFallback)return Promise.resolve({openedAt:1700000002000,uuid:accepted===3?'00000000-0000-4000-8000-000000000004':'00000000-0000-4000-8000-000000000006',entry:'native_setup',loginItem:'registered',sinceBoot:'under_5m',...(nativeMarker?{serverConnectionTelemetryAvailable:true}:{})});
+  return Promise.resolve({openedAt:1700000001000,uuid:'00000000-0000-4000-8000-000000000002',entry:'app_ui',loginItem:'registered',sinceBoot:'under_5m'});
  },
 };
 const client={
@@ -312,7 +315,7 @@ const client={
  },
  _send_request(){},reset(){},set_config(options){this.options={...this.options,...options}},
 };
-const {setAnalyticsClient,configureAnalytics}=await import('./src/web/lib/analytics.ts');
+const {setAnalyticsClient,configureAnalytics,captureAnalytics}=await import('./src/web/lib/analytics.ts');
 const {setRequestAccount}=await import('./src/web/lib/api.ts');
 const settle=async()=>{for(let i=0;i<12;i++)await new Promise(setImmediate)};
 const distinctId='local:00000000-0000-4000-8000-000000000001';
@@ -330,6 +333,8 @@ assert.deepEqual(calls.map(call=>call.consented),[true,false,true]);
 assert.equal(captured.length,1);
 assert.equal(captured[0].properties.entry,'app_ui');
 assert.equal(captured[0].properties.route,'/onboarding');
+assert.equal(captured[0].properties.login_item,'registered');
+assert.equal(captured[0].properties.since_boot,'under_5m');
 assert.equal(captured[0].uuid,'00000000-0000-4000-8000-000000000002');
 assert.equal(new Date(captured[0].timestamp).getTime(),1700000001000);
 nativeFallback=true;
@@ -341,6 +346,8 @@ assert.equal(captured.length,2);
 assert.equal(captured[1].properties.entry,'native_setup');
 assert.equal(captured[1].properties.route,'/onboarding');
 assert.equal(captured[1].properties.server_connection_telemetry_available,undefined);
+assert.equal(captured[1].properties.login_item,undefined);
+assert.equal(captured[1].properties.since_boot,undefined);
 assert.equal(captured[1].uuid,'00000000-0000-4000-8000-000000000004');
 nativeMarker=true;
 setRequestAccount('owner-three');
@@ -350,6 +357,13 @@ assert.equal(captured.length,3);
 assert.equal(captured[2].properties.entry,'native_setup');
 assert.equal(captured[2].properties.server_connection_telemetry_available,true);
 assert.equal(captured[2].uuid,'00000000-0000-4000-8000-000000000006');
+const beforeLoginItem=captured.length;
+captureAnalytics('login_item_observed',{login_item:'registered'});
+captureAnalytics('login_item_observed',{login_item:'/Users/private-name'});
+const loginItems=captured.slice(beforeLoginItem).filter(event=>event.event==='login_item_observed');
+assert.equal(loginItems.length,1);
+assert.equal(loginItems[0].properties.login_item,'registered');
+assert.equal(JSON.stringify(captured.slice(beforeLoginItem)).includes('private-name'),false);
 configureAnalytics(undefined,'desktop');dom.window.close();
 `,
   });

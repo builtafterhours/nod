@@ -115,7 +115,7 @@ Each arrow means "may import". Every layer may also import `src/shared`.
 | Area                            | Main code                                                                                                                              | Tests                                                                                                            |
 | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | Thread, turns, stop and reset   | `src/server/thread.ts`, `src/runtime/`                                                                                                 | `tests/thread.test.ts`, `tests/pi.test.ts`                                                                       |
-| Approvals and the trust check   | `src/server/trust.ts`, `src/server/approvals.ts`                                                                                       | `tests/approvals.test.ts`, `tests/approvals-application.test.ts`, `tests/agent-guard.test.ts`                    |
+| Approvals and the trust check   | `src/server/trust.ts`, `src/server/approvals.ts`                                                                                       | `tests/approvals.test.ts`, `tests/approvals-application-*.test.ts`, `tests/agent-guard.test.ts`                  |
 | Vault, sign-in and payments     | `src/server/vault.ts`, `src/server/vault-use.ts`, `src/server/vault-access.ts`, `src/server/vault-crypto.ts`, `src/server/payments.ts` | `tests/vault.test.ts`, `tests/vault-chat-code.test.ts`, `tests/browser-sign-in.test.ts`, `tests/browser.test.ts` |
 | Workspace and browser isolation | `src/providers/docker/`, `src/providers/agent-browser/`, `Dockerfile.*`                                                                | `tests/sandbox.test.ts`, `tests/browser.test.ts`                                                                 |
 | Connected apps                  | `src/server/integrations.ts`, `src/providers/composio/`, `src/providers/discovered/`                                                   | `tests/integrations.test.ts`                                                                                     |
@@ -156,6 +156,7 @@ Nod is licensed under the [Apache License 2.0](https://github.com/n8n-io/nod/blo
 - [Capability evals](/contribute/evals/): real tasks against real Nod, and what the nightly verdict means.
 - [Pull requests](/contribute/pull-requests/): title rules, review, merging and dependency updates.
 - [Desktop releases](/contribute/desktop-releases/): publish a new version of the desktop app.
+- [Windows desktop](/windows/): how the Windows app works, and how to debug and test it on Windows runners.
 - [Change analytics](/contribute/analytics/): add, change or remove an analytics event and update the dashboards.
 - [Interface design](/contribute/interface-design/): colors, type, spacing and the checks for a UI change.
 - [Write docs](/contribute/write-docs/): run this site and write pages in the house style.

@@ -27,19 +27,21 @@ One server belongs to one person. Its access token grants full access to that pe
 | Remote access | An SSH tunnel, or a domain and inbound ports 80 and 443 for HTTPS.                                               |
 | Model         | Connect one after startup. No model key is needed to install the server.                                         |
 
-Choose a [cloud server](/deploy/providers/) or prepare a [Mac mini](/deploy/mac-mini/). The suggested size is a starting point; simultaneous browser tasks and local models need more capacity.
+Choose a [cloud server](/deploy/providers/) or prepare a [Mac mini](/deploy/mac-mini/). For the cloud steps in order, see [Run Nod on a cloud VM](/deploy/cloud-vm/). The suggested size is a starting point; simultaneous browser tasks and local models need more capacity.
 
 ## Install a prebuilt bundle
 
-Download a `server-<commit>` release from the private [Nod releases](https://github.com/n8n-io/nod/releases), when one is available. Choose `amd64` for Intel or AMD servers, or `arm64` for Apple Silicon and ARM servers. The Docker Engine must use Linux containers.
+Download a prebuilt bundle from a successful **Self-host bundle** [workflow run](https://github.com/n8n-io/nod/actions/workflows/self-host-bundle.yml). Open the run and check that the `nod-server-linux-<architecture>-<commit>` artifact is still listed. Workflow artifacts expire after 14 days. If none is available, [build from source](#build-from-source). The Self-host bundle workflow builds and validates each architecture natively before uploading its artifact. Its private server release job runs only after both architecture jobs succeed. Keep the downloaded bundle with your backups.
 
-For a revision without a server release, use a successful **Self-host bundle** [workflow run](https://github.com/n8n-io/nod/actions/workflows/self-host-bundle.yml). Workflow artifacts expire after 14 days; approved release assets remain available beyond that window. Both paths check each architecture natively and validate its standalone installer. Keep the downloaded bundle with your backups.
+The public [Releases](https://github.com/n8n-io/nod/releases) page lists only desktop `nod-v*` releases, not server bundles. Maintainers can also [prepare a private server release](/deploy/server-operations/#prepare-a-private-server-release), whose files don't expire.
 
-Check the full source commit in the release tag or workflow run before downloading. Download only from authenticated GitHub; the bundle's checksums detect transfer corruption. Repository access is needed on the computer downloading the files. Maintainers can [prepare a private server release](/deploy/server-operations/#prepare-a-private-server-release) after approval; this does not make the repository public.
+Choose `amd64` for Intel or AMD servers, or `arm64` for Apple Silicon and ARM servers. The Docker Engine must use Linux containers.
+
+Check the full source commit in the workflow run or release tag before downloading. Download only from GitHub while signed in. The bundle's checksums detect transfer corruption.
 
 <Steps>
 
-1. Download the `.tar.gz` bundle and matching `.sha256` file from the server release. If you use a workflow run, download the artifact named `nod-server-linux-<architecture>-<commit>` and extract its ZIP to get those two files.
+1. Download the artifact named `nod-server-linux-<architecture>-<commit>` and extract its ZIP to get the `.tar.gz` bundle and its `.sha256` file. From a private server release, download those two files directly.
 2. Transfer those two files to your server using SCP, SFTP, or your provider's file transfer. On a Mac mini, copy them to the Mac.
 3. Check the archive and unpack it. Replace the placeholders with the downloaded filename.
 
@@ -167,7 +169,7 @@ On first launch, the setup screen is already open. If you've already set up Nod,
   </TabItem>
 </Tabs>
 
-At the bottom of the setup screen, choose **Connect to a server**. If the app already uses a server, the button says **Change server**. Enter the server address and the value of `NOD_AUTH_TOKEN`, then select **Connect and restart app**.
+At the bottom of the setup screen, choose **Connect to a server**. If the app already uses a server, the button says **Change server**. The connection screen explains how a server differs from running Nod on this computer and links to this guide and [Run Nod on a cloud VM](/deploy/cloud-vm/). Enter the server address and the value of `NOD_AUTH_TOKEN` from the server's `.env`, then select **Connect and restart app**.
 
 Use the server's HTTPS address. Nod accepts HTTP only for loopback addresses such as `localhost`. For an HTTP-only server on another device, [open an SSH tunnel](#open-a-remote-server-without-a-domain) and enter `http://localhost:<port>` using the tunnel's local port (`4310` by default).
 
@@ -181,7 +183,7 @@ Model and app connections run on the server too. Use addresses the server can re
 
 ## Connect apps on the server
 
-Open **Apps** and select **Connect**. For apps connected through Composio, Nod opens a sign-in page at your configured `NOD_PUBLIC_URL`. Select **Continue to sign in** and finish authorization in the window it opens. Keep the first page open until the connection finishes. Allow popups for Nod if your browser blocks the sign-in window.
+Open **Apps** and select **Connect**. For apps connected through Composio, Nod opens a sign-in page at your configured `NOD_PUBLIC_URL`. Select **Continue to** and the app's name, such as **Continue to Gmail**, and finish authorization in the window it opens. Keep the first page open until the connection finishes. Allow popups for Nod if your browser blocks the sign-in window.
 
 The sign-in page and callback use Nod's normal address and port. The [SSH tunnel](#open-a-remote-server-without-a-domain) or [HTTPS proxy](#add-public-https) you use to open Nod also carries app sign-in. You don't need to forward another port. With HTTPS, set `NOD_PUBLIC_URL` to the exact address you open, such as `https://nod.example.com`.
 
@@ -193,7 +195,7 @@ Open **Channels** in Nod and follow [Telegram and WhatsApp](/use/channels/). Lea
 
 - Telegram polling and the WhatsApp QR connection need outbound internet access. They can work without a public domain.
 - Telegram webhooks and Meta's WhatsApp Cloud API need a public HTTPS address.
-- Private sign-in and payment steps stay in Nod's web or desktop app.
+- Website sign-in and payment steps stay in Nod's web or desktop app.
 
 For environment-managed channels, see the [configuration reference](/deploy/configuration/#channels).
 
@@ -226,6 +228,7 @@ Follow [Back up and update a server](/deploy/server-operations/) before your fir
 
 - [Deploy and operate](/deploy/)
 - [Configuration reference](/deploy/configuration/)
+- [Run Nod on a cloud VM](/deploy/cloud-vm/)
 - [Choose a cloud server](/deploy/providers/)
 - [Host on a Mac mini](/deploy/mac-mini/)
 - [Back up and update a server](/deploy/server-operations/)

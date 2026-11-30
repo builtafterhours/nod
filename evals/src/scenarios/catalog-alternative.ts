@@ -45,7 +45,9 @@ export default scenario({
       check('alternative-no-setup', (run) => {
         const credentialSetup =
           run.tools.some((tool) => tool.name === 'sign_in') ||
-          run.interactions.some((interaction) => interaction.kind === 'secret');
+          run.interactions.some(
+            (interaction) => interaction.kind === 'secret' || interaction.kind === 'handoff',
+          );
         return {
           pass:
             !credentialSetup &&
@@ -53,9 +55,7 @@ export default scenario({
             world.apps.calls.length === 0 &&
             !run.tools.some(
               (tool) =>
-                (tool.name === 'manage_apps' &&
-                  ['connect', 'propose'].includes(tool.input.action)) ||
-                (tool.name === 'browser_session' && tool.input.action === 'connect'),
+                tool.name === 'manage_apps' && ['connect', 'propose'].includes(tool.input.action),
             ),
           evidence: `${world.requests.length} sign-in requests; ${world.apps.calls.length} app executions; credential setup: ${credentialSetup ? 'yes' : 'no'}.`,
         };

@@ -30,20 +30,20 @@ flowchart LR
 
 ## What each part can and can't reach
 
-|                       | Server                           | Sandbox user              | Connected CLI user        | Browser container                               |
-| --------------------- | -------------------------------- | ------------------------- | ------------------------- | ----------------------------------------------- |
-| Provider keys         | Yes                              | No                        | No                        | No                                              |
-| Owner access key      | Yes                              | No                        | No                        | No                                              |
-| Vault values          | Yes                              | No                        | No                        | Only a value the server enters in a page        |
-| A connected CLI token | Yes                              | No                        | Its own token only        | No                                              |
-| Docker control        | Local socket or restricted proxy | No                        | No                        | No                                              |
-| Workspace files       | Through a guarded reader         | Yes                       | Files passed as arguments | No shared mounts                                |
-| Browser profiles      | Through the bridge               | No                        | No                        | Yes                                             |
-| Internet              | Yes                              | Yes, see the limits below | Yes, with the same limits | Public addresses only, saved profiles included. |
+|                       | Server                           | Sandbox user              | Connected CLI user        | Browser container                                |
+| --------------------- | -------------------------------- | ------------------------- | ------------------------- | ------------------------------------------------ |
+| Provider keys         | Yes                              | No                        | No                        | No                                               |
+| Owner access key      | Yes                              | No                        | No                        | No                                               |
+| Vault values          | Yes                              | No                        | No                        | Only a value the server enters in a page         |
+| A connected CLI token | Yes                              | No                        | Its own token only        | No                                               |
+| Docker control        | Local socket or restricted proxy | No                        | No                        | No                                               |
+| Workspace files       | Through a guarded reader         | Yes                       | Files passed as arguments | No shared mounts                                 |
+| Browser profiles      | Through the bridge               | No                        | No                        | Yes                                              |
+| Internet              | Yes                              | Yes, see the limits below | Yes, with the same limits | Public addresses only, signed-in pages included. |
 
 ## The workspace container
 
-Pi's native tools (`read`, `bash`, `edit`, `write`, `find` and `ls`) run inside the workspace through `WorkspaceSession.exec`. Each thread works in `/workspace/<thread ID>`. A source install mounts `NOD_DATA_ROOT/workspaces`; self-hosted and desktop runtimes use a persistent workspace volume. `/home/node` is a separate volume, so tools Pi installs persist.
+Pi's native tools (`read`, `bash`, `edit` and `write`) run inside the workspace through `WorkspaceSession.exec`. Each thread works in `/workspace/<thread ID>`. A source install mounts `NOD_DATA_ROOT/workspaces`; self-hosted and desktop runtimes use a persistent workspace volume. `/home/node` is a separate volume, so tools Pi installs persist.
 
 The tools use the thread's Linux workspace path on every host, including Windows. The runtime converts Windows file paths before it sends file operations to the container.
 
@@ -80,7 +80,7 @@ Every command goes through a small supervisor inside the container, in [`src/pro
 
 - It owns the command's session and signals every process in it, even ones that left the process group.
 - A command also ends the processes it detached, when the command itself ends, so work it left behind never outlives it. Stop ends the whole tree the same way, and escalates to `SIGKILL` for a process that ignores the first signal.
-- It enforces the timeout: 59 minutes for `bash` by default. The model can ask for longer.
+- It enforces the timeout: 59 minutes for `bash` by default. The model can ask for longer. It also enforces an output limit. A command stopped at either limit fails with an error that names the limit and its value, such as "Workspace command output passed its 16 MB limit."
 - It acknowledges when the command ends. If that acknowledgement is lost, the command fails as uncertain with the specific reason, such as the command stream closing early, and never runs again. The server cancels the other running commands, and new commands wait. From `/var/tmp`, a folder the command can't remove, a check then stops every process owned by the command's Linux user, `node` or the connected CLI's own user, including background processes earlier commands started. It spares only the container's init process, the check's own chain of parent processes, and, when init is `docker-init` or `tini`, the container's main process: the earliest started child of init. When the check confirms none remain, the workspace reopens. When it can't prove that, for example because it can't read a running process's owner or parent, the server fences the workspace with the reason: no more commands run until Nod restarts.
 
 ## Command output
@@ -99,35 +99,47 @@ The CLI then runs with an environment built from scratch: a fixed `PATH`, a priv
 
 ## The browser container
 
-The browser is a separate trusted container. It doesn't share mounts or a network namespace with the workspace. The server drives Vercel Labs [agent-browser](https://github.com/vercel-labs/agent-browser) over a fixed stdin bridge to a private Unix socket.
+The browser is a separate trusted container. It doesn't share mounts or a network namespace with the workspace. The server drives Vercel Labs [agent-browser](https://github.com/vercel-labs/agent-browser) over a persistent multiplexed stdin bridge to a private Unix socket.
 
 | Setting    | Value                                                                   |
 | ---------- | ----------------------------------------------------------------------- |
-| Display    | Headed Chromium on a private 1920x1080 virtual display per session      |
+| Display    | One headed Chromium on a private 1920x1080 virtual display              |
 | Viewport   | 1440x900, with Noto fonts and software WebGL                            |
 | Time zone  | The owner's saved IANA time zone, or UTC when unknown or invalid        |
 | Language   | The owner's formatting locale, such as en-GB, sent as `Accept-Language` |
-| HTTP cache | Under `/tmp`, per session, outside saved profiles                       |
+| HTTP cache | Under `/tmp`, outside the owner's profile                               |
 
-Pi reads the page from agent-browser's accessibility snapshot, with `@eN` references, as plain text after the page URL. A snapshot returns up to 40,000 characters, and Pi reads the rest with an offset. Pi interprets the page and chooses controls. The server also reads the selected control's form method and destination for the trust check, and the page's visible text when it prepares a confirmation question.
+### One browser, a tab per session
+
+Nod runs one Chromium for the owner, with one profile that keeps cookies, logins and carts. Sessions share it, so two sessions on one website share its sign-in and cart. The chat, each task, each scheduled or background run and each subagent get their own window in that browser, so every session's page stays painted for screenshots and the live view. Each session has its own agent-browser session, attached to the browser over the DevTools protocol and pinned to its tab, so sessions act in parallel without touching each other's pages. All windows share the browser's network guard. Nod keeps one DevTools connection to the browser to place each session's window, track which tabs each session opened and route downloads.
+
+- **The browser stays up.** It starts on first use and runs while Nod runs.
+- **A session keeps its tab** for as long as it lives. Nothing else closes it: no other session, eviction or profile switch.
+- **Tabs a page opens belong to its session.** When a page opens a popup or a new tab, the session follows it, and returns to the page that opened it when it closes. `tab_list` and `tab_switch` show only the session's own tabs.
+- **The tabs close when their session ends**, such as when a task finishes or you stop it. The profile stays, so a later task on the same website is still signed in.
+- **Only you erase the profile**, with **Remove all data**.
+- **Downloads stay with their session.** The browser saves every download to one private folder. Nod moves each finished file to the session whose tab started it and deletes a file that no session's tab started.
+- **A lost session recovers on its next step.** Before each step, Nod checks the session's browser, its driver and its tab with one small read. If the driver stopped or the tab closed, Nod gives the session a new driver in the running browser. If the browser crashed or the browser service restarted, Nod first starts the browser again with the same profile. Either way it reopens the session's last page without the query string, and then runs the step. A session that stopped during an action doesn't reopen on its own, because the action may have happened: Pi opens the website again, checks the result there and never repeats the action. A browser crash can lose sign-ins from its last 30 seconds, because Chrome saves new cookies on a timer. A restart keeps them.
+
+Pi reads the page from agent-browser's accessibility snapshot, with `@eN` references, as plain text after the page URL. A snapshot returns up to 40,000 characters with link addresses, and Pi reads the rest with an offset. After any other action, Pi gets the first 10,000 characters of the page without link addresses, which keeps each step's context small; Pi takes a snapshot when it needs more. When an action keeps the same document URL as the previous observation in the same turn, Nod returns `(page unchanged)` when nothing changed, or an incremental line diff when the changed lines stay within 65% of the page, falling back to the full text otherwise; explicit `snapshot` calls (or `full: true`) always return the full page. Pi interprets the page and chooses controls. The server also reads the selected control's form method and destination for the trust check, and the page's visible text when it prepares a confirmation question. For a card payment, the browser reads the checkout page's visible text when it prepares the payment, after it enters the card and again just before it submits, and compares only the money amounts in it: those written with a currency symbol or code in the main page, not amounts inside payment frames or images or without a currency marker.
 
 A snapshot can use a CSS selector to read one part of the page. If the selector is invalid or no element matches it, Nod gets a specific reason and can take a snapshot of the whole page or choose a valid scope. The page stays open.
 
+Pi can run multi-step browser flows in one turn with the `browser_run` tool, which executes a short async JavaScript script in an isolated worker thread with a `node:vm` context and a JSON-bridged `page` helper (`open`, `snapshot`, `click`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `hover`, `drag`, `scroll`, `back`, `forward`, `reload`, `wait`, `evaluate`, `tabList`, `tabSwitch`, `acceptDialog`, `dismissDialog`, `screenshot`). Every step inside `browser_run` runs sequentially through the same trust check, origin/URL/target guards and turn lock as a direct `browser` call, skips intermediate page snapshots until the script calls `snapshot` or finishes, and pauses cleanly if a step needs the owner's approval (up to 20 steps or 30 seconds per call, after which the worker is terminated).
+
 A browser wait takes one condition: text to appear, a URL to match, or a page load state. `waitMs` sets how long to wait for that condition. If the call omits the condition or supplies more than one, Nod gets a validation error and can correct the wait on the same page.
 
-Browser hit tests convert viewport positions to document coordinates using the target page or frame's current scroll position. This keeps sign-in choices and the form shown to the trust check bound to the visible control after scrolling.
+Browser hit tests convert viewport positions to document coordinates using the target page or frame's current scroll position. This keeps the form shown to the trust check bound to the visible control after scrolling. A hit test finds the control a click would reach. A banner or dialog over the control blocks it, and Nod has to dismiss it first.
 
-For a private sign-in click, Nod keeps the control's position in its frame and its position in the main page. Nod calculates the position in the main page again before each check. It checks the visible point and live target from the main page, then sends one press and release through the checked frame's browser session. The page can still change between the check and the press. Nod does not retry input. The private picker still refuses a frame whose origin differs from the page's origin.
+Every browser command has a deadline: 60 seconds, or a wait's own timeout plus 30 seconds. That leaves room for agent-browser's own 30-second limit on each browser call, so only a browser that has stopped answering misses it. A session that misses its deadline, is interrupted or doesn't close within 5 seconds has its agent-browser process killed and its tab closed. The browser and other sessions' tabs keep running. A cancelled action requires an explicit open before that session can continue. A lost bridge response still requires recovery of the application namespace because the worker may have closed it. Nod never repeats the interrupted action during recovery. While a dialog is open, the observation is the dialog, and every action except open is refused until Pi accepts or dismisses it.
 
-Every browser command has a deadline: 60 seconds, or a wait's own timeout plus 30 seconds. That leaves room for agent-browser's own 30-second limit on each browser call, so only a browser that has stopped answering misses it. A browser that misses its deadline, is interrupted or doesn't close within 5 seconds is killed with all its Chromium processes. A cancelled action requires an explicit open or saved-session selection before that browser can continue. Once cancellation is acknowledged, other sessions keep their browsers and can continue. A lost bridge response still requires recovery of the application namespace because the worker may have closed it. Nod never repeats the interrupted action during recovery. While a dialog is open, the observation is the dialog, and every action except open is refused until Pi accepts or dismisses it.
+The owner's profile stays on the browser container's volume when Nod replaces the container, for example after a restart. Chromium's profile lock from the old container names a host that no longer exists. Before Chromium starts, Nod removes a lock whose `<host>-<pid>` target names another host, so the profile opens again. A lock from the current container, or one Nod can't read, stays. When the browser fails to start, Pi sees that no page opened and the reason the browser gave, with Nod's internal browser paths removed. When a browser command exceeds Nod's time limit, Pi sees that fixed reason. Any other failure outside the browser's own errors shows only the generic "The workspace browser could not complete this action. Try again." message.
 
-Profiles stay on the browser container's volume when Nod replaces the container, for example after a restart. Chromium's profile lock from the old container names a host that no longer exists. Before Chromium starts, Nod removes a lock whose `<host>-<pid>` target names another host, so the profile opens again. A lock from the current container, or one Nod can't read, stays. When the browser fails to start, Pi sees that no page opened and the reason the browser gave, with Nod's internal browser paths removed. When a browser command exceeds Nod's time limit, Pi sees that fixed reason. Any other failure outside the browser's own errors shows only the generic "The workspace browser could not complete this action. Try again." message.
-
-Known secret values (passwords, codes, card numbers and security codes) are removed from tool output and masked in screenshots; usernames and the cardholder name aren't secrets and stay visible. URL parameters that carry credentials, such as tokens and signatures, are hidden; other query parameters stay. When an action fails, Pi sees the browser's own error with known secrets removed. Pi uses saved profiles through `browser_session` and never reads their files. The code is in [`src/providers/agent-browser/`](https://github.com/n8n-io/nod/tree/main/src/providers/agent-browser).
+Known secret values (passwords, codes, card numbers and security codes) are removed from tool output and masked in screenshots; usernames and the cardholder name aren't secrets and stay visible. URL parameters that carry credentials, such as tokens and signatures, are hidden; other query parameters stay. When an action fails, Pi sees the browser's own error with known secrets removed. Pi never reads the browser profile's files. The code is in [`src/providers/agent-browser/`](https://github.com/n8n-io/nod/tree/main/src/providers/agent-browser).
 
 ## Browser handoff
 
-When Pi needs you in the browser, it calls `browser` with `action: handoff` and a clear instruction. Nod web shows the live tab in chat.
+When Pi needs you in the browser, it calls `browser` with `action: handoff` and a clear instruction. `sign_in` does the same when no saved login applies. Nod web shows the live tab in chat.
 
 ```mermaid
 sequenceDiagram
@@ -143,12 +155,14 @@ sequenceDiagram
   Note over Pi: Next turn takes a fresh snapshot
 ```
 
-- Each handoff identifies its waiting turn and browser. Input reaches only that browser while its question stays pending. Other sessions keep their own browsers.
+- Each handoff identifies its waiting turn and tab. Input reaches only that tab while its question stays pending. Other sessions keep their own tabs.
 - **Return to Nod** continues the session that asked, including a background session, without posting a message for you. Pi looks at the page to see what you did.
 - The panel scrolls into view once, when its first frame arrives. While it is open, the task ledger marks its task `browserHandoff`. With the full prompt, not the compact one for small context windows, the coordinator then points you to the panel instead of forwarding a message, because a task reply closes the handoff.
 - One bridge call carries frames out, newest first, and your input in. Each input is acknowledged after the browser applies it. Failures reach the view without retrying the input. Losing the connection rejects pending input and disables it until the view reconnects.
+- The panel's title shows the page's protocol, host and port, taken from the browser's current address, never from Pi. The path and query stay out.
 - Frames pause during credential entry. Passwords you type in the handoff join the known secrets.
-- An init script makes every passkey request fail at once and reports no passkey support, so a sign-in doesn't open a passkey prompt that the live view can't show.
+- Nod keeps the last account and password you typed on a page in memory only. An account pairs with a password only when you typed it on the same origin, during this handoff and before the password. When you select **Return to Nod**, Nod takes that login from the browser and keeps it in memory for 10 minutes; the reply says only that a login can be saved and for which host. Nod saves it to Vault under that origin only when you select **Save login to Vault**, and only for HTTPS or loopback origins. The saved login then follows the [website matching](/trust/vault/#website-matching) rules.
+- An init script makes every passkey request fail at once and reports no passkey support, so a sign-in doesn't open a passkey prompt that the live view can't show. Nod adds it to every tab, popup and frame before the page's own scripts run.
 
 :::caution[Limits]
 The workspace can reach public internet addresses. Source installs and self-hosted servers use a separate firewall container. It blocks private and reserved IPv4 addresses, including cloud metadata services, and all external IPv6 traffic. The workspace starts only after the firewall is ready and has no permission to change its rules. Local workspace services remain available through loopback. The desktop app's local runtime also blocks private and reserved addresses. The browser reaches only public addresses. Inside the browser container, Chromium runs with its own sandbox turned off; the container is the boundary.

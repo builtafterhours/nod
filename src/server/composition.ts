@@ -1,20 +1,23 @@
 import { transaction } from './transaction.ts';
-import { mkdir } from 'node:fs/promises';
+import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { isEnterKey } from '../shared/browser-keys.ts';
 import { z } from 'zod';
 import {
   appConfirmation,
+  ContextLimitError,
+  ModelRequestError,
+  OutputLimitError,
   type Agent,
   type BrowserStep,
   type RuntimeObservation,
 } from '../ports/agent.ts';
 import {
   apiKeyConnectionProviders,
-  lightestEffort,
+  checkEffort,
   modelProviderInfo,
   modelProviderNames,
   modelProviders,
@@ -42,7 +45,6 @@ import { captureConnectionInventory } from './analytics-connections.ts';
 import {
   BrowserActionError,
   type BrowserAction,
-  type BrowserPage,
   type Computer,
   type Workspace,
 } from '../ports/computer.ts';
@@ -54,7 +56,6 @@ import { hasWorkspaceFiles, saveIntegrationFiles } from './integration-files.ts'
 import { privateEmailResult } from './integration-result.ts';
 import { createMailCheck } from './mail-check.ts';
 import type { CredentialKeyStore } from '../ports/key-store.ts';
-import type { PasswordManager } from '../ports/password-manager.ts';
 import type { Trash } from '../ports/trash.ts';
 import type { DesktopControl } from '../ports/desktop.ts';
 import { desktopTrash } from '../providers/trash.ts';
@@ -89,11 +90,6 @@ import { createSlackTransport } from '../providers/chat-sdk/slack.ts';
 import { combineMessagingTransports } from '../providers/chat-sdk/combined.ts';
 import { createChatSdkSetupVerifier } from '../providers/chat-sdk/settings.ts';
 import { createContainerBrowserComputer } from '../providers/container-browser/index.ts';
-import {
-  createOnePassword,
-  desktopOnePassword,
-  forkedOnePassword,
-} from '../providers/onepassword/index.ts';
 import { createComposioProvider } from '../providers/composio/integrations.ts';
 import { createComposioProxy } from '../providers/composio/proxy.ts';
 import {
@@ -101,6 +97,7 @@ import {
   ownerAddress,
   ownerFetch,
   publicHttps,
+  safeRemoteFetch,
 } from '../providers/discovered/remote.ts';
 import { createDiscoveredOAuth } from '../providers/discovered/oauth.ts';
 import { createDiscoveredConnections } from './discovered-connections.ts';
@@ -133,10 +130,12 @@ import { createFeedbackRedactor } from './feedback-redaction.ts';
 import { withFailureLog, type FailureLogSink } from './failure-log.ts';
 import { createPiMemoryCurator } from '../providers/pi/memory-curator.ts';
 import { createPublicLinkPreviewProvider } from '../providers/public-web/link-preview.ts';
+import { createGoogleFlights } from '../providers/google-flights.ts';
+import type { FlightSearch } from '../ports/flights.ts';
 import { createAgentRuntime } from '../runtime/index.ts';
 import { coreSkills } from '../runtime/prompt.ts';
 import { createApp } from './app.ts';
-import { credentialRequestKey, traceKey } from './access.ts';
+import { traceKey } from './access.ts';
 import { createWorkAdmission, createWorkConsumers } from './work-admission.ts';
 import { createWritingStyleLearning } from './writing-style.ts';
 import { createChatVerification } from './chat-verification.ts';
@@ -160,19 +159,26 @@ import type { TrustBasis } from './trust-basis.ts';
 import {
   validateInstructionRevision,
   validateScheduledInstructions,
-  instructionSourceMessageIds,
   type InstructionRevision,
 } from './owner-instructions.ts';
-import { captureDraftInstructions, completeDraftInstructions } from './draft-instructions.ts';
 import { localArtifacts } from './artifacts.ts';
 import { memoryFileName, memoryMarkdown } from '../shared/memory-export.ts';
 import { createChannels } from './channels.ts';
+import { channelConnected, createPhoneOffer } from './phone-offer.ts';
 import { createChannelSettings, managedChannelEnvironment } from './channel-settings.ts';
 import { ChannelMediaFailure, createChannelMedia } from './channel-media.ts';
 import { createChannelSessionStore } from './channel-session.ts';
-import { configuration, dataRoot, desktopMode, ownerId, publicOrigin } from './config.ts';
+import {
+  configuration,
+  dataRoot,
+  desktopMode,
+  developmentMode,
+  ownerId,
+  publicOrigin,
+} from './config.ts';
 import { createAccountStore } from './account-store.ts';
 import { createModelTraces, type ModelTraceGate } from './traces.ts';
+import { createTurnTraces } from './turn-traces.ts';
 import { runtimeAccount } from './account-profile.ts';
 import { createAccountSession } from './account.ts';
 import { connectedGmail } from '../shared/onboarding.ts';
@@ -195,9 +201,9 @@ import {
   createTextRedactor,
   environmentSecrets,
 } from './redaction.ts';
-import { createLedger, limitsInput } from './ledger.ts';
+import { createLedger, limitsInput, spendingLimitReached } from './ledger.ts';
 import { createActivityLog } from './activity-log.ts';
-import { actionTarget } from './action-presentation.ts';
+import { actionTarget, objectIds, recordedTitle } from './action-presentation.ts';
 import { usageFileName, usagePdf } from './usage-report.ts';
 import { buildFeedbackReport, type FeedbackReportOptions } from './bug-report.ts';
 import { registerFeedback } from './feedback.ts';
@@ -206,6 +212,8 @@ import { createPersonalService } from './personal.ts';
 import { createOnboardingSuggestions } from './onboarding-suggestions.ts';
 import { createOnboardingProfile } from './onboarding-profile.ts';
 import { createMemoryLearning, initializeMemoryLearning } from './memory-learning.ts';
+import { createProcedureCurator } from './procedure-curator.ts';
+import { createScheduleIdeas } from './schedule-ideas.ts';
 import { createMemoryService, importMemoryFile } from './memory.ts';
 import { createMemoryRecall } from './memory-recall.ts';
 import { createLearnedSkills } from './learned-skills.ts';
@@ -225,12 +233,11 @@ import {
   lockThread,
   reactToAssistantMessage,
   resumeAfterConnection,
-  resumeAfterCredentials,
   resumeAfterPayment,
-  retryCredentials,
   startThreadWorkers,
   stopSignal,
   stopThreadWorkers,
+  sweepExpiredTurns,
   withTurnLock,
   workOrigin,
   type TurnRef,
@@ -238,7 +245,7 @@ import {
 import type { VaultActivityReason } from '../shared/contracts.ts';
 import { createTriage, getPreferences } from './triage.ts';
 import { createTasks } from './tasks.ts';
-import { createActivity } from './activity.ts';
+import { createActivity, createActivityLine } from './activity.ts';
 import {
   checkedKeyStore,
   createVault,
@@ -248,7 +255,6 @@ import {
 } from './vault.ts';
 import { createVaultAccess } from './vault-access.ts';
 import { createPayments } from './payments.ts';
-import { BrowserConnectionError, createBrowserConnections } from './browser-connections.ts';
 import { cachedIcons, registerLinkOpened } from './link-previews.ts';
 import { appPages } from '../shared/app-links.ts';
 export interface ApplicationAdapters {
@@ -267,12 +273,12 @@ export interface ApplicationAdapters {
   integrations: IntegrationProvider;
   observations?: ObservationProvider[];
   keyStore: CredentialKeyStore;
-  passwordManager?: PasswordManager;
   trash?: Trash;
   desktop?: DesktopControl;
   keepAwake?: KeepAwake;
   localFilesHome?: string;
   memoryCurator?: MemoryCurator;
+  recallCurator?: MemoryCurator;
   classificationCurator?: MemoryCurator;
   imageCurator?: MemoryCurator;
   onboardingCurator?: MemoryCurator;
@@ -282,6 +288,7 @@ export interface ApplicationAdapters {
   trustCurator?: MemoryCurator;
   messaging?: MessagingTransport;
   linkPreviews?: LinkPreviewProvider;
+  flights?: FlightSearch;
   feedback?: FeedbackDelivery;
   traces?: ModelTraceGate;
   telemetry?: UsageTelemetry;
@@ -354,6 +361,7 @@ export function modelEnvironment(
 
 export function createDefaultAdapters(
   env: Record<string, string | undefined> = process.env,
+  computer?: { ready(signal?: AbortSignal): Promise<void>; available(): boolean },
 ): ApplicationAdapters {
   const bootstrap = modelEnvironment(env);
   const { provider } = bootstrap;
@@ -412,6 +420,12 @@ export function createDefaultAdapters(
     }),
     env.NOD_APP_VERSION,
   );
+  const captureOnly = {
+    active: () => false,
+    record: () => {},
+    capturing: () => traces.capturing(),
+    capture: (...args: Parameters<typeof traces.capture>) => traces.capture(...args),
+  };
   const modelCurator = createPiMemoryCurator({
     get provider() {
       return models.current.provider;
@@ -428,12 +442,12 @@ export function createDefaultAdapters(
       const access = await models.resolve();
       return {
         ...access,
-        effort: lightestEffort(access.definition.choice.efforts),
+        effort: checkEffort(access.definition.choice.efforts),
         ...(access.textModel
           ? {
               textModel: {
                 ...access.textModel,
-                effort: lightestEffort(access.textModel.definition.choice.efforts),
+                effort: checkEffort(access.textModel.definition.choice.efforts),
               },
             }
           : {}),
@@ -522,16 +536,17 @@ export function createDefaultAdapters(
     },
     models,
     agent: createPiAgent({
-      resolve: (choice) => models.resolve(false, choice),
+      resolve: (choice) => models.candidates(choice),
       provider,
       model,
       sessionRoot: join(dataRoot, 'sessions'),
       configRoot: join(dataRoot, 'pi'),
       traces,
     }),
-    computer: createContainerBrowserComputer({ dataRoot, container: env.BROWSER_CONTAINER }),
-    passwordManager: createOnePassword({
-      open: desktopMode ? desktopOnePassword() : forkedOnePassword(env.NOD_APP_VERSION || 'source'),
+    computer: createContainerBrowserComputer({
+      dataRoot,
+      container: env.BROWSER_CONTAINER,
+      ready: computer?.ready,
     }),
     trash: desktopMode ? desktopTrash() : undefined,
     desktop: desktopMode ? desktopControl() : undefined,
@@ -539,6 +554,8 @@ export function createDefaultAdapters(
     workspace: createDockerWorkspace({
       container: env.WORKSPACE_CONTAINER || 'nod-workspace',
       workspaceRoot: join(dataRoot, 'workspaces'),
+      ready: computer?.ready,
+      available: computer?.available,
     }),
     localSpeech,
     speechInputFormat: (voice) => {
@@ -629,12 +646,21 @@ export function createDefaultAdapters(
     integrationBrowser,
     keyStore,
     memoryCurator: modelCurator,
+    recallCurator: createPiMemoryCurator({
+      get provider() {
+        return models.current.provider;
+      },
+      resolve: () => models.candidates(undefined, true),
+      configured: () => models.configured,
+      traces,
+    }),
     trustCurator: createPiMemoryCurator({
       get provider() {
         return models.current.provider;
       },
       resolve: () => models.resolveClassification(true),
       configured: () => models.hasClassificationModel(true),
+      traces: captureOnly,
     }),
     classificationCurator: createPiMemoryCurator({
       get provider() {
@@ -642,6 +668,7 @@ export function createDefaultAdapters(
       },
       resolve: () => models.resolveClassification(),
       configured: () => models.hasClassificationModel(),
+      traces: captureOnly,
     }),
     imageCurator: createPiMemoryCurator({
       get provider() {
@@ -673,16 +700,15 @@ export function createDefaultAdapters(
         if (
           configured.WHATSAPP_ENABLED !== 'true' ||
           configured.WHATSAPP_POLICY_CONFIRMED !== 'true' ||
-          (mode !== 'bot' && mode !== 'self-chat') ||
-          (mode === 'bot' && !/^\d{7,15}$/.test(configured.WHATSAPP_ALLOWED_NUMBER ?? ''))
+          !['linked', 'bot', 'self-chat'].includes(mode ?? '')
         )
           return combineMessagingTransports(createChatSdkTransport(pool, configured), slack);
         return combineMessagingTransports(
           createChatSdkTransport(pool, { ...configured, WHATSAPP_ENABLED: 'false' }),
           slack,
           createWhatsAppLinkedTransport({
-            mode,
-            allowedNumber: configured.WHATSAPP_ALLOWED_NUMBER,
+            allowedNumber: configured.WHATSAPP_ALLOWED_NUMBER || undefined,
+            allowedLid: configured.WHATSAPP_ALLOWED_LID || undefined,
             store: createChannelSessionStore({ pool, ownerId, keyStore }),
             onDrop: (drop) =>
               logFailure('channel_message_dropped', null, { provider: 'whatsapp', ...drop }),
@@ -691,6 +717,7 @@ export function createDefaultAdapters(
       },
     },
     linkPreviews: createPublicLinkPreviewProvider(),
+    flights: createGoogleFlights(),
     onboardingEmail: createN8nOnboardingEmail({
       url:
         env.NOD_ONBOARDING_EMAIL_URL ??
@@ -703,6 +730,8 @@ export function createDefaultAdapters(
     },
   };
 }
+
+const devTools = developmentMode && !desktopMode;
 
 function alternativeModel(models: ApplicationAdapters['models']) {
   const view = models?.view();
@@ -718,7 +747,7 @@ function alternativeModel(models: ApplicationAdapters['models']) {
     ? {
         connectionId: other.id,
         modelId: choice.id,
-        effort: defaultEffort(other.provider, choice),
+        effort: defaultEffort(choice),
         label: `${modelProviderNames[other.provider]} · ${choice.name}`,
       }
     : undefined;
@@ -730,7 +759,8 @@ export async function createApplication(
     workers?: boolean;
     channels?: boolean;
     heartbeat?: boolean;
-    runtimeReady?: Promise<void>;
+    rateLimit?: boolean;
+    starting?: (step: string) => void;
   } = {},
 ) {
   const diagnostics: {
@@ -764,7 +794,8 @@ async function initializeApplication(
     workers?: boolean;
     channels?: boolean;
     heartbeat?: boolean;
-    runtimeReady?: Promise<void>;
+    rateLimit?: boolean;
+    starting?: (step: string) => void;
   },
   diagnostics: {
     log?: Awaited<ReturnType<typeof createFeedbackLog>>;
@@ -838,32 +869,12 @@ async function initializeApplication(
   const admission = createWorkAdmission();
   const consumers = createWorkConsumers();
   const closing = new AbortController();
-  if (options.runtimeReady) await consumers.pause();
-  const runtimeReady =
-    options.runtimeReady?.then(() => {
-      if (!closing.signal.aborted) return consumers.resume();
-    }) ?? Promise.resolve();
-  void runtimeReady.catch(() => {});
-  async function prepareRuntime(signal: AbortSignal) {
-    const lifetime = AbortSignal.any([signal, closing.signal]);
-    lifetime.throwIfAborted();
-    let aborted: () => void;
-    try {
-      await Promise.race([
-        runtimeReady,
-        new Promise<never>((_, reject) => {
-          aborted = () => reject(lifetime.reason);
-          lifetime.addEventListener('abort', aborted, { once: true });
-        }),
-      ]);
-    } finally {
-      lifetime.removeEventListener('abort', aborted!);
-    }
-  }
   const privacyNotice = await loadPrivacyNoticeFile(process.env.NOD_PRIVACY_NOTICE_FILE);
   await mkdir(dataRoot, { recursive: true, mode: 0o700 });
+  options.starting?.('database');
   await initializeDatabase();
   await adapters.initialize?.();
+  options.starting?.('threads');
   await initializeThreads();
   const artifacts = localArtifacts;
   async function sweepArtifacts() {
@@ -932,10 +943,12 @@ async function initializeApplication(
     ? ledger.curator(adapters.onboardingCurator)
     : curator;
   void adapters.models?.setSelectionCheck(() =>
-    onboardingCurator.curate(
-      { task: 'check', instructions: 'Return only {"ok":true}.', input: {}, automatic: false },
-      AbortSignal.timeout(30_000),
-    ),
+    onboardingCurator.curate({
+      task: 'check',
+      instructions: 'Return only {"ok":true}.',
+      input: {},
+      automatic: false,
+    }),
   );
   const decisions = adapters.decisions && ledger.decisions(adapters.decisions);
   const review: ModelReview = async (instructions, input, signal, question, responseSchema) => {
@@ -972,6 +985,7 @@ async function initializeApplication(
     documentation: createDocumentation(
       fileURLToPath(new URL('../../docs/src/content/docs/', import.meta.url)),
     ),
+    flights: adapters.flights,
     computer,
     workspace,
     redactError: createErrorRedactor(secrets),
@@ -1031,6 +1045,7 @@ async function initializeApplication(
     },
   });
   const memoryStore = createPostgresObjectStore({ database: pool, ownerId });
+  options.starting?.('memory');
   await memoryStore.initialize();
   await importMemoryFile(memoryStore, join(dataRoot, 'objects', 'memory'));
   const memory = createMemoryService({
@@ -1084,9 +1099,20 @@ async function initializeApplication(
           }
         : undefined,
   });
-  const memoryRecall = createMemoryRecall({ pool, ownerId, memory, curator });
+  const memoryRecall = createMemoryRecall({
+    pool,
+    ownerId,
+    memory,
+    curator: adapters.recallCurator ? ledger.curator(adapters.recallCurator) : curator,
+  });
   const writingStyle = createWritingStyleLearning({ memory, curator });
   let channels: Awaited<ReturnType<typeof createChannels>> | undefined;
+  const phoneOffer = createPhoneOffer({
+    pool,
+    ownerId,
+    channels: async (client) => channels?.status(client),
+    refresh,
+  });
   const communication = createCommunication({
     pool,
     ownerId,
@@ -1110,13 +1136,25 @@ async function initializeApplication(
     curator,
     analytics: captureAnalytics,
   });
+  const builtInSkillNames = [...skillLibrary.catalog.map((skill) => skill.name), ...coreSkills];
   const learnedSkills = createLearnedSkills({
     memory,
     curator,
-    builtIn: [...skillLibrary.catalog.map((skill) => skill.name), ...coreSkills],
+    builtIn: builtInSkillNames,
     redact: createErrorRedactor(secrets),
     analytics: captureAnalytics,
   });
+  const procedureCurator = createProcedureCurator({
+    pool,
+    ownerId,
+    memory,
+    learnedSkills,
+    curator,
+    builtIn: builtInSkillNames,
+    redact: createErrorRedactor(secrets),
+    consumers,
+  });
+  const turnUsedSkills = new Map<string, Set<string>>();
   let retireScheduleConfirmations:
     | ((client: import('pg').PoolClient, id: string, waitForSend: boolean) => Promise<void>)
     | undefined;
@@ -1127,6 +1165,8 @@ async function initializeApplication(
     scheduler: boss,
     enqueueTurn,
     refresh,
+    ownerChannel: (client) => channels?.ownerChannel(client) ?? Promise.resolve('web'),
+    phoneOffer,
     retireScheduleConfirmations: (client, id, waitForSend) => {
       if (!retireScheduleConfirmations) throw new Error('Approvals are not ready.');
       return retireScheduleConfirmations(client, id, waitForSend);
@@ -1187,7 +1227,7 @@ async function initializeApplication(
             adapters.models!.paused({ kind: 'schedule', schedule: model }),
         }
       : {}),
-    watchable: async (connectionIds) => integrations.watchable(connectionIds),
+    watchable: (connectionIds, client) => integrations.watchable(connectionIds, client),
     watchState: async (connectionIds) => integrations.watchState(connectionIds),
   });
   await personal.initialize({ workers: options.workers });
@@ -1197,6 +1237,76 @@ async function initializeApplication(
     analytics: captureAnalytics,
     refresh,
     clearBrowser: (id) => adapters.computer.clear(id),
+    evaluateWakeCheck: async (threadId, taskId, check) => {
+      if (check.kind === 'file_exists') {
+        const taskRoot = resolve(dataRoot, 'workspaces', threadId, 'tasks', taskId);
+        const full = resolve(taskRoot, check.target);
+        if (!full.startsWith(`${taskRoot}/`) && full !== taskRoot) return { changed: false };
+        const realTaskRoot = await realpath(taskRoot).catch(() => taskRoot);
+        const info = await lstat(full).catch(() => null);
+        if (!info || info.isSymbolicLink() || (!info.isFile() && !info.isDirectory())) {
+          return check.baseline === 'absent'
+            ? { changed: false, baseline: 'absent' }
+            : { changed: false, baseline: 'absent' };
+        }
+        const realFull = await realpath(full).catch(() => null);
+        if (!realFull || (!realFull.startsWith(`${realTaskRoot}/`) && realFull !== realTaskRoot))
+          return { changed: false };
+        if (check.baseline === 'present') return { changed: false, baseline: 'present' };
+        return {
+          changed: true,
+          baseline: 'present',
+          summary: `Workspace path ${check.target} is now present.`,
+        };
+      }
+      const response = await safeRemoteFetch(check.target, {
+        method: 'GET',
+        headers: { accept: 'text/plain, text/html, application/json;q=0.9, */*;q=0.5' },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) {
+        const fingerprint = `http:${response.status}`;
+        if (!check.baseline || check.baseline === fingerprint)
+          return { changed: false, baseline: fingerprint };
+        return {
+          changed: true,
+          baseline: fingerprint,
+          summary: `URL returned HTTP ${response.status}.`,
+        };
+      }
+      const reader = response.body?.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      const limit = 65_536;
+      if (reader) {
+        try {
+          while (total < limit) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value?.byteLength) {
+              const take = Math.min(value.byteLength, limit - total);
+              chunks.push(take === value.byteLength ? value : value.subarray(0, take));
+              total += take;
+            }
+          }
+        } finally {
+          await reader.cancel().catch(() => {});
+        }
+      }
+      const hash = createHash('sha256');
+      for (const chunk of chunks) hash.update(chunk);
+      const fingerprint = hash.digest('hex');
+      if (!check.baseline) return { changed: false, baseline: fingerprint };
+      if (fingerprint === check.baseline) return { changed: false, baseline: fingerprint };
+      return {
+        changed: true,
+        baseline: fingerprint,
+        summary: `Content at ${check.target} changed.`,
+      };
+    },
+    onTaskDone: (taskId) => {
+      if (options.workers !== false) void procedureCurator.enqueue(taskId);
+    },
     ...(adapters.models
       ? { validateModel: (choice: ModelSelection) => adapters.models!.validateChoice(choice) }
       : {}),
@@ -1270,11 +1380,14 @@ async function initializeApplication(
     },
     sweep: async () => {
       await sweepArtifacts();
+      await sweepExpiredTurns().catch((error) => logFailure('turn_lease_sweep', error));
       await tasks.wakeDue().catch((error) => logFailure('task_wake', error));
-      await vault.forgetExpiredHolds().catch((error) => logFailure('vault_expiry', error));
     },
+    minute: () =>
+      onboardingSuggestions.offer().catch((error) => logFailure('onboarding_offer_failed', error)),
     due: () => proactivity.due(),
   });
+  options.starting?.('apps');
   const grantVault = await createAppGrantVault(pool, {
     ownerId,
     keyStore: adapters.keyStore,
@@ -1332,7 +1445,6 @@ async function initializeApplication(
   let vault!: Awaited<ReturnType<typeof createVault>>;
   let vaultAccess!: Awaited<ReturnType<typeof createVaultAccess>>;
   let payments!: Awaited<ReturnType<typeof createPayments>>;
-  let browserConnections!: Awaited<ReturnType<typeof createBrowserConnections>>;
   const previews = adapters.linkPreviews;
   const icon = previews ? cachedIcons((origin) => previews.icon(origin)) : undefined;
   const computerUse = createComputerUse(pool, ownerId, { desktop: adapters.desktop });
@@ -1384,62 +1496,31 @@ async function initializeApplication(
     callbackReturnTo: desktopMode ? 'window' : undefined,
     discovered,
     browserAccounts: (client) => vault.list(ownerId, client),
-    browserConnections: (client) => browserConnections.list(client),
     icon,
   });
+  const scheduleIdeas = createScheduleIdeas({
+    pool,
+    ownerId,
+    curator,
+    memory: () => memory.load(),
+    limitReached: async () => Boolean(await ledger.reachedLimit()),
+    apps: async () => (await integrations.connectedApps()).map((app) => app.slug),
+    run: (work) => analytics.withSystemWork(ownerId, 'schedule_ideas', work),
+  });
+  await scheduleIdeas.initialize();
   vault = await createVault(pool, {
     signal: closing.signal,
     analytics: captureAnalytics,
-    refresh,
     keyStore: adapters.keyStore,
-    requestKey: Buffer.from(await credentialRequestKey(dataRoot), 'base64url'),
-    resume: resumeAfterCredentials,
-    retry: retryCredentials,
     inject: computer.injectCredentials,
     page: computer.currentPage,
-    signInMethods: computer.signInMethods,
-    selectSignInMethod: computer.selectSignInMethod,
-    checkMethods: async (turn, methods) => {
-      for (const { selector, page } of methods) {
-        const step = { action: 'click' as const, selector };
-        const verdict = await trust.check(
-          turn,
-          'NOD_browser',
-          browserStepArgs({ step, page, typed: [], subagent: false }),
-        );
-        if (verdict.confirm)
-          throw new Error(
-            'This control needs the normal browser confirmation before it can run. Choose only sign-in methods covered by the owner’s request.',
-          );
-      }
-    },
-    emailCode: (input, signal) => integrations.emailCode(ownerId, input, signal),
     icon,
-    passwordManager: adapters.passwordManager,
     onOwnerUse: (entry, client) => vaultAccess.ownerUse(entry, client),
-    onUse: (use, client) =>
-      vaultAccess.used(
-        { threadId: use.threadId, turnId: use.turnId },
-        {
-          origin: use.origin,
-          reason: use.reason,
-          ...(use.entryId ? { itemId: use.entryId } : {}),
-        },
-        client,
-      ),
-  });
-  browserConnections = await createBrowserConnections(pool, {
-    analytics: captureAnalytics,
-    analyticsConsent,
-    ownerId,
-    computer,
-    refresh,
   });
   const chatVerification = await createChatVerification(pool, {
     ownerId,
     present: communication.present,
     keyStore: adapters.keyStore,
-    submitCode: vault.submitChatCode,
     submitPayment: (turnId, code, paymentId) => payments.submitCode(turnId, code, paymentId),
     refresh,
   });
@@ -1451,7 +1532,6 @@ async function initializeApplication(
       readOnly: _readOnly,
       expectUrl: _expectUrl,
       expectTarget: _expectTarget,
-      expectSelections: _expectSelections,
       ...command
     } = step as BrowserAction;
     return {
@@ -1472,25 +1552,9 @@ async function initializeApplication(
     const form = value as { method?: unknown; to?: unknown } | string | undefined;
     return typeof form === 'object' ? `${String(form.method)} ${String(form.to)}` : String(form);
   };
-  const sameBrowserTarget = (current: BrowserPage | undefined, args: Record<string, unknown>) =>
-    current?.origin === args.website &&
-    current?.url === args.page &&
-    current?.dialog === args.dialog &&
-    current?.target === args.target &&
-    isDeepStrictEqual(current?.controls?.length ? current.controls : undefined, args.control) &&
-    isDeepStrictEqual(
-      current?.dropTarget?.length ? current.dropTarget : undefined,
-      args.dropTarget,
-    ) &&
-    formSent(current?.submits) === formSent(args.submits);
   const replayBrowserStep = async (
     args: Record<string, unknown>,
-    provenance: {
-      threadId: string;
-      turnId: string;
-      signal?: AbortSignal;
-      details?: Record<string, unknown>;
-    },
+    provenance: { threadId: string; turnId: string; signal?: AbortSignal },
   ) => {
     const command = args.command as Omit<BrowserAction, 'action'> & {
       action: BrowserAction['action'] | 'upload';
@@ -1512,26 +1576,22 @@ async function initializeApplication(
         command.action === 'upload'
           ? { action: 'click', selector: String(command.selector) }
           : (command as BrowserAction),
-        provenance.signal,
       )
       .catch(() => undefined);
-    provenance.signal?.throwIfAborted();
-    if (!sameBrowserTarget(current, args)) throw notRun();
-    const expectSelections = provenance.details?.verifiedBrowserSelections;
     if (
-      typeof expectSelections !== 'string' ||
-      current?.currentSelections?.incomplete ||
-      current?.currentSelections?.binding !== expectSelections
+      current?.origin !== expectOrigin ||
+      current.url !== args.page ||
+      current.dialog !== args.dialog ||
+      current.target !== args.target ||
+      !isDeepStrictEqual(current.controls?.length ? current.controls : undefined, args.control) ||
+      !isDeepStrictEqual(
+        current.dropTarget?.length ? current.dropTarget : undefined,
+        args.dropTarget,
+      ) ||
+      formSent(current.submits) !== formSent(args.submits)
     )
-      throw Object.assign(
-        new BrowserActionError(
-          'browser_target_changed',
-          current?.currentSelections?.incomplete ??
-            'The saved current selections could not be verified.',
-        ),
-        { notRun: true },
-      );
-    const selectionBinding = { expectSelections };
+      throw notRun();
+    if (provenance.signal?.aborted) throw notRun();
     try {
       const page =
         command.action === 'upload'
@@ -1548,7 +1608,6 @@ async function initializeApplication(
                 expectOrigin,
                 expectUrl: String(args.page),
                 ...(args.target ? { expectTarget: String(args.target) } : {}),
-                ...selectionBinding,
               },
               provenance.signal,
             )
@@ -1559,14 +1618,13 @@ async function initializeApplication(
                 expectOrigin,
                 expectUrl: String(args.page),
                 ...(args.target ? { expectTarget: String(args.target) } : {}),
-                ...selectionBinding,
               },
               provenance.signal,
             );
       return { url: page.url, page: page.text };
     } catch (error) {
       if (error instanceof BrowserActionError && error.code === 'browser_target_changed')
-        throw Object.assign(error, { notRun: true });
+        throw notRun();
       throw error;
     }
   };
@@ -1578,79 +1636,8 @@ async function initializeApplication(
       });
     return feedbackDrafts;
   };
-  const withDraftLock = <T>(
-    turn: TurnRef,
-    signal: AbortSignal | undefined,
-    write: (client: import('pg').PoolClient) => Promise<T>,
-  ) =>
-    transaction(
-      async (client) => {
-        if ((await lockThread(client)).id !== turn.threadId)
-          throw Object.assign(new Error('The instruction conversation is no longer active.'), {
-            notRun: true,
-          });
-        return withTurnLock(signal ? { turnId: turn.turnId, signal } : turn.turnId, write, client);
-      },
-      pool,
-      signal,
-    );
-  const beginDraft = async (
-    action: string,
-    args: Record<string, unknown>,
-    turn: TurnRef,
-    signal?: AbortSignal,
-  ) => {
-    if (!['GMAIL_CREATE_EMAIL_DRAFT', 'GMAIL_UPDATE_DRAFT'].includes(action)) return;
-    const origin = await turnOrigin(turn.turnId);
-    if (!origin) throw new Error('The draft turn is no longer available.');
-    const connectionId = String(args.connectionId ?? '');
-    return withDraftLock(turn, signal, async (client) => {
-      const binding = await integrations.binding(connectionId, client);
-      if (!binding) throw new Error('The Gmail account is no longer available for this draft.');
-      return {
-        id: await captureDraftInstructions(
-          client,
-          ownerId,
-          turn,
-          origin,
-          connectionId,
-          binding,
-          args,
-        ),
-        binding,
-      };
-    });
-  };
-  const finishDraft = async (
-    pending: { id: string } | undefined,
-    action: string,
-    args: Record<string, unknown>,
-    turn: TurnRef,
-    result: unknown,
-    binding: string | undefined,
-    signal?: AbortSignal,
-  ) => {
-    if (pending)
-      await withDraftLock(turn, signal, (client) =>
-        completeDraftInstructions(client, ownerId, pending.id, result, args.draft_id),
-      );
-    if (['GMAIL_DELETE_DRAFT', 'GMAIL_SEND_DRAFT'].includes(action))
-      await withDraftLock(turn, signal, (client) =>
-        client.query(
-          'DELETE FROM draft_instructions WHERE owner_id=$1 AND thread_id=$2 AND connection_id=$3 AND draft_id=$4 AND binding=$5',
-          [ownerId, turn.threadId, args.connectionId, args.draft_id, binding],
-        ),
-      );
-  };
   const approvals = await createApprovals(
     async (action, args, provenance) => {
-      if (action === 'GMAIL_SEND_DRAFT')
-        throw Object.assign(
-          new Error(
-            'Nod cannot verify the complete saved Gmail draft from this confirmation. Prepare the complete message before asking to send it.',
-          ),
-          { notRun: true },
-        );
       if (
         action !== 'NOD_read_source' &&
         (
@@ -1751,9 +1738,7 @@ async function initializeApplication(
                         const verifiedBinding =
                           typeof savedBinding === 'string' ? savedBinding : undefined;
                         if (
-                          (action === 'CONNECTED_HTTP' ||
-                            action === 'CONNECTED_MCP_CALL' ||
-                            action === 'GMAIL_SEND_EMAIL') &&
+                          (action === 'CONNECTED_HTTP' || action === 'CONNECTED_MCP_CALL') &&
                           !verifiedBinding
                         )
                           throw Object.assign(
@@ -1762,17 +1747,13 @@ async function initializeApplication(
                             ),
                             { notRun: true },
                           );
-                        if (
-                          action === 'GMAIL_DELETE_MESSAGE' ||
-                          action === 'GMAIL_DELETE_DRAFT' ||
-                          action === 'GMAIL_SEND_EMAIL'
-                        ) {
+                        if (action === 'GMAIL_DELETE_MESSAGE' || action === 'GMAIL_DELETE_DRAFT') {
                           const currentBinding = await integrations
                             .binding(String(args.connectionId ?? ''))
                             .catch((error: unknown) => {
                               throw Object.assign(
                                 new Error(
-                                  `Nod could not check the selected Gmail account: ${safeIntegrationFailure(error)}`,
+                                  `Nod could not check the selected Gmail account for deletion: ${safeIntegrationFailure(error)}`,
                                 ),
                                 { notRun: true },
                               );
@@ -1882,7 +1863,6 @@ async function initializeApplication(
                             .object({
                               rules: z.string(),
                               standingInstruction: z.string().optional(),
-                              sourceMessageIds: z.array(z.uuid()).optional(),
                               chat: z
                                 .object({ threadId: z.uuid(), id: z.uuid() })
                                 .strict()
@@ -1902,12 +1882,7 @@ async function initializeApplication(
                             !instruction.success ||
                             (origin.source === 'event' &&
                               instruction.data.standingInstruction === undefined) ||
-                            (origin.source === 'schedule' &&
-                              (!origin.scheduleInstruction ||
-                                !isDeepStrictEqual(
-                                  instruction.data.sourceMessageIds,
-                                  instructionSourceMessageIds(origin.scheduleInstruction),
-                                ))) ||
+                            (origin.source === 'schedule' && !origin.scheduleInstruction) ||
                             !saved ||
                             typeof saved !== 'object' ||
                             Array.isArray(saved) ||
@@ -1932,11 +1907,7 @@ async function initializeApplication(
                                     turnLock,
                                     async () => {
                                       if (origin.source === 'schedule')
-                                        await validateScheduledInstructions(
-                                          client,
-                                          ownerId,
-                                          origin.scheduleInstruction,
-                                        );
+                                        validateScheduledInstructions(origin.scheduleInstruction);
                                       await validateInstructionRevision(
                                         client,
                                         ownerId,
@@ -2001,19 +1972,6 @@ async function initializeApplication(
                                 );
                               })
                           : args;
-                        const draft = await beginDraft(action, ready, turn, provenance.signal);
-                        let gmailSender: string | undefined;
-                        if (action === 'GMAIL_SEND_EMAIL') {
-                          const sender = (
-                            provenance.details?.account as { identity?: unknown } | undefined
-                          )?.identity;
-                          if (typeof sender !== 'string' || !sender.trim())
-                            throw Object.assign(
-                              new Error('The Gmail confirmation has no verified sender identity.'),
-                              { notRun: true },
-                            );
-                          gmailSender = sender;
-                        }
                         const result = await integrations.executeApproved(
                           ownerId,
                           action,
@@ -2022,29 +1980,19 @@ async function initializeApplication(
                           provenance.signal,
                           action === 'GMAIL_DELETE_MESSAGE' ||
                             action === 'GMAIL_DELETE_DRAFT' ||
-                            action === 'GMAIL_SEND_EMAIL' ||
                             action === 'CONNECTED_MCP_CALL' ||
                             action === 'CONNECTED_HTTP' ||
                             isCalendarEventChange(action)
                             ? verifiedBinding
-                            : draft?.binding,
+                            : undefined,
                           validateCalendar,
-                          gmailSender,
-                        );
-                        await finishDraft(
-                          draft,
-                          action,
-                          ready,
-                          turn,
-                          result,
-                          verifiedBinding ?? draft?.binding,
-                          provenance.signal,
                         );
                         await ledger.action(
                           provenance.turnId,
                           action,
                           provenance.basis ?? { kind: 'approved' },
                           actionTarget(action, args, provenance.details),
+                          objectIds(result),
                         );
                         return privateEmailResult(
                           (
@@ -2190,7 +2138,11 @@ async function initializeApplication(
     observe: (run) => analytics.withSystemWork(ownerId, 'onboarding', run),
     curator: onboardingCurator,
     timeZone: async () => (await getPreferences()).timeZone,
+    quiet: async () => isQuietTime(await getPreferences()),
+    paused: async () => Boolean(await ledger.reachedLimit()),
+    analytics: captureAnalytics,
     mailCheck,
+    connectable: async () => (await integrations.catalog()).map((service) => service.slug),
     answers: async () =>
       (await memory.load()).entries
         .filter((entry) => entry.origin === 'stated' && entry.slug === 'onboarding')
@@ -2291,7 +2243,6 @@ async function initializeApplication(
                   await Promise.all([
                     integrations.analyticsConnections(),
                     discovered.analyticsConnections(),
-                    browserConnections.analyticsConnections(),
                   ])
                 ).flat(),
           () => (only === 'apps' ? [] : (adapters.models?.analyticsConnections() ?? [])),
@@ -2318,16 +2269,17 @@ async function initializeApplication(
     turn: TurnRef,
     target: {
       origin: string;
-      kind: 'sign_in' | 'session' | 'form';
+      kind: 'sign_in';
       account?: string;
       itemId?: string;
-      sessionOrigin?: string;
     },
+    admit?: (asks: boolean, read?: boolean) => Promise<void>,
   ): Promise<{ reason: VaultActivityReason; basis?: TrustBasis } | { question: string }> {
-    const access = await vaultAccess.authorize(turn, target);
+    const access = await vaultAccess.authorize(turn, target, admit);
     if (access.ok)
       return { reason: access.reason, ...(access.basis ? { basis: access.basis } : {}) };
     const result = await approvals.request(turn, 'NOD_vault_allow', access.args, {
+      admit,
       details: access.details,
     });
     if (result && typeof result === 'object' && appConfirmation in result)
@@ -2342,9 +2294,10 @@ async function initializeApplication(
         : adapters.classificationCurator
           ? ledger.curator(adapters.classificationCurator)
           : curator;
-  const trustReviewFor =
-    (selected: MemoryCurator): ModelReview =>
-    async (instructions, input, signal, question) => {
+  const trust = createTrust({
+    pool,
+    ownerId,
+    review: async (instructions, input, signal, question, responseSchema) => {
       if (question) {
         const values = question.choices.map(({ value }) => JSON.stringify(value)).join(', ');
         instructions +=
@@ -2352,17 +2305,10 @@ async function initializeApplication(
             ? `\nReply with only JSON containing exactly two properties: ${JSON.stringify(question.name)} set to one of ${values}, and "probability" set to a number from 0 to 1 expressing confidence in that label.`
             : `\nReply with only JSON with one property, ${JSON.stringify(question.name)}. Its value must be one of: ${values}.`;
       }
-      return selected.configured
-        ? selected.curate({ task: 'review', instructions, input }, signal)
+      return trustCurator.configured
+        ? trustCurator.curate({ task: 'review', instructions, input, responseSchema }, signal)
         : undefined;
-    };
-  const trustReview = trustReviewFor(trustCurator);
-  trustReview.select = async (signal) =>
-    trustReviewFor(trustCurator.select ? await trustCurator.select(signal) : trustCurator);
-  const trust = createTrust({
-    pool,
-    ownerId,
-    review: trustReview,
+    },
     ...(adapters.trustModel === 'decision' && adapters.trustDecisions
       ? { decisions: ledger.decisions(adapters.trustDecisions) }
       : {}),
@@ -2450,6 +2396,7 @@ async function initializeApplication(
         ? await adapters.models.automaticRequestsAllowed({ kind: 'background' }, true)
         : adapters.model.configured),
     redact: createTextRedactor(secrets),
+    ownerChannel: (client) => channels?.ownerChannel(client) ?? Promise.resolve('web'),
     sources: (client) => observations.sources(client),
     read: async (turn, input, signal) => {
       const source = (await observations.sources()).find(
@@ -2505,7 +2452,8 @@ async function initializeApplication(
   payments = await createPayments(pool, {
     ownerId,
     analytics: captureAnalytics,
-    present: (turn, input) => communication.presentPayment(turn.threadId, input),
+    present: (turn, input) =>
+      communication.presentPayment(turn.threadId, input, undefined, turn.turnId),
     uses: vault.uses,
     page: (threadId) => computer.currentPage(threadId),
     destinations: (threadId, fields) => computer.cardDestinations(threadId, fields),
@@ -2557,6 +2505,7 @@ async function initializeApplication(
       consumers,
       run: () => analytics.withSystemWork(ownerId, 'memory_learning', learning.run),
     });
+    await procedureCurator.start();
     startThreadConsumers = startThreadWorkers.bind(undefined, {
       present: communication.present,
       taskChecks: tasks.resumeDue,
@@ -2581,6 +2530,21 @@ async function initializeApplication(
       },
       desktopRuntime: desktopMode,
       taskClassification: true,
+      ...(adapters.classificationCurator
+        ? {
+            activityLine: (() => {
+              const line = createActivityLine(
+                ledger.curator(adapters.classificationCurator),
+                createTextRedactor(secrets),
+              );
+              return (
+                turnId: string,
+                input: { text: string; question?: string },
+                signal: AbortSignal,
+              ) => ledger.withTurn(turnId, () => line(input, signal));
+            })(),
+          }
+        : {}),
       observeTurn: (turnId, operation, sessionId) => {
         const observe = (ids?: { thread_id: string; turn_id: string }) =>
           analytics
@@ -2601,20 +2565,28 @@ async function initializeApplication(
               ids,
             )
             .finally(() => {
+              const due = () => proactivity.due();
               void admission
-                .run(() => proactivity.due())
+                .run(() => (adapters.traces ? adapters.traces.outsideTurn(due) : due()))
                 ?.catch((error) => logFailure('proactivity_wake', error));
             });
-        return adapters.traces?.withTurn({ turnId, sessionId }, observe) ?? observe();
+        const traces = adapters.traces;
+        return traces
+          ? traces.captureTurn(turnId, () => traces.withTurn({ turnId, sessionId }, observe))
+          : observe();
       },
       consumers,
       artifacts,
       writeArtifact: workspace.writeArtifact.bind(workspace),
+      workspaceAvailable: () => workspace.available?.() !== false,
       readArtifact: workspace.readArtifact.bind(workspace),
+      cardImage: previews?.image ? (url, signal) => previews.image!(url, signal) : undefined,
+      mapTile: previews?.mapTile
+        ? (zoom, x, y, signal) => previews.mapTile!(zoom, x, y, signal)
+        : undefined,
       mailCheck,
       executeConfirmation: approvals.executeConfirmed,
       stoppedOutcomes: approvals.stoppedOutcomes,
-      credentialRequestStatuses: vault.requestStatuses,
       bindVerificationQuestion: chatVerification.bindQuestion,
       reactToMessage: reactions.react,
       proactivity: proactivity.context,
@@ -2630,12 +2602,47 @@ async function initializeApplication(
                 )
               ).rowCount,
             ));
+        const origin = adapters.models && (await workOrigin(context.turnId));
+        const follows = origin ? adapters.models!.workModel(origin).follows : 'chat';
+        const modelChosen = follows !== 'chat' && follows !== 'light';
+        const delegateModel = modelChosen ? undefined : (adapters.models?.light() ?? undefined);
         const run = () =>
           ledger.withTurn(
             context.turnId,
             () =>
               runtime
-                .runTurn({ ...context, runtimeHost: desktopMode ? 'desktop' : 'server' })
+                .runTurn({
+                  ...context,
+                  ...(modelChosen ? { modelChosen } : {}),
+                  ...(delegateModel ? { delegateModel } : {}),
+                  runtimeHost: desktopMode ? 'desktop' : 'server',
+                })
+                .then(
+                  (result) => {
+                    const used = turnUsedSkills.get(context.turnId);
+                    if (used?.size) {
+                      turnUsedSkills.delete(context.turnId);
+                      for (const name of used) void learnedSkills.recordOutcome(name, true);
+                    }
+                    return result;
+                  },
+                  (error) => {
+                    const used = turnUsedSkills.get(context.turnId);
+                    if (used?.size) {
+                      turnUsedSkills.delete(context.turnId);
+                      const transient =
+                        context.signal?.aborted ||
+                        error instanceof ModelRequestError ||
+                        error instanceof ContextLimitError ||
+                        error instanceof OutputLimitError ||
+                        (error instanceof Error &&
+                          (error.name === 'AbortError' || error.message === spendingLimitReached));
+                      if (!transient)
+                        for (const name of used) void learnedSkills.recordOutcome(name, false);
+                    }
+                    throw error;
+                  },
+                )
                 .finally(() => proactivity.release(context.turnId)),
             Boolean(context.spendingLimitReached),
             Boolean(context.automatic),
@@ -2656,7 +2663,7 @@ async function initializeApplication(
       taskContext: tasks.context,
       settleTask: tasks.settle,
       taskLedger: tasks.read,
-      task: async (turn, raw, sourceMessageId, priorMessageId, priorHandoff) => {
+      task: async (turn, raw, sourceMessageId, priorMessageId, priorHandoff, sourcePrompt) => {
         const request = raw as { action?: unknown; model?: unknown } | undefined;
         if (request?.action === 'start' && request.model) {
           const current = (
@@ -2687,57 +2694,22 @@ async function initializeApplication(
             sourceMessageId,
             priorMessageId,
             priorHandoff,
+            sourcePrompt,
           );
         }
-        return tasks.execute(turn, raw, sourceMessageId, priorMessageId, priorHandoff);
-      },
-      checkWorkspaceCommand: async (turn, input, signal) => {
-        signal = AbortSignal.any([signal, closing.signal]);
-        signal.throwIfAborted();
-        const verdict = await trust
-          .check(turn, 'NOD_workspace_command', input, signal)
-          .catch((error: unknown) => {
-            signal.throwIfAborted();
-            throw Object.assign(
-              new Error(
-                `The workspace command did not run because its Trust check failed: ${safeIntegrationFailure(error)}`,
-              ),
-              { notRun: true },
-            );
-          });
-        signal.throwIfAborted();
-        if (verdict.confirm)
-          throw Object.assign(
-            new Error(
-              'The workspace command did not run. Trust could not verify permission for all of its effects. Use a connected app or browser action when an approval is needed.',
-            ),
-            { notRun: true },
-          );
-        const allowed = await approvals.request(turn, 'NOD_workspace_command', input, {
-          allowed: true,
-          basis: verdict.basis,
-          validate: verdict.validate,
-          expectedChatRevision: verdict.basis.kind === 'read' ? undefined : verdict.chatRevision,
-          signal,
-          run: async () => true,
-        });
-        if (allowed !== true)
-          throw Object.assign(
-            new Error(
-              'The workspace command did not run because its permission is no longer current.',
-            ),
-            { notRun: true },
-          );
-        signal.throwIfAborted();
-        return {
-          signal,
-          record: () => ledger.action(turn.turnId, 'NOD_workspace_command', verdict.basis),
-        };
+        return tasks.execute(
+          turn,
+          raw,
+          sourceMessageId,
+          priorMessageId,
+          priorHandoff,
+          sourcePrompt,
+        );
       },
       startTurn: async (turn) => {
         const origin = await turnOrigin(turn.turnId);
         if (origin?.source === 'schedule')
-          await validateScheduledInstructions(pool, ownerId, origin.scheduleInstruction);
+          validateScheduledInstructions(origin.scheduleInstruction);
         await tasks.inherit(turn);
       },
       connections: async (...args) => {
@@ -2747,13 +2719,18 @@ async function initializeApplication(
         const turn = args[2];
         try {
           if (!turn) throw new Error('The connection needs an active conversation.');
-          const message = await communication.present(turn.threadId, {
-            kind: 'connection',
-            app: result.name,
-            operation: 'operation' in result ? result.operation : 'connect',
-            ...('account' in result ? { account: result.account } : {}),
-            next: 'complete_private_sign_in',
-          });
+          const message = await communication.present(
+            turn.threadId,
+            {
+              kind: 'connection',
+              app: result.name,
+              operation: 'operation' in result ? result.operation : 'connect',
+              ...('account' in result ? { account: result.account } : {}),
+              next: 'complete_private_sign_in',
+            },
+            undefined,
+            turn.turnId,
+          );
           return { ...result, message };
         } catch (error) {
           await integrations
@@ -2765,7 +2742,7 @@ async function initializeApplication(
           throw error;
         }
       },
-      browserStep: async (turn, request, signal) => {
+      browserStep: async (turn, request, signal, admit) => {
         const args = browserStepArgs(request);
         const verdict = await trust.check(turn, 'NOD_browser', args, signal);
         const prepareConfirmation = async () => {
@@ -2796,23 +2773,6 @@ async function initializeApplication(
               `The ${action} target is not identified. Inspect a fresh snapshot or screenshot and choose the actual control. Do not ask the owner to approve an unidentified ${action}.`,
             );
           }
-          signal?.throwIfAborted();
-          const current = turn.browserId
-            ? await computer.currentPage(
-                turn.browserId,
-                request.step.action === 'upload'
-                  ? { action: 'click', selector: request.step.selector }
-                  : request.step,
-                signal,
-              )
-            : request.page;
-          if (!sameBrowserTarget(current, args))
-            throw new BrowserActionError('browser_target_changed');
-          const selections = current.currentSelections;
-          if (!selections?.binding || selections.incomplete)
-            throw new Error(
-              selections?.incomplete ?? 'The current selections could not be verified.',
-            );
           const visible =
             turn.browserId &&
             (await computer
@@ -2837,13 +2797,9 @@ async function initializeApplication(
                 },
                 () => undefined,
               ));
-          return {
-            ...(typeof visible === 'string' && visible.trim()
-              ? { pageText: publicText(visible.slice(0, 20_000)) }
-              : {}),
-            currentSelections: selections.values,
-            verifiedBrowserSelections: selections.binding,
-          };
+          return typeof visible === 'string' && visible.trim()
+            ? { pageText: publicText(visible.slice(0, 20_000)) }
+            : {};
         };
         if (!verdict.confirm) {
           if (verdict.basis.kind === 'read') return 'run';
@@ -2855,11 +2811,10 @@ async function initializeApplication(
           const handoff = await approvals.request(turn, 'NOD_browser', args, {
             allowed: true,
             prepareConfirmation,
-            admit: async (asks) => {
+            admit: async (asks, read) => {
               if (asks && request.subagent) throw new Error('A subagent cannot ask the owner.');
+              await admit?.(asks, read);
             },
-            validate: verdict.validate,
-            expectedChatRevision: verdict.chatRevision,
             signal,
             run: async () => 'run',
           });
@@ -2872,42 +2827,13 @@ async function initializeApplication(
         if (request.subagent) return 'refused';
         const result = await approvals.request(turn, 'NOD_browser', args, {
           signal,
-          validate: verdict.validate,
-          expectedChatRevision: verdict.chatRevision,
+          admit,
           details: { reason: verdict.reason },
           prepareConfirmation,
         });
         return result && typeof result === 'object' && appConfirmation in result
           ? result
           : { result };
-      },
-      browserConnection: async (request, turn, signal, launch) => {
-        const target = await browserConnections.target(request);
-        if (!target)
-          return browserConnections.request(request, turn, signal, launch).catch(async (error) => {
-            if (
-              error instanceof BrowserConnectionError &&
-              error.statusCode === 404 &&
-              (await vault.list(ownerId)).some((entry) => entry.id === request.connectionId)
-            )
-              throw new Error(
-                'This ID is a saved Vault login, not a browser profile. Open the sign-in page with browser, then use sign_in with savedLoginId set to this ID.',
-              );
-            throw error;
-          });
-        const access = await permitVault(turn, target);
-        if ('question' in access) return { [appConfirmation]: access.question };
-        const result = await browserConnections.request(request, turn, signal, launch);
-        if (result.status === 'session_opened')
-          await vaultAccess.record(turn, {
-            action: 'session',
-            origin: target.origin,
-            reason: access.reason,
-            itemId: result.connectionId,
-            itemKind: 'session',
-            ...(access.basis ? { basis: access.basis } : {}),
-          });
-        return result;
       },
       speech,
       audioReplies: async () => (await speechPreferences.get()).speechReply,
@@ -2944,8 +2870,6 @@ async function initializeApplication(
             signal,
             allowed: !verdict.confirm,
             ...(verdict.confirm ? {} : { basis: verdict.basis }),
-            validate: verdict.validate,
-            expectedChatRevision: verdict.chatRevision,
             admit,
             details: verdict.confirm ? { reason: verdict.reason } : {},
           });
@@ -2958,8 +2882,6 @@ async function initializeApplication(
             signal,
             allowed: !verdict.confirm,
             ...(verdict.confirm ? {} : { basis: verdict.basis }),
-            validate: verdict.validate,
-            expectedChatRevision: verdict.chatRevision,
             admit,
             details: {
               current: await ledger.limits(),
@@ -3024,26 +2946,24 @@ async function initializeApplication(
             signal,
             allowed: !verdict.confirm,
             ...(verdict.confirm ? {} : { basis: verdict.basis }),
-            expectedChatRevision: verdict.chatRevision,
             admit,
             instructionChange: verdict.instructionChange,
             expectedRevision: prepared?.revision,
-            validate: async (client) => {
-              await verdict.validate(client);
-              if (prepared?.before) {
-                const current = (
-                  await client.query(
-                    'SELECT revision FROM schedules WHERE id=$1 AND owner_id=$2 FOR SHARE',
-                    [input.id, ownerId],
-                  )
-                ).rows[0];
-                if (current?.revision !== prepared.revision)
-                  throw Object.assign(
-                    new Error('The schedule changed. Review it before asking again.'),
-                    { statusCode: 409 },
-                  );
-              }
-            },
+            validate: prepared?.before
+              ? async (client) => {
+                  const current = (
+                    await client.query(
+                      'SELECT revision FROM schedules WHERE id=$1 AND owner_id=$2 FOR SHARE',
+                      [input.id, ownerId],
+                    )
+                  ).rows[0];
+                  if (current?.revision !== prepared.revision)
+                    throw Object.assign(
+                      new Error('The schedule changed. Review it before asking again.'),
+                      { statusCode: 409 },
+                    );
+                }
+              : undefined,
             details: {
               ...(targetModel ? { targetModel } : {}),
               ...(verdict.confirm ? { reason: verdict.reason } : {}),
@@ -3066,13 +2986,33 @@ async function initializeApplication(
             signal,
             allowed: !verdict.confirm,
             ...(verdict.confirm ? {} : { basis: verdict.basis }),
-            validate: verdict.validate,
-            expectedChatRevision: verdict.chatRevision,
             admit,
             details: verdict.confirm ? { reason: verdict.reason } : {},
           });
         }
-        if (action === 'skill_read') return learnedSkills.read(String(args.name));
+        if (action === 'skill_read') {
+          const name = String(args.name);
+          const result = await learnedSkills.read(name);
+          let used = turnUsedSkills.get(turn.turnId);
+          if (!used) {
+            used = new Set();
+            turnUsedSkills.set(turn.turnId, used);
+          }
+          used.add(name);
+          return result;
+        }
+        if (action === 'skill_overlays') {
+          const overlays = await learnedSkills.overlayFor(String(args.name));
+          if (overlays?.length) {
+            let used = turnUsedSkills.get(turn.turnId);
+            if (!used) {
+              used = new Set();
+              turnUsedSkills.set(turn.turnId, used);
+            }
+            for (const overlay of overlays) used.add(overlay.name);
+          }
+          return overlays;
+        }
         if (action === 'skill_save' || action === 'skill_patch') {
           const origin = await turnOrigin(turn.turnId);
           if (!origin || !['user', 'schedule', 'task'].includes(origin.source))
@@ -3099,6 +3039,18 @@ async function initializeApplication(
             signal,
           );
         }
+        if (action === 'channels_get')
+          return untrustedBlock(
+            'channels',
+            JSON.stringify(
+              (await channels?.status())?.map((channel) => ({
+                channel: channel.provider,
+                connected: channelConnected(channel),
+                ...(channel.error ? { error: channel.error } : {}),
+                lastMessageFromOwner: channel.lastMessageAt,
+              })) ?? [],
+            ),
+          );
         if (action === 'usage_get')
           return untrustedBlock(
             'usage',
@@ -3106,100 +3058,61 @@ async function initializeApplication(
               Object.keys(args).length ? await activityLog.read(args, 200) : await ledger.read(),
             ),
           );
-        return personal.manage(action, args, { ...provenance, turnId: turn.turnId });
+        const source = { ...provenance, turnId: turn.turnId };
+        if (action === 'schedule_record_observation')
+          return withTurnLock({ turnId: turn.turnId, signal }, (client) =>
+            personal.manage(action, args, source, { client }),
+          );
+        return personal.manage(action, args, source);
       },
-      requestPayment: async (turn, input, show) => {
+      requestPayment: async (turn, input, show, admit) => {
+        await admit?.(true);
         const { image, ...result } = await payments.request(turn, input);
         await show(image);
         return result;
       },
-      requestCredential: async (turn, input) => {
-        if (input.kind === 'method') {
-          const origin = credentialOrigin(input.origin);
-          const access = await permitVault(turn, { origin, kind: 'sign_in' });
-          if ('question' in access) return { [appConfirmation]: access.question };
-          return vault.request(turn, ownerId, {
-            origin,
-            label: input.label,
-            kind: 'method',
-            methods: input.methods,
-          });
-        }
-        const { savedLoginId, ...request } = input;
+      requestCredential: async (turn, { savedLoginId, ...request }, admit) => {
         const origin = credentialOrigin(request.origin);
-        if (request.kind === 'otp' && !request.emailCode) {
-          const login = await vault.authenticatorLogin(turn, ownerId, origin, savedLoginId);
-          if (login) {
-            const access = await permitVault(turn, {
-              origin,
-              kind: 'sign_in',
-              itemId: login.id,
-              account: [login.label, login.usernameHint].filter(Boolean).join(' · '),
-            });
-            if ('question' in access) return { [appConfirmation]: access.question };
-            if (await vault.fillAuthenticatorCode(turn, ownerId, login.id, request)) {
-              await vaultAccess.record(turn, {
-                action: 'code',
-                origin,
-                reason: access.reason,
-                itemId: login.id,
-                itemKind: 'login',
-                ...(access.basis ? { basis: access.basis } : {}),
-              });
-              return { filled: true as const };
-            }
-          }
-        }
-        const origins = credentialOrigins(origin);
-        const saved = (await vault.list(ownerId)).filter((entry) => origins.includes(entry.origin));
-        const chosen =
-          savedLoginId !== undefined
-            ? saved.find((entry) => entry.id === savedLoginId)
-            : saved.length === 1
-              ? saved[0]
-              : undefined;
-        const access = await permitVault(turn, {
-          origin,
-          kind:
-            request.kind === 'otp'
-              ? request.emailCode
-                ? 'sign_in'
-                : 'form'
-              : chosen
-                ? 'sign_in'
-                : 'form',
-          ...(chosen
-            ? {
-                itemId: chosen.id,
-                account: [chosen.label, chosen.usernameHint].filter(Boolean).join(' · '),
-              }
-            : {}),
-        });
-        if ('question' in access) return { [appConfirmation]: access.question };
-        const filled = async (itemId?: string) => {
-          await vaultAccess.record(turn, {
-            action: request.kind === 'otp' ? 'code' : 'sign_in',
-            origin,
-            reason: request.kind === 'otp' ? 'mailbox' : access.reason,
-            ...(itemId ? { itemId, itemKind: 'login' as const } : {}),
-            ...(access.basis ? { basis: access.basis } : {}),
-          });
-          return { filled: true as const };
+        const saved = async () =>
+          (await vault.list(ownerId)).filter((entry) =>
+            credentialOrigins(origin).includes(entry.origin),
+          );
+        const login =
+          request.kind === 'otp'
+            ? await vault.authenticatorLogin(turn, ownerId, origin, savedLoginId)
+            : await saved().then((entries) =>
+                savedLoginId !== undefined
+                  ? entries.find((entry) => entry.id === savedLoginId)
+                  : entries.length === 1
+                    ? entries[0]
+                    : undefined,
+              );
+        const handoff = async () => {
+          await admit?.(true);
+          return { handoff: true as const };
         };
-        if (request.kind === 'otp')
-          return (await vault.fillEmailCode(turn, ownerId, request))
-            ? filled()
-            : vault.request(turn, ownerId, request);
-        if (savedLoginId !== undefined)
-          return (await vault.fillSaved(turn, ownerId, savedLoginId, request))
-            ? filled(savedLoginId)
-            : vault.request(turn, ownerId, request);
-        const selected = await vault.fillSelected(turn, ownerId, request);
-        if (selected) return filled();
-        if (selected === undefined && chosen) {
-          if (await vault.fillSaved(turn, ownerId, chosen.id, request)) return filled(chosen.id);
-        }
-        return vault.request(turn, ownerId, request);
+        if (!login) return handoff();
+        const access = await permitVault(
+          turn,
+          {
+            origin,
+            kind: 'sign_in',
+            itemId: login.id,
+            account: [login.label, login.usernameHint].filter(Boolean).join(' · '),
+          },
+          admit,
+        );
+        if ('question' in access) return { [appConfirmation]: access.question };
+        if (!(await vault.fill(turn, ownerId, login.id, request))) return handoff();
+        await vaultAccess.record(turn, {
+          action: request.kind === 'otp' ? 'code' : 'sign_in',
+          origin,
+          reason: access.reason,
+          itemId: login.id,
+          itemKind: 'login',
+          ...(access.basis ? { basis: access.basis } : {}),
+        });
+        return { filled: true as const };
       },
       localFiles: localFiles.available,
       computerUse: computerUse.available,
@@ -3217,7 +3130,7 @@ async function initializeApplication(
           }
           const prepared = await computerUse.prepare(turn, action, args, options.signal);
           if (!computerUse.needsCheck(action, prepared)) {
-            await options.admit?.(false);
+            await options.admit?.(false, action !== 'COMPUTER_FOCUS');
             return computerUse.execute(turn, action, prepared, options.signal);
           }
           const verdict = await trust.check(
@@ -3229,9 +3142,6 @@ async function initializeApplication(
           await options.admit?.(verdict.confirm);
           return approvals.request(turn, action, prepared, {
             allowed: !verdict.confirm,
-            validate: verdict.validate,
-            expectedChatRevision:
-              verdict.confirm || verdict.basis.kind !== 'read' ? verdict.chatRevision : undefined,
             signal: options.signal,
             run: async () => {
               const result = await computerUse.execute(turn, action, prepared, options.signal);
@@ -3254,7 +3164,7 @@ async function initializeApplication(
         }
         const readWork = (await turnOrigin(turn.turnId))?.source === 'user' ? 'read' : 'background';
         if (action === 'SEARCH_TOOLS') {
-          await options.admit?.(false);
+          await options.admit?.(false, true);
           const result = await integrations.execute(
             ownerId,
             action,
@@ -3275,8 +3185,6 @@ async function initializeApplication(
             ...(verdict.confirm ? {} : { basis: verdict.basis }),
             signal: options.signal,
             admit: options.admit,
-            validate: verdict.validate,
-            expectedChatRevision: verdict.chatRevision,
             details: {
               ...(typeof args.path === 'string' ? { requestedPath: args.path } : {}),
               accessScope:
@@ -3294,9 +3202,7 @@ async function initializeApplication(
               ? integrations.prepare(ownerId, action, args, turn, options.signal)
               : integrations.prepare(ownerId, action, args);
         const resolved =
-          isLocalFilesAction(action) || action === 'CONNECTED_HTTP' || action.startsWith('GMAIL_')
-            ? await prepare()
-            : undefined;
+          isLocalFilesAction(action) || action === 'CONNECTED_HTTP' ? await prepare() : undefined;
         const http =
           action === 'CONNECTED_HTTP'
             ? await discovered.approvalDetails(action, resolved!, options.signal)
@@ -3307,12 +3213,7 @@ async function initializeApplication(
         let targetBinding: string | undefined;
         let verifiedCalendarRevision: string | undefined;
         let verifiedInstructionRevision: InstructionRevision | undefined;
-        let gmailSender: string | undefined;
         const prepareConfirmation = async () => {
-          if (action === 'GMAIL_SEND_DRAFT')
-            throw new Error(
-              'Nod cannot show and bind the complete saved Gmail draft for approval. Prepare the complete message before asking to send it.',
-            );
           connected ??=
             action === 'CONNECTED_MCP_CALL'
               ? await discovered.approvalDetails(action, prepared, options.signal)
@@ -3337,36 +3238,21 @@ async function initializeApplication(
               };
           let verifiedDraftMessageId: string | undefined;
           const deletingDraft = action === 'GMAIL_DELETE_DRAFT';
-          if (action === 'GMAIL_DELETE_MESSAGE' || deletingDraft || action === 'GMAIL_SEND_EMAIL') {
-            if (typeof prepared.connectionId !== 'string')
-              throw new Error('Nod cannot identify the selected Gmail account.');
-            targetBinding = await integrations.binding(prepared.connectionId);
-            if (!targetBinding)
-              throw new Error('The selected Gmail account is no longer available.');
-            let boundAccountId: unknown;
-            try {
-              boundAccountId = JSON.parse(targetBinding)[0];
-            } catch {}
-            if (!account?.accountId || account.accountId !== boundAccountId)
-              throw new Error(
-                action === 'GMAIL_SEND_EMAIL'
-                  ? 'The selected Gmail account changed before confirmation.'
-                  : 'The selected Gmail account changed before deletion was proposed.',
-              );
-            if (action === 'GMAIL_SEND_EMAIL') {
-              if (!account.accountEmail?.trim())
-                throw new Error(
-                  'Nod cannot verify the sender address for this Gmail confirmation.',
-                );
-              gmailSender = account.accountEmail;
-            }
-          }
           if (action === 'GMAIL_DELETE_MESSAGE' || deletingDraft) {
             const itemId = deletingDraft ? prepared.draft_id : prepared.message_id;
             const item = deletingDraft ? 'draft' : 'message';
             const connectionId = prepared.connectionId;
             if (typeof itemId !== 'string' || !itemId.trim() || typeof connectionId !== 'string')
               throw new Error(`Nod cannot identify the Gmail ${item} proposed for deletion.`);
+            targetBinding = await integrations.binding(connectionId);
+            if (!targetBinding)
+              throw new Error('The selected Gmail account is no longer available for deletion.');
+            let boundAccountId: unknown;
+            try {
+              boundAccountId = JSON.parse(targetBinding)[0];
+            } catch {}
+            if (!account?.accountId || account.accountId !== boundAccountId)
+              throw new Error('The selected Gmail account changed before deletion was proposed.');
             const readAction = deletingDraft
               ? 'GMAIL_GET_DRAFT'
               : 'GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID';
@@ -3440,9 +3326,20 @@ async function initializeApplication(
             verifiedCalendarRevision = current.revision;
             verifiedInstructionRevision = verdict.instructionRevision;
           }
+          const earlierActions = await ledger.earlierActions(
+            turn.threadId,
+            objectIds(prepared, ''),
+          );
           return {
+            ...(earlierActions.length
+              ? {
+                  earlierActions: earlierActions.map((earlier) => ({
+                    action: recordedTitle(earlier.action),
+                    target: earlier.target,
+                  })),
+                }
+              : {}),
             ...(verdict.confirm ? { reason: verdict.reason } : {}),
-            ...(action === 'GMAIL_SEND_EMAIL' ? { completeMessageReview: true } : {}),
             ...(account
               ? {
                   account: {
@@ -3463,34 +3360,10 @@ async function initializeApplication(
         const result = await approvals.request(turn, action, prepared, {
           allowed: !verdict.confirm,
           admit: options.admit,
-          expectedChatRevision:
-            verdict.confirm || verdict.basis.kind !== 'read' ? verdict.chatRevision : undefined,
           signal: options.signal,
           validate: async (client) => {
             if (verifiedInstructionRevision)
               await validateInstructionRevision(client, ownerId, verifiedInstructionRevision);
-            await verdict.validate(client);
-            if (
-              targetBinding &&
-              (await integrations.binding(String(prepared.connectionId), client)) !== targetBinding
-            )
-              throw Object.assign(
-                new Error('The selected Gmail account changed before confirmation.'),
-                { notRun: true },
-              );
-            if (gmailSender) {
-              const current = (
-                await client.query<{ account_email: string | null }>(
-                  'SELECT account_email FROM app_connections WHERE owner_id=$1 AND id=$2 FOR SHARE',
-                  [ownerId, prepared.connectionId],
-                )
-              ).rows[0];
-              if (current?.account_email !== gmailSender)
-                throw Object.assign(
-                  new Error('The Gmail sender address changed before confirmation.'),
-                  { notRun: true },
-                );
-            }
             if (
               connected &&
               (await discovered.binding(String(prepared.connectionId), client)) !==
@@ -3504,31 +3377,21 @@ async function initializeApplication(
               );
           },
           run: async () => {
-            const draft = await beginDraft(action, prepared, turn, options.signal);
-            const binding =
-              connected?.verifiedBinding ??
-              targetBinding ??
-              draft?.binding ??
-              (['GMAIL_DELETE_DRAFT', 'GMAIL_SEND_DRAFT'].includes(action)
-                ? await integrations.binding(String(prepared.connectionId))
-                : undefined);
-            if (['GMAIL_DELETE_DRAFT', 'GMAIL_SEND_DRAFT'].includes(action) && !binding)
-              throw new Error('The Gmail account is no longer available for this draft action.');
             const result = await integrations.execute(
               ownerId,
               action,
               prepared,
               turn,
               options.signal,
-              binding,
+              connected?.verifiedBinding ?? targetBinding,
               !verdict.confirm && verdict.basis.kind === 'read' ? readWork : 'action',
             );
-            await finishDraft(draft, action, prepared, turn, result, binding, options.signal);
             await ledger.action(
               turn.turnId,
               action,
               verdict.confirm ? { kind: 'approved' } : verdict.basis,
               actionTarget(action, prepared),
+              objectIds(result),
             );
             return result;
           },
@@ -3547,6 +3410,7 @@ async function initializeApplication(
   };
   const app = await createApp({
     failureLog: diagnostics.failure,
+    rateLimit: options.rateLimit,
     analytics: captureAnalytics,
     admission,
     artifacts,
@@ -3556,9 +3420,12 @@ async function initializeApplication(
     attributeAudioUsage: ledger.attributeMediaUsage,
     verification: chatVerification,
     taskLedger: tasks.read,
+    forgetLearned: devTools ? async () => void (await memory.control({ clear: true })) : undefined,
     activity: activity.current,
     planningTasks: onboardingSuggestions.planning,
+    phoneOffer: phoneOffer.pending,
     computer,
+    saveLogin: (login) => vault.saveLogin(login),
     configuration: () => {
       const alternative = alternativeModel(adapters.models);
       return configuration({
@@ -3618,14 +3485,21 @@ async function initializeApplication(
     analytics: captureAnalytics,
   });
   registerPrivacyNotice(app, privacyNotice);
+  const developerIds = desktopMode ? new Set<string>() : new Set([ownerId]);
+  const turnTraceIds = devTools ? developerIds : new Set<string>();
+  if (turnTraceIds.has(ownerId)) {
+    const turnTraces = createTurnTraces({ pool, ownerId });
+    turnTraces.registerRoutes(app);
+    adapters.traces?.configure({ capture: turnTraces.record });
+  }
   createAccountSession({
     analytics,
     model: () => adapters.model,
     accounts: localAccounts,
     localUser: { id: ownerId, name: 'You', email: null, avatarUrl: null },
-    developerIds: desktopMode ? new Set() : new Set([ownerId]),
+    developerIds,
+    turnTraceIds,
     start: welcome,
-    prepare: prepareRuntime,
     onboardingMissing: async () => (adapters.model.configured ? null : 'brain'),
     traces: adapters.traces?.available ?? false,
     onTraces: (enabled) => adapters.traces?.configure({ enabled }),
@@ -3643,12 +3517,13 @@ async function initializeApplication(
   vault.registerRoutes(app);
   payments.registerRoutes(app);
   vaultAccess.registerRoutes(app);
-  browserConnections.registerRoutes(app);
   adapters.integrationBrowser?.registerRoutes(app);
   integrations.registerRoutes(app);
   localFiles.registerRoutes(app);
   computerUse.registerRoutes(app);
   personal.registerRoutes(app);
+  scheduleIdeas.registerRoutes(app);
+  phoneOffer.registerRoutes(app);
   onboardingSuggestions.registerRoutes(app);
   onboardingProfile.registerRoutes(app);
   tasks.registerRoutes(app);
@@ -3676,10 +3551,6 @@ async function initializeApplication(
         apply: async (environment) => {
           if (!channels) throw new Error('Messaging is not ready.');
           await channels.replaceTransport(setup.create(environment));
-        },
-        paired: async (candidate, client) => {
-          if (!channels) throw new Error('Messaging is not ready.');
-          return channels.announcePairing(candidate, client);
         },
         observed: () => {
           const consent = analytics.consent(ownerId);
@@ -3855,8 +3726,8 @@ async function initializeApplication(
       answer: (text, channel, replyToMessageId) =>
         userMessages.answer(text, { channel, replyToMessageId }),
       acceptApproval: async (client, input) => {
-        const { threadId, messageId, approvalId, approved, channel, stopSignal } = input;
-        await userMessages.submit(approved ? 'Approve' : 'Cancel', [], {
+        const { threadId, messageId, approvalId, approved, channel, label, stopSignal } = input;
+        await userMessages.submit(label ?? (approved ? 'Approve' : 'Cancel'), [], {
           client,
           threadId,
           channel,
@@ -3865,6 +3736,19 @@ async function initializeApplication(
           stopSignal,
         });
       },
+      acceptInteraction: async (client, input) =>
+        (
+          await userMessages.submit(input.text, [], {
+            threadId: input.threadId,
+            sourceId: input.sourceId,
+            channel: input.channel,
+            client,
+            clientMessageId: input.messageId,
+            replyToMessageId: input.replyToMessageId,
+            questionAnswer: { choiceIds: input.choiceIds },
+            stopSignal: input.stopSignal,
+          })
+        ).turnId,
     });
     channels.registerRoutes(app);
     await channelSettings?.recover();
@@ -3899,13 +3783,15 @@ async function initializeApplication(
       clearTimeout(timer);
     }
   }
-  app.addHook('onReady', async () => activity.start());
+  app.addHook('onReady', async () => {
+    void discovered.servers().catch((error) => logFailure('mcp_tool_list_preload', error));
+    return activity.start();
+  });
   app.addHook('onClose', async () => {
     stopConnectionInventory();
     const failures: unknown[] = [];
     for (const close of [
       () => adapters.integrationBrowser?.close(),
-      () => adapters.passwordManager?.close(),
       () => adapters.localSpeech?.close(),
       () => channels?.close(),
       () => activity.close(),
@@ -3914,6 +3800,15 @@ async function initializeApplication(
       () => runtime.dispose(),
       () => ledger.flush(),
       () => artifacts.close(),
+      () => {
+        const seconds = process.uptime();
+        captureAnalytics({
+          event: 'runtime_stopped',
+          properties: {
+            uptime: seconds < 3600 ? 'under_1h' : seconds < 86_400 ? 'under_1d' : 'over_1d',
+          },
+        });
+      },
       () => analytics.shutdown(),
       () => adapters.telemetry?.shutdown(),
       () => diagnostics.log?.close(),

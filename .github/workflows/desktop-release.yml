@@ -171,7 +171,7 @@ jobs:
       - name: Install validation dependencies
         run: pnpm install --frozen-lockfile
       - name: Set up Docker build cache
-        uses: useblacksmith/setup-docker-builder@06dd9c83a5d541274d2e3ac67625560979275267
+        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
         with:
           cache-key: n8n-io/nod/desktop-images-${{ matrix.arch }}
       - name: Build the workspace image
@@ -466,7 +466,7 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Set up Docker build cache
         if: env.NOD_WINDOWS_RUNTIME_TAG == ''
-        uses: useblacksmith/setup-docker-builder@06dd9c83a5d541274d2e3ac67625560979275267
+        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
         with:
           cache-key: n8n-io/nod/desktop-images-win32-x64
       - name: Build the workspace image
@@ -534,14 +534,15 @@ jobs:
         with:
           node-version: '24.21.0'
           cache: pnpm
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.8'
           cache: false
       - run: |
           pnpm install --frozen-lockfile
           pnpm --dir desktop install --frozen-lockfile
-          choco install nsis --yes --no-progress
+      - name: Install NSIS
+        run: ./.github/scripts/setup-windows-nsis.ps1
       - name: Download verified Windows Electron
         env:
           GH_TOKEN: ${{ github.token }}
@@ -564,7 +565,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.release_needed == 'true'
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 90
     environment:
       name: release
       deployment: false
@@ -586,14 +587,15 @@ jobs:
         with:
           node-version: '24.21.0'
           cache: pnpm
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.8'
           cache: false
       - run: |
           pnpm install --frozen-lockfile
           pnpm --dir desktop install --frozen-lockfile
-          choco install nsis --yes --no-progress
+      - name: Install NSIS
+        run: ./.github/scripts/setup-windows-nsis.ps1
       - name: Download verified Windows Electron
         env:
           GH_TOKEN: ${{ github.token }}
@@ -619,6 +621,13 @@ jobs:
           NOD_TRACES_TOKEN: ${{ secrets.NOD_TRACES_TOKEN }}
         run: node desktop/scripts/build-windows.mjs
       - run: node desktop/scripts/check-windows.mjs
+      - name: Set up on the latest release, update to this build and start again
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOD_PREVIOUS_RELEASE=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName) \
+            node desktop/scripts/check-windows-startup.mjs
       - run: Copy-Item .local/windows-runtime-assets/runtime-win32-x64-*.json dist/windows/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -694,6 +703,7 @@ jobs:
               mv ".local/desktop-release-artifacts/desktop-runtime-pack-$arch" ".local/desktop-runtime-release/$arch"
             fi
           done
+          mv ".local/desktop-release-artifacts/desktop-runtime-pack-linux-x64" ".local/desktop-runtime-release/linux-x64"
       - name: Download source-bound release metadata
         if: needs.plan.outputs.metadata_sha256 != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333

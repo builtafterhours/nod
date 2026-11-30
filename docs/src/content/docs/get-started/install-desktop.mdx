@@ -9,7 +9,7 @@ import { Steps, TabItem, Tabs } from '@astrojs/starlight/components';
 
 The desktop app is the quickest way to run Nod. You don't need Node.js, Docker or developer tools.
 
-Already have a [Nod server](/deploy/self-host/)? Choose **Connect to a server** on first launch and enter its address and access token. To connect or switch servers after setup, follow the [desktop connection steps](/deploy/self-host/#connect-the-desktop-app) for your operating system.
+Already have a [Nod server](/deploy/self-host/)? Choose **Connect to a server** on first launch and enter its address and access token. To connect or switch servers after setup, follow the [desktop connection steps](/deploy/self-host/#connect-the-desktop-app) for your operating system. To set one up, see [Run Nod on a cloud VM](/deploy/cloud-vm/).
 
 For a local assistant, have a [supported model service](/connect/models/) ready with its required credentials, a ChatGPT plan that supports sign-in, or a [local model](/connect/local-models/) server such as Ollama. Paid providers bill you for use. A local model costs nothing per request. A remote assistant uses the models configured on its server.
 
@@ -41,7 +41,7 @@ You need macOS 14 or later, on Apple silicon or Intel. For a local assistant, th
 
 3. The first time, macOS asks whether to open an app downloaded from the internet. Select **Open**.
 
-4. At Welcome, choose **Connect to a server** to use an existing assistant, or **Get started** to start a local one. Local setup offers an optional email connection, a few optional questions about you, a model if none works yet, a choice about conversation traces, which also says basic usage data is shared by default for new owners and can be turned off in **Settings → Privacy & data**, and an optional email address for updates about Nod and other n8n products, with its own consent checkbox. Discord and forum links are also in **Settings → General**. Other apps can be connected later from the first chat or **Apps**. Nod tries to turn on **Open at login** when local setup finishes. If the operating system blocks this setting, setup still finishes. After the first chat introduction, choose **Enable notifications** if you want Nod to alert you while you’re away. macOS may ask for permission. If macOS asks for your keychain password, approve it so Nod can protect your saved keys.
+4. At Welcome, choose **Connect to a server** to use an existing assistant, or **Get started** to start a local one. Local setup offers an optional email connection, a few optional questions about you, a model if none works yet, a choice about notifications, a choice about conversation traces, which also says basic usage data is shared by default for new owners and can be turned off in **Settings → Privacy & data**, and an optional email address for updates about Nod and other n8n products, with its own consent checkbox. Discord and forum links are also in **Settings → General**. Other apps can be connected later from the first chat or **Apps**. Nod tries to turn on **Open at login** when local setup finishes. If the operating system blocks this setting, setup still finishes. If you turn on notifications during setup, macOS may ask for permission. If macOS asks for your keychain password, approve it so Nod can protect your saved keys.
 
 5. For local setup, Nod downloads its runtime to this computer and shows progress. Keep your internet connection on. When setup is ready, Nod opens your chat with your saved connections. See [Your first conversation](/get-started/first-conversation/).
 
@@ -50,7 +50,7 @@ You need macOS 14 or later, on Apple silicon or Intel. For a local assistant, th
 <details>
 <summary>Install from Terminal instead</summary>
 
-You can install the latest release on Apple silicon or Intel with one command. Quit Nod first, then paste this into Terminal:
+You can install the latest release on Apple silicon or Intel with one command. Choose **Turn Off Nod** in the menu bar first, then paste this into Terminal:
 
 ```sh title="Terminal"
 (
@@ -69,28 +69,33 @@ Before it replaces Nod, the installer stops any old ShipIt update job and remove
 </TabItem>
 <TabItem label="Windows" icon="seti:windows">
 
-You need Windows 11 x64. A local assistant also needs WSL
-2 with hardware virtualization and at least 20 GB of free disk space. Its app and runtime are about
-2.1 GB to download. Connecting to a server doesn't need WSL or a local runtime.
+You need Windows 11 on an Intel or AMD x64 computer. Chat works as soon as setup finishes. A local
+assistant's workspace and browser also need WSL 2 with hardware virtualization and at least 20 GB of
+free disk space; their runtime downloads in the background. Connecting to a server doesn't need WSL
+or a local runtime.
+
+The desktop app does not support Windows on Arm. You can open a [self-hosted Nod server](/deploy/self-host/#open-a-remote-server-without-a-domain) in your browser instead.
 
 <Steps>
 
 1. Download the latest [Windows x64 installer](https://github.com/n8n-io/nod/releases/latest/download/nod-Setup-x64.exe) from GitHub.
 
-2. Run `nod-Setup-x64.exe`. Windows shows n8n GmbH as the publisher, though SmartScreen can still warn about a new release. The installer installs Nod for your Windows account and opens it. It adds Nod to the Start menu. An existing installation keeps its current folder.
+2. Run `nod-Setup-x64.exe`. Windows shows n8n GmbH as the publisher, though SmartScreen can still warn about a new release. Choose the app's install folder, then select **Install**. Use an empty folder or the current Nod folder. The installer installs Nod for your Windows account, adds it to the Start menu, and opens it. An existing installation starts with its current folder selected. Automatic updates keep that folder.
 
-3. At Welcome, choose **Connect to a server** to use an existing assistant, or **Get started** to start a local one. Local setup offers an optional email connection, a few optional questions about you, a model if none works yet, a choice about conversation traces, which also says basic usage data is shared by default for new owners and can be turned off in **Settings → Privacy & data**, and an optional email address for updates about Nod and other n8n products, with its own consent checkbox. Discord and forum links are also in **Settings → General**. Other apps can be connected later from the first chat or **Apps**. Nod tries to turn on **Open at login** when local setup finishes. If the operating system blocks this setting, setup still finishes. After the first chat introduction, choose **Enable notifications** if you want Nod to alert you while you’re away. Windows notification settings control delivery. You can change these preferences later in Settings.
+3. At Welcome, choose **Connect to a server** to use an existing assistant, or **Get started** to start a local one. Local setup offers an optional email connection, a few optional questions about you, a model if none works yet, a choice about notifications, a choice about conversation traces, which also says basic usage data is shared by default for new owners and can be turned off in **Settings → Privacy & data**, and an optional email address for updates about Nod and other n8n products, with its own consent checkbox. Discord and forum links are also in **Settings → General**. Other apps can be connected later from the first chat or **Apps**. Nod tries to turn on **Open at login** when local setup finishes. If the operating system blocks this setting, setup still finishes. Windows notification settings control delivery. You can change these preferences later in Settings.
 
-4. If Nod needs WSL, follow its setup instructions and approve the administrator request. If Windows needs a restart, open Nod again afterwards; your saved connections and settings are kept.
+4. If WSL is missing, Nod starts installing it after setup. Approve the administrator request and restart Windows when it's convenient; chat keeps working until then, and your saved connections and settings are kept.
 
 5. Keep your internet connection on. When setup is ready, Nod opens your chat with your saved connections. See [Your first conversation](/get-started/first-conversation/).
 
 </Steps>
 
+The install folder holds the app files. Your profile stays in Windows app data. If your first local setup needs more room for the private computer, select **Choose folder** on the disk-space screen. See [Troubleshooting](/deploy/troubleshooting/#windows-setup-says-nod-needs-more-free-disk-space).
+
 <details>
 <summary>Install from PowerShell instead</summary>
 
-Quit Nod, then run this command in Windows PowerShell 5.1 or PowerShell 7:
+Choose **Turn Off Nod** in the tray, then run this command in Windows PowerShell 5.1 or PowerShell 7:
 
 ```powershell title="PowerShell"
 irm https://raw.githubusercontent.com/n8n-io/nod/main/deployment/n8n/install.ps1 | iex
@@ -107,27 +112,35 @@ Use a normal PowerShell window, not **Run as administrator**. It finds the lates
 
 The Linux x64 app is a Flatpak preview. It needs a 64-bit Intel or AMD computer, Flatpak, and a desktop secret store. A local assistant also needs hardware virtualization and access to `/dev/kvm`. GNOME Keyring and KWallet are supported secret stores. Nod refuses to save keys without secure storage.
 
+:::note[Desktops without a secret store]
+Outside a KDE session the Flatpak starts Nod with `--password-store=gnome-libsecret`, so Nod needs a Secret Service provider such as GNOME Keyring. A standalone window manager session usually starts none. Install `gnome-keyring`, start it with your session, and unlock the login keyring at login. List your user bus to see whether a provider is there:
+
+```sh title="Terminal"
+busctl --user list | grep org.freedesktop.secrets
+```
+
+:::
+
 <Steps>
 
-1. Install Flatpak with your Linux distribution's package manager. Add Flathub for the desktop runtime:
+1. Install Flatpak by following the [setup instructions for your distribution](https://flathub.org/setup), then add Flathub for the desktop runtime:
 
    ```sh title="Terminal"
    flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
    ```
 
-2. Open [Nod releases](https://github.com/n8n-io/nod/releases). Select a release with Linux files. Download **every** `nod-linux-x64.flatpak.partNN` file and `SHA256SUMS-linux-x64` from that release into one empty folder. GitHub limits each release file to 2 GiB, so Nod divides the bundle into numbered parts.
+2. Open [Nod releases](https://github.com/n8n-io/nod/releases). Select a release with Linux files. Download `nod-linux-x64.flatpak` and `SHA256SUMS-linux-x64` from that release into one empty folder.
 
-3. In that folder, join the parts, check their contents, and install the bundle. The install command runs only if every checksum passes:
+3. In that folder, check the bundle and install it. The install command runs only if the checksum passes:
 
    ```sh title="Terminal"
-   cat nod-linux-x64.flatpak.part[0-9][0-9] > nod-linux-x64.flatpak &&
-     sha256sum --check SHA256SUMS-linux-x64 &&
+   sha256sum --check SHA256SUMS-linux-x64 &&
      flatpak install --user ./nod-linux-x64.flatpak
    ```
 
-4. Open **Nod** from your application menu, or run `flatpak run io.n8n.Nod`. Choose **Get started** for a local assistant or **Connect to a server** for an existing one. The bundle includes Nod's private computer runtime. Flatpak can also download its desktop runtime during installation.
+4. Open **Nod** from your application menu, or run `flatpak run io.n8n.Nod`. Choose **Get started** for a local assistant or **Connect to a server** for an existing one. For a local assistant, Nod downloads its private computer runtime now, the same way as on a Mac or Windows. Flatpak can also download its desktop runtime during installation.
 
-5. Keep your secret store unlocked during setup. After setup, choose **Enable notifications** if you want alerts. **Open at login** uses your desktop's autostart folder. See [Your first conversation](/get-started/first-conversation/).
+5. Keep your secret store unlocked during setup. Choose **Turn on notifications** during setup if you want alerts. **Open at login** uses your desktop's autostart folder. See [Your first conversation](/get-started/first-conversation/).
 
 </Steps>
 
@@ -137,17 +150,31 @@ Linux setup copies and verifies the guest image before it starts the private com
 
 ## Keep Nod running
 
-For a local assistant, closing the window keeps Nod running in the menu bar on a Mac, or the tray on Windows and Linux. Linux tray support depends on your desktop. **Quit Nod** stops Nod and its private computer. On Windows, running the installer or uninstaller while Nod is open offers to quit it first.
+A local assistant is on or off, not open or closed. Closing the window, or pressing `Cmd+Q` on a Mac, closes the app and leaves Nod on in the menu bar on a Mac, or the tray on Windows and Linux. On a Mac, the Dock icon goes away until you open a window again. The first time you close the app, a notification says where Nod is, if notifications are on. On Linux the tray icon appears only where the desktop or panel provides StatusNotifier support, such as a KDE or Cinnamon panel, GNOME with the AppIndicator extension, or a Waybar or Quickshell setup with a tray.
 
-| Nod is                                  | What runs                                       |
-| --------------------------------------- | ----------------------------------------------- |
-| Open, or closed to the menu bar or tray | Chat, channels, schedules and background checks |
-| Quit, or your computer is asleep        | Nothing, until Nod is open and awake again      |
-| Your computer restarted or lost power   | Nothing, until you sign in and Nod opens        |
+The menu bar or tray shows whether Nod is on, working or needs attention, and when the next scheduled task runs. Choose **Open Nod** to bring the window back.
 
-Nod tries to turn on **Open at login** when setup finishes. If the operating system blocks this setting, setup still finishes. If you rely on scheduled tasks, keep it on in **Settings → General**.
+To stop Nod and its private computer, choose **Turn Off Nod** in the menu bar, the tray or the **Nod** menu. If Nod is working, a scheduled task is due within a day, or Telegram or WhatsApp is connected, Nod first says what will stop, for example "Daily briefing won't run at 08:00 until you open Nod again." On Windows, running the installer or uninstaller while Nod is on offers to turn it off first.
 
-When connected to a server, the server keeps your assistant, channels and schedules running after you quit the app or put your computer to sleep. The server must stay running and connected.
+| Nod is                                | What runs                                       |
+| ------------------------------------- | ----------------------------------------------- |
+| On, with or without a window          | Chat, channels, schedules and background checks |
+| Off, or your computer is asleep       | Nothing, until Nod is on and awake again        |
+| Your computer restarted or lost power | Nothing, until you sign in and Nod starts       |
+
+Nod tries to turn on **Open at login** when setup finishes. Nod then starts in the background when you sign in, without opening a window. If the operating system blocks this setting, setup still finishes. If you rely on scheduled tasks, keep it on in **Settings → General**.
+
+If Nod's background service stops unexpectedly, Nod restarts it after 2 seconds, then 15 seconds, then a minute. If it stops a fourth time within 10 minutes, Nod shows the error and waits for you to select **Try again**.
+
+### Keep your computer awake
+
+**Keep this computer awake when plugged in** is on by default in **Settings → General**. While your computer is plugged in and Nod has a scheduled task or a connected Telegram or WhatsApp channel, Nod stops it from going to sleep when it's left idle, so runs and replies still happen. The screen still turns off and locks. On battery, Nod keeps the computer awake only while it's working.
+
+On Windows, Nod also asks Windows to keep the system running through a small hidden PowerShell helper, because many laptops otherwise go to standby when the screen turns off. If the helper can't start, for example on a managed PC that blocks PowerShell, Nod writes the reason to its startup log, and such a laptop may still go to standby.
+
+Closing a laptop's lid or choosing **Sleep** still puts the computer to sleep. A Mac laptop keeps running with its lid closed only when it's plugged in with an external display. When the computer wakes, a missed run happens once, and the chat says it was late. To keep schedules running while your computer sleeps, [run Nod on a server](/deploy/self-host/).
+
+When connected to a server, the server keeps your assistant, channels and schedules running after you turn off the app or put your computer to sleep. The server must stay running and connected, and the keep-awake setting isn't shown.
 
 ## Change the app font size
 
@@ -157,7 +184,9 @@ These controls change the same app zoom as **View → Zoom Out** and **View → 
 
 ## Update Nod
 
-On Linux, quit Nod, then download, check, and install the next bundle with the [Linux procedure](#linux). Your profile and private computer stay in place. These bundles have no update repository. `flatpak update` can update shared desktop runtimes, but it does not fetch a new Nod bundle. Nod's own update checks are off on Linux. The rest of this section applies to Mac and Windows.
+On Linux, a Flatpak installed from a Nod repository updates itself once such a repository is published; none is yet. The Flatpak portal checks the repository about every 30 minutes, and Nod checks every 30 minutes whether the portal found a new commit. When the commit matches the latest GitHub release, Nod asks the portal to install it in the background and shows **Restart to update**. The first time, your desktop asks whether Nod may update itself. If you deny it, Nod says that your desktop doesn't let it update itself until you allow it in your privacy settings or run `flatpak permission-reset io.n8n.Nod`. If the prompt stays unanswered for 30 minutes, the check stops with an error and the next check asks again. If a release adds permissions to the Flatpak, the portal refuses the update and Nod shows the reason; install that release with `flatpak install --user --reinstall io.n8n.Nod//stable` instead. **Check for Updates…** cannot force the portal to check sooner. A Flatpak installed from a bundle file has no repository, so turn off Nod, then download, check and install the next bundle with the [Linux procedure](#linux). Your profile and private computer stay in place either way. `flatpak update` can update shared desktop runtimes. If the new version needs a different private computer runtime, Nod downloads it on the next local launch.
+
+On Linux, an RPM install cannot update itself, because the app lives in a folder only an administrator can change. Nod checks for a newer release every six hours and when you choose **Check for Updates…**. An automatic check shows a notice, a system notification that only appears when notifications are on in **Settings → General**, quiet hours allow it, and no engine window is focused; a manual check always shows a dialog with **Copy command**. Either way, the command is `sudo dnf upgrade nod`, which needs the Nod package repository added to `dnf`; no such repository is published yet, so the command currently finds nothing. The notice appears once for each new version. The rest of this section applies to Mac and Windows.
 
 Nod checks for updates after it starts, every six hours while it's open, and after your computer wakes if a check is due. Checks continue when an update is already downloaded, so a newer release can replace it before you restart.
 
@@ -177,7 +206,7 @@ On a Mac, Nod waits while its update installer is still running. If the installe
 
 Nod 0.8.4 and earlier on a Mac cancel the update when you open them while it installs, so Nod opens on the old version again. Select **Restart to update** once more and wait until Nod opens by itself. If it still opens on the old version, quit Nod and run the [Terminal installer](#install-nod). It keeps your profile, keys and data.
 
-A ready update also installs when you choose **Quit Nod**. Nod stays closed until you open it again. On Windows, the installer runs in the background after Nod stops. On a Mac, the native updater applies the downloaded update after exit. Closing the window keeps Nod running and does not install an update. To use the update now, choose **Restart to update**. On Windows, this runs the installer in the background and opens Nod again when it finishes.
+For a local assistant, a ready update installs by itself when Nod is idle: no window is open, nothing is running and no scheduled task is due within 15 minutes. A desktop client connected to a server installs it when no window is open. Nod then starts again in the background without opening a window. A ready update also installs when you choose **Turn Off Nod**, and Nod stays off until you open it again. On Windows, the installer runs in the background after Nod stops. On a Mac, the native updater applies the downloaded update after exit. To use the update now, choose **Restart to update**. On Windows, this runs the installer in the background and opens Nod again when it finishes.
 
 Nod versions before 0.7.0 on Windows can't install their own updates. Restarting to update closes Nod without installing, and the next start offers the same update again. Quit Nod from the tray icon, then download and run the latest [Windows x64 installer](https://github.com/n8n-io/nod/releases/latest/download/nod-Setup-x64.exe). It installs over the old version and keeps your profile, keys and data. Later updates install from the app.
 
@@ -197,7 +226,7 @@ Nod starts with a fresh profile and doesn't import data from a source install.
 | Private computer      | `~/.nod-desktop/<profile id>`                      | A WSL distribution named `nod-<profile id>` |
 | Saved keys            | Encrypted with the macOS key store                 | Encrypted with Windows DPAPI                |
 
-On Linux, app data and settings are in `~/.var/app/io.n8n.Nod/config/nod/profiles/local`. The private computer is in `~/.nod-desktop/<profile id>`. Your desktop's Secret Service protects saved keys. The Flatpak contains Nod's runtime pack.
+On Linux, app data and settings are in `~/.var/app/io.n8n.Nod/config/nod/profiles/local`. The private computer is in `~/.nod-desktop/<profile id>`. Your desktop's Secret Service protects saved keys. For a local assistant, Nod downloads a runtime pack to `~/.var/app/io.n8n.Nod/data/nod/runtime`, the same way as on a Mac.
 
 ## Remove Nod
 
@@ -205,11 +234,11 @@ Moving Nod to the Trash or uninstalling it keeps your data, so a later install o
 
 1. Select **Remove all data** in **Settings → Privacy & data**. If Nod can't finish setup, select **Remove all data…** in the **Nod** menu instead.
 2. Review the warning, then confirm. It lists what Nod will delete and explains that you must complete setup again. Nod deletes your profile and private computer, then restarts and opens setup. The app stays installed.
-3. To remove the app too, quit Nod. Move it to the Trash on a Mac, uninstall it in **Settings → Apps** on Windows, or run `flatpak uninstall --delete-data io.n8n.Nod` on Linux.
+3. To remove the app too, choose **Turn Off Nod**. Move it to the Trash on a Mac, uninstall it in **Settings → Apps** on Windows, or run `flatpak uninstall --delete-data io.n8n.Nod` on Linux.
 
-On Linux, uninstalling the Flatpak alone leaves the private computer in `~/.nod-desktop`. Use **Remove all data** first to delete it safely.
+On Linux, uninstalling the Flatpak alone leaves the private computer in `~/.nod-desktop` and keeps the runtime pack. Use **Remove all data** first to delete the private computer safely. `flatpak uninstall --delete-data io.n8n.Nod` removes the runtime pack too, along with the rest of the app's data directory.
 
-On a Mac, Nod keeps the runtime it downloaded, so a new install doesn't download it again, and its entry in the key store. Neither holds your data. Apps you connected may still list Nod until you remove it there.
+On a Mac and Linux, Nod keeps the runtime it downloaded, so a new install doesn't download it again, and its entry in the key store. Neither holds your data. Apps you connected may still list Nod until you remove it there.
 
 If you deleted Nod's folders by hand, Nod removes the private computer they leave behind the next time it opens.
 
@@ -225,13 +254,13 @@ If a setup error shows **Details**, select it to read more information.
 | Windows can't download the runtime                      | Put `nod-Runtime-win32-x64.tar.gz` from the same release next to `nod-Setup-x64.exe` and run the installer again.                                                                                                                                                      |
 | Windows downloads the same update again after a restart | Nod 0.6.2 and earlier can't install updates on Windows. Quit Nod from the tray icon, then download and run the [newest Windows installer](https://github.com/n8n-io/nod/releases/latest/download/nod-Setup-x64.exe) once. Your data stays in place.                    |
 | A Mac update opens the old version again                | Nod 0.8.4 and earlier cancel an update when you open them while it installs. Select **Restart to update** and wait until Nod opens by itself. If it still opens on the old version, quit Nod and run the [Terminal installer](#install-nod). Your data stays in place. |
-| A scheduled task didn't run                             | Check that the machine running your assistant was awake and Nod was running. For a remote assistant, check the server.                                                                                                                                                 |
+| A scheduled task didn't run                             | Check that the machine running your assistant was awake and Nod was on. Keep **Keep this computer awake when plugged in** on in **Settings → General**. For a remote assistant, check the server.                                                                      |
 
 ### A failed Mac update blocks a new install
 
 After a failed update, the ShipIt update job can stay loaded. A new copy of Nod can then fail to open. If macOS shows **“Nod” is damaged and can't be opened** after an update failed, remove the old update job before you install Nod again.
 
-1. Quit Nod. If it stays open, use **Activity Monitor** to stop it.
+1. Choose **Turn Off Nod** in the menu bar. If it stays open, use **Activity Monitor** to stop it.
 2. Open **Terminal** and run these commands as your normal user:
 
    ```sh title="Terminal"

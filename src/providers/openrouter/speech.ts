@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { SpeechProviderError, type SpeechProvider } from '../../ports/speech.ts';
 import type { ProviderUsageEvent } from '../../ports/provider-usage.ts';
+import { nodFetch } from '../attribution.ts';
 import { readSpeechResponse } from '../speech.ts';
 import { speechVoices } from '../../shared/speech.ts';
 
@@ -11,7 +12,7 @@ export function createOpenRouterSpeechProvider(options: {
   voice?: string;
   fetch?: typeof fetch;
 }): SpeechProvider {
-  const request = options.fetch ?? fetch;
+  const request = options.fetch ?? nodFetch;
   const voices = speechVoices.filter(
     (voice) => voice.engine === 'ElevenLabs' || voice.engine === 'Kokoro',
   );
@@ -68,7 +69,7 @@ export function createOpenRouterSpeechProvider(options: {
           await response.body?.cancel().catch(() => {});
           throw new Error('Invalid audio response.');
         }
-        const bytes = await readSpeechResponse(response, 50 * 1024 * 1024, 'OpenRouter');
+        const bytes = await readSpeechResponse(response, 50 * 1024 * 1024, 'OpenRouter', [key]);
         if (!bytes.length) throw new Error('Invalid audio response.');
         signal?.throwIfAborted();
         usage.status = 'succeeded';
@@ -92,7 +93,7 @@ export function createOpenRouterTranscriptionProvider(options: {
   model?: string;
   fetch?: typeof fetch;
 }) {
-  const request = options.fetch ?? fetch;
+  const request = options.fetch ?? nodFetch;
   const transcribe: NonNullable<SpeechProvider['transcribe']> = async (audio, signal, report) => {
     signal?.throwIfAborted();
     const key = await options.apiKey();
@@ -128,7 +129,7 @@ export function createOpenRouterTranscriptionProvider(options: {
         signal: AbortSignal.any([AbortSignal.timeout(120_000), ...(signal ? [signal] : [])]),
       });
       const result = JSON.parse(
-        (await readSpeechResponse(response, 1024 * 1024, 'OpenRouter')).toString(),
+        (await readSpeechResponse(response, 1024 * 1024, 'OpenRouter', [key])).toString(),
       ) as {
         text?: unknown;
         usage?: { cost?: number; input_tokens?: number; output_tokens?: number };

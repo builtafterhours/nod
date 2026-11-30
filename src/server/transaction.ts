@@ -1,5 +1,9 @@
 import type { Pool, PoolClient } from 'pg';
 
+const begin =
+  process.platform === 'win32'
+    ? 'BEGIN'
+    : "BEGIN; SET LOCAL client_connection_check_interval='100ms'";
 const committed = new WeakMap<object, Array<() => void>>();
 const reverted = new WeakMap<object, Array<() => void>>();
 
@@ -34,6 +38,7 @@ export async function transaction<T>(
     }),
   ]).finally(() => signal?.removeEventListener('abort', onAbort));
   let stopped = false;
+  let commitStarted = false;
   const stop = () => {
     stopped = true;
     client.release(true);
@@ -42,17 +47,25 @@ export async function transaction<T>(
   if (signal?.aborted) stop();
   const callbacks: Array<() => void> = [];
   const rollbackCallbacks: Array<() => void> = [];
+  const runRollback = () => {
+    for (const callback of rollbackCallbacks) {
+      try {
+        callback();
+      } catch {}
+    }
+  };
   try {
     signal?.throwIfAborted();
-    await client.query(
-      signal ? "BEGIN; SET LOCAL client_connection_check_interval='100ms'" : 'BEGIN',
-    );
+    await client.query(signal ? begin : 'BEGIN');
     committed.set(client, callbacks);
     reverted.set(client, rollbackCallbacks);
     const value = await fn(client);
     signal?.throwIfAborted();
+    commitStarted = true;
     await client.query('COMMIT');
+    signal?.removeEventListener('abort', stop);
     committed.delete(client);
+    reverted.delete(client);
     for (const callback of callbacks) {
       try {
         callback();
@@ -60,17 +73,16 @@ export async function transaction<T>(
     }
     return value;
   } catch (error) {
+    if (!stopped && error instanceof Error && error.message === 'Query read timeout') stop();
     if (!stopped)
       await client.query('ROLLBACK').then(
+        () => runRollback(),
         () => {
-          for (const callback of rollbackCallbacks) {
-            try {
-              callback();
-            } catch {}
-          }
+          if (!stopped) stop();
+          if (!commitStarted) runRollback();
         },
-        () => {},
       );
+    else if (!commitStarted) runRollback();
     throw error;
   } finally {
     committed.delete(client);

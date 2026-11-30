@@ -1,15 +1,10 @@
-import {
-  browserErrorMessage,
-  type BrowserErrorCode,
-  type BrowserSignInGuard,
-} from '../shared/browser-errors.ts';
+import { browserErrorMessage, type BrowserErrorCode } from '../shared/browser-errors.ts';
 import type { BrowserHandoffInput } from '../shared/browser-handoff.ts';
 
 export class BrowserActionError extends Error {
   constructor(
     readonly code: BrowserErrorCode,
     readonly detail?: string,
-    readonly signInGuard?: BrowserSignInGuard,
   ) {
     super(
       detail
@@ -64,25 +59,17 @@ export interface BrowserAction {
   expectOrigin?: string;
   expectUrl?: string;
   expectTarget?: string;
-  expectSelections?: string;
   readOnly?: boolean;
+  observe?: boolean;
 }
 export interface BrowserControl {
   role: string;
   name: string;
 }
-export interface BrowserSelection {
-  role: string;
-  name: string;
-  value?: string;
-  checked?: 'true' | 'false' | 'mixed';
-  selected?: boolean;
-  selectedCount?: number;
-  group?: string;
-}
 export interface BrowserObservation {
   text: string;
   url: string;
+  unmet?: true;
 }
 export const browserRequestBytes = 16 * 1024 * 1024;
 export interface BrowserDownloadInput {
@@ -92,7 +79,6 @@ export interface BrowserDownloadInput {
   expectOrigin?: string;
   expectUrl?: string;
   expectTarget?: string;
-  expectSelections?: string;
 }
 export interface BrowserDownload {
   bytes: Buffer;
@@ -106,7 +92,6 @@ export interface BrowserUploadInput {
   expectOrigin?: string;
   expectUrl?: string;
   expectTarget?: string;
-  expectSelections?: string;
 }
 export type CredentialKind = 'identifier' | 'password' | 'otp';
 export interface BrowserPage {
@@ -117,11 +102,6 @@ export interface BrowserPage {
   submits?: { method: string; to: string } | 'unknown';
   dropTarget?: BrowserControl[];
   dialog?: string;
-  currentSelections?: {
-    binding?: string;
-    values: BrowserSelection[];
-    incomplete?: string;
-  };
 }
 export interface CredentialInput {
   threadId: string;
@@ -160,9 +140,16 @@ export interface CardEntry {
 export interface CredentialSubmission {
   status: 'submitted';
 }
+export interface TypedLogin {
+  origin: string;
+  username: string;
+  password: string;
+}
+export interface BrowserViewFrame {
+  image: Buffer;
+  origin?: string;
+}
 export interface Computer {
-  bindProfile(threadId: string, profileId: string): Promise<void>;
-  deleteProfile(profileId: string): Promise<void>;
   act(threadId: string, input: BrowserAction, signal?: AbortSignal): Promise<BrowserObservation>;
   download(
     threadId: string,
@@ -180,7 +167,8 @@ export interface Computer {
     input: BrowserHandoffInput,
     signal?: AbortSignal,
   ): Promise<string | void>;
-  view(threadId: string, signal: AbortSignal): AsyncIterable<Buffer>;
+  view(threadId: string, signal: AbortSignal): AsyncIterable<BrowserViewFrame>;
+  typedLogin?(threadId: string, since: number): Promise<TypedLogin | undefined>;
   screenStatus(threadId: string): {
     state: 'live' | 'last_known' | 'unavailable';
     capturedAt?: string;
@@ -195,18 +183,7 @@ export interface Computer {
     fields: CardFields,
   ): Promise<{ document: string; destinations: Partial<Record<keyof CardFields, string>> }>;
   checkoutImage(threadId: string): Promise<Uint8Array>;
-  currentPage(threadId: string, step?: BrowserAction, signal?: AbortSignal): Promise<BrowserPage>;
-  signInMethods?(
-    threadId: string,
-    origin: string,
-    methods: { label: string; selector: string }[],
-    signal?: AbortSignal,
-  ): Promise<{ document: string; methods: { id: string; label: string; page: BrowserPage }[] }>;
-  selectSignInMethod?(
-    threadId: string,
-    input: { origin: string; document: string; methodId: string },
-    signal?: AbortSignal,
-  ): Promise<void>;
+  currentPage(threadId: string, step?: BrowserAction): Promise<BrowserPage>;
   hold(threadId: string, held: boolean): Promise<void>;
   close(threadId: string): Promise<void>;
   clear(threadId: string): Promise<void>;
@@ -235,6 +212,7 @@ export interface ConnectedCliResult {
 export interface WorkspaceSession {
   path: string;
   instructions: string;
+  available?(): boolean;
   exec(command: string, options?: WorkspaceExecOptions): Promise<{ exitCode: number }>;
   runConnectedCli?(
     cli: ConnectedCli,
@@ -245,6 +223,7 @@ export interface WorkspaceSession {
 }
 export interface Workspace {
   connectedCliAvailable?: boolean;
+  available?(): boolean;
   writeArtifact(
     threadId: string,
     path: string,

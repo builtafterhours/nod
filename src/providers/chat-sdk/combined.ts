@@ -26,9 +26,15 @@ export function combineMessagingTransports(
         ).values(),
       ];
     },
-    async poll(accept, pair, react, approve) {
+    onInput(listener) {
+      for (const transport of transports) transport.onInput?.(listener);
+    },
+    link(request) {
+      forChannel(request.channelId)?.link?.(request);
+    },
+    async poll(accept, pair, react, approve, interact) {
       const results = await Promise.allSettled(
-        transports.map((transport) => transport.poll?.(accept, pair, react, approve)),
+        transports.map((transport) => transport.poll?.(accept, pair, react, approve, interact)),
       );
       const failed = results.find((result) => result.status === 'rejected');
       if (failed?.status === 'rejected') throw failed.reason;

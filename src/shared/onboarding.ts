@@ -1,6 +1,14 @@
 import type { Connection } from './contracts.ts';
 
-export const onboardingSteps = ['welcome', 'email', 'about', 'brain', 'privacy', 'join'] as const;
+export const onboardingSteps = [
+  'welcome',
+  'email',
+  'about',
+  'brain',
+  'notifications',
+  'privacy',
+  'join',
+] as const;
 export const onboardingEmailProviders = ['gmail', 'outlook'] as const;
 export const onboardingCalendarProviders = ['googlecalendar', 'outlook'] as const;
 export const onboardingVersion = 5;
@@ -104,4 +112,5 @@ export type TaskSuggestions = {
   intro: string;
   tasks: SuggestedTask[];
   apps?: string[];
+  offer?: boolean;
 };

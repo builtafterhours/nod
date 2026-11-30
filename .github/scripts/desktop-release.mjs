@@ -24,6 +24,7 @@ import {
   releaseVideo,
 } from './prepare-desktop-release.mjs';
 import { linuxReleaseFiles } from '../../desktop/scripts/linux-release.mjs';
+import { runtimeRelease } from '../../desktop/runtime/assets.mjs';
 
 const root = process.cwd();
 const runtimeDirectory = join(root, '.local/desktop-runtime-release');
@@ -51,17 +52,27 @@ function run(command, args, options = {}) {
   }).trim();
 }
 
+const githubRetrySeconds = [15, 30, 60];
+const githubServerError = /\bHTTP 5\d\d\b/;
+
 function gh(args, repository = sourceRepository) {
   const token = repository === sourceRepository ? process.env.GH_TOKEN : process.env.RELEASE_TOKEN;
   if (!token) throw new Error('Configure RELEASE_TOKEN for the distribution repositories.');
-  try {
-    return run('gh', args, { env: { ...process.env, GH_TOKEN: token } });
-  } catch (error) {
-    const reason = String(error.stderr || error.message)
-      .replaceAll(token, '[redacted]')
-      .trim();
-    if (args[0] === 'api' && reason.includes('(HTTP 404)')) return undefined;
-    throw new Error(`GitHub ${args.slice(0, 2).join(' ')} failed: ${reason}`);
+  const retries = args[0] === 'release' && args[1] === 'create' ? 0 : githubRetrySeconds.length;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return run('gh', args, { env: { ...process.env, GH_TOKEN: token } });
+    } catch (error) {
+      const reason = String(error.stderr || error.message)
+        .replaceAll(token, '[redacted]')
+        .trim();
+      if (args[0] === 'api' && reason.includes('(HTTP 404)')) return undefined;
+      if (attempt < retries && githubServerError.test(reason)) {
+        run('sleep', [String(githubRetrySeconds[attempt])]);
+        continue;
+      }
+      throw new Error(`GitHub ${args.slice(0, 2).join(' ')} failed: ${reason}`);
+    }
   }
 }
 
@@ -210,6 +221,41 @@ async function downloadDescriptor(
   return JSON.parse(await readFile(path, 'utf8'));
 }
 
+function publishedWindowsRuntime({ latest = false } = {}) {
+  const windows = JSON.parse(
+    run(process.execPath, ['desktop/scripts/runtime-inputs.mjs'], {
+      env: { ...process.env, NOD_DESKTOP_TARGET: 'win32-x64' },
+    }),
+  ).fingerprint;
+  if (!hashPattern.test(windows)) throw new Error('Invalid runtime fingerprint.');
+  const releases = gh([
+    'api',
+    `repos/${releaseRepository}/releases?per_page=100`,
+    '--paginate',
+    '--jq',
+    '.[] | {tag_name, draft, assets: [.assets[] | {name}]}',
+  ])
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+    .filter(
+      (release) =>
+        !release.draft &&
+        /^nod-v/.test(release.tag_name) &&
+        release.assets?.some((asset) => asset.name === windowsRuntimeArchive),
+    );
+  const published = (release) =>
+    release.assets
+      .map((asset) => /^runtime-win32-x64-([a-f0-9]{64})\.json$/.exec(asset.name)?.[1])
+      .find(Boolean);
+  const windowsRuntime = releases.find((release) => published(release) === windows);
+  const fallback = latest && !windowsRuntime && releases.find(published);
+  return {
+    windows_runtime_fingerprint: fallback ? published(fallback) : windows,
+    windows_runtime_tag: (windowsRuntime || fallback)?.tag_name || '',
+  };
+}
+
 async function plan() {
   if (process.env.GITHUB_REF !== 'refs/heads/main')
     throw new Error('Desktop releases must start from main.');
@@ -281,34 +327,10 @@ async function plan() {
         docker_arch: target === 'arm64' ? 'arm64' : 'amd64',
       });
     }
-    const windows = JSON.parse(
-      run(process.execPath, ['desktop/scripts/runtime-inputs.mjs'], {
-        env: { ...process.env, NOD_DESKTOP_TARGET: 'win32-x64' },
-      }),
-    ).fingerprint;
-    if (!hashPattern.test(windows)) throw new Error('Invalid runtime fingerprint.');
-    const windowsRuntime = gh([
-      'api',
-      `repos/${releaseRepository}/releases?per_page=100`,
-      '--paginate',
-      '--jq',
-      '.[] | {tag_name, draft, assets: [.assets[] | {name}]}',
-    ])
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => JSON.parse(line))
-      .find(
-        (release) =>
-          !release.draft &&
-          /^nod-v/.test(release.tag_name) &&
-          [`runtime-win32-x64-${windows}.json`, windowsRuntimeArchive].every((name) =>
-            release.assets?.some((asset) => asset.name === name),
-          ),
-      );
+    const windowsRuntime = publishedWindowsRuntime();
     await outputValues({
       ...first,
-      windows_runtime_fingerprint: windows,
-      windows_runtime_tag: windowsRuntime?.tag_name || '',
+      ...windowsRuntime,
       runtime_refresh: process.env.NOD_RUNTIME_REFRESH || 'local',
       mac_matrix: JSON.stringify({ include: targets }),
       runtime_matrix: JSON.stringify({
@@ -444,34 +466,48 @@ function releaseTarget(repository, release) {
 }
 
 async function uploadDraft({ repository, tag, title, notes, marker, files }) {
-  let release = releaseByTag(repository, tag);
-  if (release && (!release.draft || !release.body?.includes(marker)))
-    throw new Error('Refusing to replace a published or unrelated release.');
-  const id = release?.id;
+  const draftFor = (found) => {
+    if (found && (!found.draft || !found.body?.includes(marker)))
+      throw new Error('Refusing to replace a published or unrelated release.');
+    return found;
+  };
+  let release = draftFor(releaseByTag(repository, tag));
+  let id = release?.id;
   const target =
     release || repository === sourceRepository ? releaseTarget(repository, release) : undefined;
   const notesPath = join(process.env.RUNNER_TEMP || root, `nod-${tag}-notes.md`);
   await writeFile(notesPath, notes);
-  if (!release)
-    gh(
-      [
-        'release',
-        'create',
-        tag,
-        '--repo',
-        repository,
-        '--draft',
-        '--prerelease=false',
-        '--latest=false',
-        ...(repository === sourceRepository ? ['--target', sourceRevision] : []),
-        '--title',
-        title,
-        '--notes-file',
-        notesPath,
-      ],
-      repository,
-    );
-  else
+  if (!release) {
+    for (let attempt = 0; !release; attempt++) {
+      try {
+        gh(
+          [
+            'release',
+            'create',
+            tag,
+            '--repo',
+            repository,
+            '--draft',
+            '--prerelease=false',
+            '--latest=false',
+            ...(repository === sourceRepository ? ['--target', sourceRevision] : []),
+            '--title',
+            title,
+            '--notes-file',
+            notesPath,
+          ],
+          repository,
+        );
+        break;
+      } catch (error) {
+        if (attempt === githubRetrySeconds.length || !githubServerError.test(error.message))
+          throw error;
+        run('sleep', [String(githubRetrySeconds[attempt])]);
+        release = draftFor(releaseByTag(repository, tag));
+        id = release?.id;
+      }
+    }
+  } else
     gh(
       [
         'release',
@@ -939,9 +975,39 @@ async function draftAll({ stageOnly = false } = {}) {
   const source = sourceRevision;
   if (!shaPattern.test(source) || run('git', ['rev-parse', 'HEAD']) !== source)
     throw new Error('Invalid source revision.');
+  const tag = `nod-v${version}`;
   const windows = join(root, 'dist/desktop/win32-x64');
   const linuxFiles = await linuxReleaseFiles(root, { version, source });
   const linux = JSON.parse(await readFile(linuxFiles[0], 'utf8'));
+  const linuxRuntimeDirectory = join(runtimeDirectory, 'linux-x64');
+  const linuxRuntime = await runtimeRelease(linuxRuntimeDirectory);
+  const linuxBaseUrl = `https://github.com/${runtimeRepository}/releases/download/${tag}`;
+  const linuxInputs = JSON.parse(
+    run(process.execPath, ['desktop/scripts/runtime-inputs.mjs'], {
+      env: {
+        ...process.env,
+        NOD_DESKTOP_TARGET: 'linux-x64',
+        NOD_SIGNING_MODE: '',
+        NOD_SIGNING_IDENTITY: '',
+        NOD_SIGNING_CERTIFICATE_SHA256: '',
+      },
+    }),
+  );
+  if (
+    linuxRuntime?.platform !== 'linux-x64' ||
+    !hashPattern.test(linuxInputs.fingerprint) ||
+    linuxRuntime.fingerprint !== linuxInputs.fingerprint ||
+    !/^nod-Runtime-linux-x64-[a-f0-9]{12}\.tar\.gz$/.test(linuxRuntime.archive.file || '') ||
+    linuxRuntime.archive.bytes >= maximumAssetBytes ||
+    linuxRuntime.url !== `${linuxBaseUrl}/${linuxRuntime.archive.file}`
+  )
+    throw new Error('The published Linux runtime descriptor does not match this release.');
+  const linuxRuntimeArchive = join(linuxRuntimeDirectory, linuxRuntime.archive.file);
+  if (
+    (await hash(linuxRuntimeArchive)) !== linuxRuntime.archive.sha256 ||
+    (await stat(linuxRuntimeArchive)).size !== linuxRuntime.archive.bytes
+  )
+    throw new Error('The Linux runtime archive does not match its descriptor.');
   const metadata = JSON.parse(await readFile(join(windows, 'release-win32-x64.json'), 'utf8'));
   const receipt = JSON.parse(await readFile(join(windows, 'windows-check.json'), 'utf8'));
   const appRepo = api(`repos/${releaseRepository}`, releaseRepository);
@@ -1026,7 +1092,6 @@ async function draftAll({ stageOnly = false } = {}) {
     );
     appAssets.push(app.disk, app.update);
   }
-  const tag = `nod-v${version}`;
   const marker = `Source: https://github.com/${sourceRepository}/commit/${source}`;
   const sum = join(windows, 'SHA256SUMS-win32-x64');
   await copyFile(join(windows, 'SHA256SUMS'), sum);
@@ -1037,6 +1102,7 @@ async function draftAll({ stageOnly = false } = {}) {
   const files = [
     ...appFiles.values(),
     ...linuxFiles,
+    linuxRuntimeArchive,
     ...['nod-Setup-x64.exe', 'nod-Runtime-win32-x64.tar.gz', 'release-win32-x64.json'].map((name) =>
       join(windows, name),
     ),
@@ -1059,7 +1125,7 @@ async function draftAll({ stageOnly = false } = {}) {
     `https://github.com/${releaseRepository}/releases/download/${tag}/${file}`;
   if (verifiedFiles.length > 30)
     throw new Error('A desktop release must keep at most 30 assets for installed app updates.');
-  const details = `### Downloads\n\n- [Mac Intel](${download('nod-x64.dmg')})\n- [Mac ARM](${download('nod-arm64.dmg')})\n- [Windows](${download('nod-Setup-x64.exe')})\n- [Linux x64 Flatpak (preview)](https://nod.n8n.io/docs/get-started/install-desktop/#linux)\n\nMac requires macOS 14 or later. Windows requires Windows 11 with WSL 2. Linux needs Flatpak and a desktop secret store. A local Linux assistant also needs KVM. To install, follow the [install guide](https://nod.n8n.io/docs/get-started/install-desktop/). Mac and Windows apps update themselves and download their runtime on first launch. Linux includes the runtime; install the next bundle to update. Join all nod-linux-x64.flatpak.partNN files before installation, then check SHA256SUMS-linux-x64.\n\nMac builds use ${signingMode === 'self-signed' ? 'the internal signing certificate' : 'Developer ID signing and Apple notarization'}. Windows builds are signed by n8n GmbH. Linux bundle parts have checksums. Public releases include build provenance.\n\n${prepared.notes.trimEnd()}\n\n${marker}\n`;
+  const details = `### Downloads\n\n- [Mac Intel](${download('nod-x64.dmg')})\n- [Mac ARM](${download('nod-arm64.dmg')})\n- [Windows](${download('nod-Setup-x64.exe')})\n- [Linux x64 Flatpak (preview)](https://nod.n8n.io/docs/get-started/install-desktop/#linux)\n\nMac requires macOS 14 or later. Windows requires Windows 11 with WSL 2. Linux needs Flatpak and a desktop secret store. A local Linux assistant also needs KVM. To install, follow the [install guide](https://nod.n8n.io/docs/get-started/install-desktop/). Mac, Windows and Linux apps download their runtime on first launch. Mac and Windows apps update themselves; Linux updates by installing the next bundle. Check nod-linux-x64.flatpak against SHA256SUMS-linux-x64 before installation.\n\nMac builds use ${signingMode === 'self-signed' ? 'the internal signing certificate' : 'Developer ID signing and Apple notarization'}. Windows builds are signed by n8n GmbH. The Linux bundle has a checksum. Public releases include build provenance.\n\n${prepared.notes.trimEnd()}\n\n${marker}\n`;
   const notes = publicReleaseNotes(
     prepared,
     details,
@@ -1075,6 +1141,7 @@ async function draftAll({ stageOnly = false } = {}) {
   });
   const expected = [
     ...linuxFiles.map((file) => basename(file)),
+    linuxRuntime.archive.file,
     'nod-arm64.dmg',
     'nod-x64.dmg',
     'nod-Setup-x64.exe',
@@ -1101,7 +1168,13 @@ async function draftAll({ stageOnly = false } = {}) {
     )
   )
     throw new Error('The release draft contains assets outside the checked build.');
-  await verifyDownloads(tag, [...appAssets, metadata.installer, metadata.runtime, ...linux.parts]);
+  await verifyDownloads(tag, [
+    ...appAssets,
+    metadata.installer,
+    metadata.runtime,
+    linuxRuntime.archive,
+    linux.bundle,
+  ]);
   if (process.env.NOD_PUBLISH_RELEASE === 'true') {
     requireUpdateSourceVisibility(process.env.NOD_DESKTOP_UPDATE_SOURCE_URL);
     publishRelease(releaseRepository, tag);
@@ -1123,4 +1196,9 @@ else if (command === 'stage') console.log(JSON.stringify(await draftApp({ stageO
 else if (command === 'draft-all') await draftAll();
 else if (command === 'stage-all') await draftAll({ stageOnly: true });
 else if (command === 'reuse-windows-runtime') await reuseWindowsRuntime();
-else throw new Error('Expected plan, draft, stage, stage-all, draft-all or reuse-windows-runtime.');
+else if (command === 'windows-runtime')
+  await outputValues(publishedWindowsRuntime({ latest: true }));
+else
+  throw new Error(
+    'Expected plan, draft, stage, stage-all, draft-all, reuse-windows-runtime or windows-runtime.',
+  );

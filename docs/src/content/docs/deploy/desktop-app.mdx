@@ -15,11 +15,25 @@ The desktop app can run Nod locally or connect to your own server. Local mode st
 
 Follow the [desktop connection steps](/deploy/self-host/#connect-the-desktop-app) to connect on first launch or switch servers after setup. You can also open connection setup from the startup recovery screen.
 
-Nod checks the connection before saving it. The operating system's secure storage protects the token. The app restarts into the remote assistant without starting its local runtime. Loopback HTTP addresses work for an SSH tunnel.
+The connection screen compares running Nod on this computer with running it on a server. It asks for the server's address and `NOD_AUTH_TOKEN`, says that your local assistant and its data stay on this computer, and links to [Host your own server](/deploy/self-host/) and [Run Nod on a cloud VM](/deploy/cloud-vm/).
 
-For a private certificate authority (CA), first trust its certificate in your operating system's certificate store. Restart Nod after you change that store. Both the desktop app and its local engine add system CAs to Node's default certificates at startup while keeping bundled certificates. They skip system certificates that have already expired, so an old copy in the Windows store can't replace the valid chain a website sends. The local engine does not inherit `NODE_EXTRA_CA_CERTS` from your shell.
+Nod checks the connection before saving it. If the check fails, the message shows the network error code, such as `ENOTFOUND` for an address that can't be found or `CERT_HAS_EXPIRED` for an expired certificate, or says the server didn't answer in 10 seconds. If the address answers with an HTTP error instead of Nod, the message shows the status. A 401 or 403 response reports a rejected token. The operating system's secure storage protects the token. The app restarts into the remote assistant without starting its local runtime. Loopback HTTP addresses work for an SSH tunnel.
 
-This applies to Node HTTPS requests in the desktop app and local engine. It includes server checks, Composio proxy calls, later API calls, update checks, and analytics. Certificate and hostname checks stay enabled. This uses Node's certificate verification rules, which can differ from the app window's Chromium rules. An operating system distrust setting does not remove a certificate that Node trusts from another source.
+For a private certificate authority (CA), first trust its certificate in your operating system's certificate store. Restart Nod after you change that store. Both the desktop app and its local engine add system CAs to Node's default certificates at startup while keeping bundled certificates. They skip system certificates that have already expired, so an old copy in the Windows store can't replace the valid chain a website sends. The local engine does not inherit `NODE_EXTRA_CA_CERTS` from your shell. If you installed Nod as a Flatpak on Linux, the sandbox supplies the store; see the next paragraph.
+
+In the Linux Flatpak, the system certificate store comes from the Flatpak runtime, so a CA you trust on the host is not read. Save the CA certificate as a PEM file in your home folder, then build one bundle from the runtime store plus that file and point the app at it:
+
+```sh title="Terminal"
+flatpak run --command=sh io.n8n.Nod -c \
+  'cat /etc/ssl/certs/ca-certificates.crt "$HOME/private-ca.crt" > "$HOME/.var/app/io.n8n.Nod/ca-bundle.crt"'
+flatpak override --user --env="SSL_CERT_FILE=$HOME/.var/app/io.n8n.Nod/ca-bundle.crt" io.n8n.Nod
+```
+
+Choose **Turn Off Nod** in the tray or the **Nod** menu, open Nod again, then retry the connection. The setting reaches the requests the desktop app makes itself, such as the server check before a connection is saved. The local engine runs in its own process with a fixed environment, so it does not receive `SSL_CERT_FILE` and keeps using the store the runtime provides. To remove the setting, run `flatpak override --user --unset-env=SSL_CERT_FILE io.n8n.Nod` and restart Nod.
+
+This applies to Node HTTPS requests in the desktop app and local engine. It includes server checks, Composio proxy calls, later API calls, and analytics. Certificate and hostname checks stay enabled. These Node requests use Node's certificate verification rules, which can differ from the app window's Chromium rules. An operating system distrust setting does not remove a certificate that Node trusts from another source.
+
+Update checks and the update and private computer downloads use the app window's network stack instead, so they follow your system proxy and certificate settings.
 
 Your conversations, files, memories, model connections, and connected accounts stay on the server. The server also owns the encrypted Composio installation identity: connecting another desktop app or browser uses those same accounts, as do Telegram and WhatsApp. The desktop client does not create a separate integration identity or need a local Vault key to connect.
 
@@ -38,10 +52,10 @@ The server owns account onboarding. Electron owns device preferences and local s
 | State                                               | Owner                     |
 | --------------------------------------------------- | ------------------------- |
 | Account onboarding and model connections            | The connected server      |
-| Theme, notifications and launch at login            | The desktop app           |
+| Theme, notifications, sound and launch at login     | The desktop app           |
 | Device setup progress and local runtime preparation | The local desktop profile |
 
-The web app selects a browser, remote desktop or local desktop adapter from the preload contract. Contract version 1 names the desktop mode. Only local mode exposes runtime preparation, device setup and setup reconciliation. Preference changes use a separate command that accepts only theme, notifications and launch at login. Native handlers check the owning main frame and mode before a command runs.
+The web app selects a browser, remote desktop or local desktop adapter from the preload contract. Contract version 1 names the desktop mode. Only local mode exposes runtime preparation, device setup and setup reconciliation. Preference changes use a separate command that accepts only theme, notifications, notification sound and launch at login. Native handlers check the owning main frame and mode before a command runs.
 
 ```mermaid
 flowchart LR
@@ -63,33 +77,33 @@ Desktop settings format 2 stores device setup progress without account completio
 ```mermaid
 flowchart LR
   window[Nod window]:::accent -- per-launch token --> server[Nod server<br/>Electron]
+  server --> db[(PostgreSQL)]
   server --> provider[Model provider]:::muted
   subgraph computer [Private Linux computer]
-    db[(PostgreSQL)]
     workspace[Workspace<br/>container]
     browser[Browser<br/>container]
   end
-  server --> db
   server --> workspace
   server --> browser
 ```
 
+Your data lives in PostgreSQL, which runs on your computer next to the Nod server. Chat, connected apps, memory, schedules, Telegram and WhatsApp need only these two. The private Linux computer runs code and web pages in isolation, so only the workspace and browser need it. It starts in the background, and chat doesn't wait for it, except once while Nod moves data that is still inside the private computer.
+
 <Tabs syncKey="os">
 <TabItem label="Mac" icon="apple">
 
-- Electron runs the app window and the Nod server. While you use 1Password, a separate helper talks to the 1Password app; it's the only Nod process allowed to load 1Password's library.
+- Electron runs the app window and the Nod server.
 - When you turn on [computer use](/connect/computer-use/), which is experimental, Nod runs [agent-desktop](https://github.com/vercel-labs/agent-desktop) by Vercel Labs, bundled in the app, to read app windows through macOS accessibility and act on them in the background where it can, bringing an app forward for some steps. Nod runs one command at a time, keeps its working files in Nod's private profile folder, and needs the Accessibility and, for window pictures, Screen Recording permissions you grant in System Settings.
 - Lima and Apple's Virtualization framework run a private Ubuntu virtual machine. New installations use Ubuntu 26.04 LTS, including the systemd fixes for a [first-boot login-session race](https://github.com/lima-vm/lima/issues/5570) that could otherwise stall startup for several minutes. Existing installations keep their guest and data. The VM gets half your memory, between 3 and 6 GiB, and a 24 GiB disk that grows as it's used. Its first boot installs the matching firewall packages from the runtime pack, and uses Ubuntu's package servers only if that installation fails.
-- The VM holds PostgreSQL and separate workspace and browser containers. Docker runs only inside the VM.
+- The VM holds separate workspace and browser containers. Docker runs only inside the VM.
 - The VM keeps automatic security updates for other packages. Automatic updates cannot replace its Linux kernel, GRUB, or shim, or restart the VM. Kernel security fixes need a tested, explicit upgrade. A new runtime pack does not upgrade an existing VM's kernel.
-- At each start, Nod loads its container protection before it starts PostgreSQL. The profile keeps Docker's restrictions and permits signals and process tracing with the exact `docker-default//&unconfined` stacked peer. This repairs the [Ubuntu kernel regression](https://github.com/containerd/containerd/issues/14485) without disabling AppArmor or its namespace restrictions. Existing installations receive the repair and keep their data.
+- At each start, Nod loads its container protection before it starts any container. The profile keeps Docker's restrictions and permits signals and process tracing with the exact `docker-default//&unconfined` stacked peer. This repairs the [Ubuntu kernel regression](https://github.com/containerd/containerd/issues/14485) without disabling AppArmor or its namespace restrictions. Existing installations receive the repair and keep their data.
 
 </TabItem>
 <TabItem label="Windows" icon="seti:windows">
 
-- Electron runs the app window and the Nod server. While you use 1Password, a separate helper talks to the 1Password app.
-- A private WSL 2 distribution named `nod-<profile>` holds PostgreSQL and separate workspace and browser containers. Docker runs only inside it.
-- Nod reaches PostgreSQL through WSL's localhost forwarding, on a loopback port it picks free at each launch.
+- Electron runs the app window and the Nod server.
+- A private WSL 2 distribution named `nod-<profile>` holds separate workspace and browser containers. Docker runs only inside it.
 - Nod doesn't change your default WSL distribution or global WSL settings.
 - [Computer use](/connect/computer-use/), experimental here, runs the bundled agent-desktop through Windows UI Automation. It needs no permission, and can't operate apps that run as administrator.
 
@@ -97,10 +111,10 @@ flowchart LR
 <TabItem label="Linux (preview)" icon="linux">
 
 - A Flatpak runs Electron, the Nod server and the same Lima runtime as the Mac, with QEMU and KVM instead of Apple's Virtualization framework. Install the [Linux x64 preview](/get-started/install-desktop/#linux), or [build the Flatpak](/contribute/desktop-releases/#build-a-linux-flatpak).
-- The VM, its firewall rules, container protection and the PostgreSQL, workspace and browser containers are the same as on a Mac. Docker runs only inside the VM, and Nod never uses a Docker installation on your computer.
+- The VM, its firewall rules, container protection and the workspace and browser containers are the same as on a Mac. Docker runs only inside the VM, and Nod never uses a Docker installation on your computer.
 - Nod needs `/dev/kvm`. Without hardware virtualization it refuses to start its private computer rather than fall back to slow emulation.
 - The VM files live in `~/.nod-desktop`, as on a Mac. Saved keys use your desktop's Secret Service, such as GNOME Keyring or KWallet; Nod refuses to save keys when no secret store is available.
-- Install the next release bundle to update the app. These bundles have no update repository. Nod's own update checks are off on Linux.
+- A Flatpak installed from a Nod repository updates itself through the Flatpak portal, once such a repository is published; none is yet. A Flatpak installed from a bundle file has no repository, so install the next release bundle to update it. An RPM install shows a notice that says to run `sudo dnf upgrade nod`, but the command needs a `dnf` package repository, which is not published yet. See [Update Nod](/get-started/install-desktop/#update-nod).
 - [Computer use](/connect/computer-use/) doesn't work in the Flatpak yet: agent-desktop needs the host's process list to reach the AT-SPI accessibility bus, and the sandbox hides it ([agent-desktop issue #593](https://github.com/vercel-labs/agent-desktop/issues/593)).
 - Like the Mac and Windows apps, the Flatpak can reach your home folder and external drives, so [Local files](/connect/local-files/) and saving to Downloads work. Moving files to the Trash goes through your desktop's portal service (`xdg-desktop-portal`), and saved files go to the Downloads folder your desktop names in `~/.config/user-dirs.dirs`, or your home folder without one. A normal desktop session provides both.
 
@@ -109,34 +123,42 @@ flowchart LR
 
 The workspace and browser have separate networks, no access to your home folder, no Docker socket and no model keys. Model requests go to the provider you connect, or to a [local model](/connect/local-models/) server you run.
 
+## Your database
+
+The app includes PostgreSQL 17 for Mac, Windows and Linux. The Windows app also includes the Microsoft Visual C++ runtime that PostgreSQL needs, so nothing has to be installed first. Nod creates the database in the profile's `database` folder on first launch, which takes about a second. It listens only on `127.0.0.1`, on a port Nod picks at each launch, and needs a password that stays in the profile folder. Nod starts it before the server and stops it when you turn Nod off. If Nod quit unexpectedly, the next launch stops the old database process first.
+
+If a profile's data is still inside the private computer, Nod moves it once. It starts the private computer, copies every table into the new database in one transaction, and checks that each table has the same number of rows. Only then does Nod use the new database. Before copying, Nod checks for free disk space of about twice the data's size plus 256 MB. If the copy fails, nothing changes; select **Try again** or open Nod again to retry. The old database stays on the private computer's disk.
+
+When the private computer can't start, Nod keeps running. A tool that needs the workspace or browser waits while the computer starts, or reports why it can't. Nod shows the cause with **Try again**, or **Install WSL** on Windows.
+
 ## Onboarding during startup
 
-On a new desktop profile, choose **Get started** to start a local assistant or **Connect to a server**. The private computer and its database start in the background as soon as the welcome screen opens, so they are often ready by the time you continue. On a new profile with no saved keys, Nod's own service starts then too. When the profile has saved keys, the service, and any request to unlock them, waits until you select **Get started**. If the service is still starting when you continue, Nod already shows the email step and turns on its Connect buttons when the service is ready. Choosing a server stops the local computer when the app restarts. Nod waits for PostgreSQL and the server when needed, then continues at the email step. Email is offered before model selection and can be skipped. The workspace and browser continue starting during onboarding. A model is required to finish local desktop setup, and Nod tries to turn on Open at login when setup finishes. Usage data sharing is on by default for a new profile and can be turned off in **Settings → Privacy & data**. Conversation traces, other apps, Telegram and WhatsApp are optional.
+On a new desktop profile, choose **Get started** to start a local assistant or **Connect to a server**. The database and the private computer start as soon as the welcome screen opens. The database is ready in seconds; the private computer keeps starting in the background. On a new profile with no saved keys, Nod's own service starts then too. When the profile has saved keys, the service, and any request to unlock them, waits until you select **Get started**. If the service is still starting when you continue, Nod already shows the email step and turns on its Connect buttons when the service is ready. Choosing a server stops the local computer when the app restarts. Nod waits for the database and the server when needed, then continues at the email step. Email is offered before model selection and can be skipped. Onboarding never waits for the workspace or browser, and chat opens as soon as setup finishes. A model is required to finish local desktop setup, and Nod tries to turn on Open at login when setup finishes. Usage data sharing is on by default for a new profile and can be turned off in **Settings → Privacy & data**. Conversation traces, other apps, Telegram and WhatsApp are optional.
 
 Before the server starts, the native window saves only the usage data setting and whether Welcome was completed. After the ordinary account API accepts that choice, Nod records its acknowledgment. The email step preview stays visible until the main window can show its account choices or an actionable error. That handoff does not wait for the full app catalog, workspace or browser. A restart does not repeat Welcome or overwrite the saved analytics choice; the temporary marker is removed when device setup progress is saved. Sign-ins, keys and connections use the normal server and storage from the beginning; there is no separate setup backend or credential transfer. The first chat opens with a short greeting and idea cards, under the normal chat and memory rules.
 
-When local setup finishes, Nod tries to turn on Open at login and checks it with the operating system. On Linux, Open at login adds `io.n8n.Nod.desktop` to your autostart folder, `$XDG_CONFIG_HOME/autostart` or `~/.config/autostart`. If the operating system blocks this setting, setup still finishes. A restart does not repeat this attempt. A settings storage error still requires a retry. You can turn it off in **Settings → General**. The first stored chat introduction offers an explicit choice to enable notifications. Rendering the introduction does not change the saved preference. macOS may ask for permission; your system settings control delivery. Existing notification choices are preserved. Enabling delivery does not authorize app monitoring or scheduled work. If alerts are blocked, allow Nod in the computer’s notification settings. The web app uses the same onboarding. A completed installation keeps its choices and skips onboarding after an update.
+When local setup finishes, Nod tries to turn on Open at login and checks it with the operating system. On Linux, Open at login adds `io.n8n.Nod.desktop` to your autostart folder, `$XDG_CONFIG_HOME/autostart` or `~/.config/autostart`. In the Flatpak the entry runs `flatpak run io.n8n.Nod --background`; in the RPM it runs `nod --background`. On Windows, the login entry passes `--background` too, and on a Mac Nod asks macOS whether it opened at login. Opened that way, a set-up Nod starts without a window, and a second login launch while Nod is on doesn't open one. An entry from an earlier version is rewritten with `--background` the next time Nod starts. If startup fails, Nod opens its window to show the error. If the operating system blocks this setting, setup still finishes. A restart does not repeat this attempt. A settings storage error still requires a retry. You can turn it off in **Settings → General**. The first stored chat introduction offers an explicit choice to enable notifications. Rendering the introduction does not change the saved preference. macOS may ask for permission; your system settings control delivery. Existing notification choices are preserved. Enabling delivery does not authorize app monitoring or scheduled work. If alerts are blocked, allow Nod in the computer’s notification settings. The web app uses the same onboarding. A completed installation keeps its choices and skips onboarding after an update.
 
-If the user finishes first, an animated Nod logo stays visible until the workspace and browser are ready and completion has been saved. If the services are already ready, chat opens directly without a preparation screen. Runtime failures offer an explicit retry without clearing saved connections. The logo uses the same bounce as Welcome while work continues and pauses on an error. While the runtime pack downloads, the logo's dot travels around its ring as the download progresses, and the screen shows the percentage and the time left, estimated from the last 45 seconds. If no data arrives for five seconds, the dot fades and the screen says Nod is waiting for the network. The Dock icon, or the taskbar button on Windows, shows the same progress. On a Mac, the Dock icon bounces once when Nod is ready for you to carry on, if you're using another app. Assistive technology reads the same progress. The screen groups detailed startup events into a few messages, while diagnostics keep the individual stages. If completion reports a missing setup requirement, onboarding returns to the relevant step. If notifications are enabled and Nod is not focused, a single notification announces when setup is ready.
+If you finish before the server is ready, an animated Nod logo stays visible until it is ready and completion has been saved. Otherwise chat opens directly. After an update from a version that kept the database inside the private computer, the logo stays until the private computer has started and the data has moved. Database and server failures offer an explicit retry without clearing saved connections. The logo uses the same bounce as Welcome while work continues and pauses on an error. While the runtime pack downloads during that move, the logo's dot travels around its ring as the download progresses, and the screen shows the percentage and the time left, estimated from the last 45 seconds. If no data arrives for five seconds, the dot fades and the screen says Nod is waiting for the network. The Dock icon, or the taskbar button on Windows, shows the same progress. On a Mac, the Dock icon bounces once when Nod is ready for you to carry on, if you're using another app. Assistive technology reads the same progress. The screen groups detailed startup events into a few messages, while diagnostics keep the individual stages. If completion reports a missing setup requirement, onboarding returns to the relevant step. If notifications are enabled and Nod is not focused, a single notification announces when setup is ready.
 
 ## The runtime pack
 
-On Mac and Windows the app download is small, and local setup downloads a matching runtime pack with the container images, the base VM image and the tools that run them. The Linux Flatpak already contains its runtime pack, so setup downloads nothing and the pack updates with the app. The rest of this section is about Mac and Windows.
+On Mac, Windows and Linux the app download is small, and local setup downloads a matching runtime pack with the container images, the base VM image and the tools that run them.
 
-- Nod unpacks the archive while it downloads. It uses each file only after that file matches its SHA-256 in the release, and treats the pack as installed only once the archive size and SHA-256 match too. On a Mac, the private computer starts while the container images are still downloading.
-- On a Mac, before it installs, Nod checks free space for the files it still needs to install plus 512 MiB.
+- Nod unpacks the archive while it downloads. It uses each file only after that file matches its SHA-256 in the release, and treats the pack as installed only once the archive size and SHA-256 match too. On a Mac and Linux, the private computer starts while the container images are still downloading.
+- On a Mac and Linux, before it installs, Nod checks free space for the files it still needs to install plus 512 MiB.
 - Nod keeps each verified file in place if a later part of the pack fails or you cancel setup. An explicit retry checks and reuses those files. Unverified extracted files stay in a temporary folder, which Nod removes after the attempt ends. The whole archive must still pass its checks before the pack is ready.
 - A slow download keeps going for as long as data arrives. If no data arrives for five minutes, the download stops and you can retry.
-- If the download stops, or you quit Nod, Nod keeps the downloaded part next to the pack, and the next try asks the server for only the rest. A server that won't send part of the file sends all of it, and Nod skips the bytes it already has. Nod deletes the saved part once the pack is installed, or when the finished pack fails its check, so the next try starts over. On a Mac, Nod keeps the saved part only when there's room for the rest of the download as well as the extracted files.
-- On a Mac, **Try again** can use a complete saved archive after a connection failure or cancellation. Nod checks its size and SHA-256 before it installs, without a network request. Each extracted file must still pass its check. If the size or SHA-256 is wrong, Nod removes the archive and stops that attempt. A storage error or cancellation keeps a verified saved archive for another explicit try.
-- On a Mac, Nod checks every extracted file. Verified packs live in `~/Library/Application Support/nod/runtime/<release>`. The VM mounts them read-only. After the VM starts, Nod deletes packs that no Nod VM mounts and that are more than a day old, so a downloaded update waits for its restart.
-- After its containers start, Nod removes container images from earlier runtimes. On a Mac, the freed space returns to your disk.
+- If the download stops, or you turn off Nod, Nod keeps the downloaded part next to the pack, and the next try asks the server for only the rest. A server that won't send part of the file sends all of it, and Nod skips the bytes it already has. Nod deletes the saved part once the pack is installed, or when the finished pack fails its check, so the next try starts over. On a Mac and Linux, Nod keeps the saved part only when there's room for the rest of the download as well as the extracted files.
+- On a Mac and Linux, **Try again** can use a complete saved archive after a connection failure or cancellation. Nod checks its size and SHA-256 before it installs, without a network request. Each extracted file must still pass its check. If the size or SHA-256 is wrong, Nod removes the archive and stops that attempt. A storage error or cancellation keeps a verified saved archive for another explicit try.
+- On a Mac and Linux, Nod checks every extracted file. Verified packs live in `~/Library/Application Support/nod/runtime/<release>` on a Mac, or `$XDG_DATA_HOME/nod/runtime/<release>` on Linux (`~/.local/share/nod/runtime/<release>` by default, `~/.var/app/io.n8n.Nod/data/nod/runtime/<release>` in the Flatpak). The VM mounts them read-only. After the VM starts, Nod deletes packs that no Nod VM mounts and that are more than a day old, so a downloaded update waits for its restart.
+- After its containers start, Nod removes container images from earlier runtimes. On a Mac and Linux, the freed space returns to your disk.
 - On Windows, Nod imports the pack into its WSL distribution, then deletes the archive.
 - An app update reuses the runtime when it hasn't changed. The first release built each week rebuilds it, which also refreshes its system packages, such as the browser.
 
 The Mac container profile comes from [Docker 28.5.1](https://github.com/moby/moby/blob/v28.5.1/vendor/github.com/moby/profiles/apparmor/template.go), under the Apache 2.0 license. Nod adds exact `docker-default//&unconfined` peers for signals and process tracing. The runtime pack includes Docker's license and notices.
 
-If a download isn't available, you can import the matching `nod-Runtime-darwin-<arch>-<id>.tar.gz` from the release page by hand. On Windows, put `nod-Runtime-win32-x64.tar.gz` from the same release next to the installer and run it again.
+If a download isn't available, you can import the matching `nod-Runtime-darwin-<arch>-<id>.tar.gz` or `nod-Runtime-linux-x64-<id>.tar.gz` from the release page by hand. On Windows, put `nod-Runtime-win32-x64.tar.gz` from the same release next to the installer and run it again.
 
 ## Access and keys
 
@@ -144,44 +166,47 @@ The server listens on a loopback port that needs a token, created again at every
 
 Electron `safeStorage` encrypts the Vault key. It uses the macOS key store on a Mac, DPAPI on Windows and the desktop's Secret Service, such as GNOME Keyring or KWallet, on Linux. Model connections and saved logins are encrypted with the Vault key. The key and model credentials stay in the server. A saved website login reaches the browser only through the private sign-in flow.
 
-App connections use Nod's connection service. The private installation identity is encrypted with the Vault key and retained in your profile. Notion and Linear connect directly to their hosted MCP servers, and n8n to your instance's MCP server. See [Apps](/connect/apps/).
+App connections use Nod's connection service. The private installation identity is encrypted with the Vault key and retained in your profile. Notion, Linear and the other hosted [custom apps](/connect/community-apps/) connect directly to their MCP servers, and n8n to your instance's MCP server. See [Apps](/connect/apps/).
 
 ## Where your data lives
 
 <Tabs syncKey="os">
 <TabItem label="Mac" icon="apple">
 
-| What                            | Where                                                 |
-| ------------------------------- | ----------------------------------------------------- |
-| App settings and profile        | `~/Library/Application Support/nod/profiles/local`    |
-| Private VM, database, workspace | `~/.nod-desktop/<profile>`                            |
-| Runtime packs                   | `~/Library/Application Support/nod/runtime/<release>` |
+| What                     | Where                                                       |
+| ------------------------ | ----------------------------------------------------------- |
+| App settings and profile | `~/Library/Application Support/nod/profiles/local`          |
+| Database                 | `~/Library/Application Support/nod/profiles/local/database` |
+| Private VM and workspace | `~/.nod-desktop/<profile>`                                  |
+| Runtime packs            | `~/Library/Application Support/nod/runtime/<release>`       |
 
 </TabItem>
 <TabItem label="Windows" icon="seti:windows">
 
-| What                          | Where                            |
-| ----------------------------- | -------------------------------- |
-| App settings and profile      | `%APPDATA%\nod\profiles\local`   |
-| Private computer and database | WSL distribution `nod-<profile>` |
+| What                     | Where                                   |
+| ------------------------ | --------------------------------------- |
+| App settings and profile | `%APPDATA%\nod\profiles\local`          |
+| Database                 | `%APPDATA%\nod\profiles\local\database` |
+| Private computer         | WSL distribution `nod-<profile>`        |
 
 Windows file permissions protect the profile folder. Uninstalling removes the app but keeps the profile and the distribution.
 
 </TabItem>
 <TabItem label="Linux (preview)" icon="linux">
 
-| What                            | Where                                             |
-| ------------------------------- | ------------------------------------------------- |
-| App settings and profile        | `~/.var/app/io.n8n.Nod/config/nod/profiles/local` |
-| Private VM, database, workspace | `~/.nod-desktop/<profile>`                        |
-| Runtime pack                    | Inside the Flatpak                                |
+| What                     | Where                                                                                                        |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| App settings and profile | `~/.var/app/io.n8n.Nod/config/nod/profiles/local`                                                            |
+| Database                 | `~/.var/app/io.n8n.Nod/config/nod/profiles/local/database`                                                   |
+| Private VM and workspace | `~/.nod-desktop/<profile>`                                                                                   |
+| Runtime packs            | `$XDG_DATA_HOME/nod/runtime/<release>`, or `~/.var/app/io.n8n.Nod/data/nod/runtime/<release>` in the Flatpak |
 
-To remove Nod completely, choose **Remove all data** first, then run `flatpak uninstall --delete-data io.n8n.Nod`. If you only uninstall, the private computer stays in `~/.nod-desktop`.
+To remove Nod completely, choose **Remove all data** first, then run `flatpak uninstall --delete-data io.n8n.Nod`. If you only uninstall, the private computer stays in `~/.nod-desktop` and the runtime packs stay too. `--delete-data` removes the runtime packs along with the rest of the app's data directory.
 
 </TabItem>
 </Tabs>
 
-**Remove all data** in **Settings → Privacy & data**, or in the **Nod** menu when setup cannot finish, stops Nod and its private computer. It deletes the private computer, the profile and the app's browser storage, then restarts and opens setup. The app stays installed. On a Mac it keeps the runtime packs and the key store entry. See [Remove Nod](/get-started/install-desktop/#remove-nod).
+**Remove all data** in **Settings → Privacy & data**, or in the **Nod** menu when setup cannot finish, stops Nod and its private computer. It deletes the private computer, the profile and the app's browser storage, then restarts and opens setup. The app stays installed. On a Mac and Linux it keeps the runtime packs and the key store entry. See [Remove Nod](/get-started/install-desktop/#remove-nod).
 
 The profile holds the only key to the private computer's database. When Nod starts and finds a private computer but no profile, it deletes that private computer and sets up a new one.
 
@@ -195,7 +220,7 @@ There's no supported backup, restore or downgrade. Don't delete the profile, VM 
 
 Nod keeps one desktop process for its profile. A second launch notifies that process, then exits before Windows prepares another encryption key.
 
-On Linux, install the next release bundle to update the app and its runtime pack. These bundles have no update repository. Nod's own update checks are off. The rest of this section is about Mac and Windows.
+On Linux, a Flatpak installed from a Nod repository updates itself through the Flatpak portal once such a repository is published (none is yet), a bundle install needs the next release bundle, and an RPM install shows a notice to run `sudo dnf upgrade nod` once a `dnf` package repository is published (none is yet). See [Update Nod](/get-started/install-desktop/#update-nod). The rest of this section is about Mac and Windows.
 
 Nod checks for updates when it starts, every six hours while open, and after your computer wakes if a check is due. Checks continue while a downloaded update waits for restart. On a Mac, Nod first asks macOS whether the updater is still running. If the previous Nod quit to install a newer version, Nod closes again before it opens a window, so the install can finish. If the updater is running after a plain quit, or Nod can't tell, Nod opens as usual and waits until macOS reports that the installer has finished. If the installer is still active or its state is unknown when Nod starts its automatic update checks, the first automatic check waits 15 minutes. Every check and restart also waits until macOS reports that the installer is idle. The native menu and tray actions stay unavailable while Nod waits for the installer. A new check can delete the downloaded update the installer is copying. Public builds read published releases and download assets from GitHub. Older builds keep their embedded n8n update source until they are replaced. When the installer is idle, **Check for Updates…** is available in the Nod menu, menu bar, or tray alongside **Restart to update**.
 
@@ -228,7 +253,7 @@ When a newer release appears, Nod prepares it before offering restart. It reuses
 
 On Windows, update downloads keep partial files across retries and app launches. Each complete file must match its size and SHA-256 hash before reuse. The installer must also pass the n8n publisher check each time Nod stages it. A stalled transfer stops after five minutes without data and keeps its saved bytes. A corrupt file is removed. Nod removes cached versions after they are installed or replaced by another update download.
 
-Choosing **Quit Nod** installs a ready update after normal shutdown. The app stays closed. On Windows, the update launcher runs the installer without opening Nod again. A quit request from an installer or uninstaller skips this automatic install, so two installers cannot run together. On a Mac, [Squirrel stages the update without a relaunch](https://github.com/Squirrel/Squirrel.Mac/blob/fffea30e4a339a7f7d69a3391314b72548d209bd/Squirrel/SQRLUpdater.m#L965-L982) and applies it after exit. **Restart to update** still installs and opens the app again. Closing a window keeps the app running.
+Nod installs a ready update by itself once a minute check finds it idle: no Nod window is open, the local assistant has no running turn and no scheduled task is due within 15 minutes. A desktop client connected to a server checks only for open windows. Nod saves that it was in the background, so the new version starts without a window. Choosing **Turn Off Nod** also installs a ready update after normal shutdown. The app stays closed. On Windows, the update launcher runs the installer without opening Nod again. A quit request from an installer or uninstaller skips this automatic install, so two installers cannot run together. On a Mac, [Squirrel stages the update without a relaunch](https://github.com/Squirrel/Squirrel.Mac/blob/fffea30e4a339a7f7d69a3391314b72548d209bd/Squirrel/SQRLUpdater.m#L965-L982) and applies it after exit. **Restart to update** still installs and opens the app again. Closing a window keeps Nod on.
 
 If Windows cannot start the update launcher during a normal quit, Nod records the failure and closes. The cached update stays available for another attempt after the next launch.
 
@@ -252,19 +277,19 @@ If a manual update check fails, choose **Try again** or **Not now** and keep usi
 
 The Windows app has a few extra needs.
 
-| Need    | Detail                                                                                      |
-| ------- | ------------------------------------------------------------------------------------------- |
-| System  | Windows 11 x64 with hardware virtualization                                                 |
-| WSL     | WSL 2 with default localhost forwarding or mirrored networking. Nod offers **Install WSL**. |
-| Disk    | At least 20 GB free                                                                         |
-| Signing | Signed by n8n GmbH. SmartScreen can still warn about a new release.                         |
+| Need    | Detail                                                                                                                                                                 |
+| ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| System  | Windows 11 x64 with hardware virtualization                                                                                                                            |
+| WSL     | WSL 2 for the workspace and browser. When it's missing, Nod installs it once after setup; approve the administrator request and restart the PC. Chat works without it. |
+| Disk    | At least 20 GB free                                                                                                                                                    |
+| Signing | Signed by n8n GmbH. SmartScreen can still warn about a new release.                                                                                                    |
 
-Inside Nod's distribution, drive mounts and Windows process access are turned off. Closing the window keeps Nod in the tray. **Quit Nod** stops only its own distribution.
+Inside Nod's distribution, drive mounts and Windows process access are turned off. Closing the window keeps Nod in the tray. **Turn Off Nod** stops only its own distribution.
 
 ## Current limits
 
 - Release builds cover Mac with Apple silicon or Intel, Windows 11 x64, and Linux x64 as a [Flatpak preview](/get-started/install-desktop/#linux). Linux ARM and Windows ARM builds are not published.
-- Local tasks run only while Nod is open and the computer is awake. While a chat reply, task, scheduled run or background check is in progress, Nod stops the computer from going to sleep when it's left idle; closing a laptop's lid or choosing Sleep still puts it to sleep. Server tasks run while the server runs.
+- Local tasks run only while Nod is on and the computer is awake. While a chat reply, task, scheduled run or background check is in progress, Nod stops the computer from going to sleep when it's left idle. With **Keep this computer awake when plugged in** on, which is the default (turn it off in **Settings → General**), it also does so while the computer is plugged in and Nod has a scheduled task or a connected Telegram or WhatsApp channel. Nod reads that from its own service once a minute and when the computer wakes. On Windows, Electron's blocker is only an execution request, which doesn't keep a Modern Standby laptop out of standby, so Nod also holds a system-required power request through a hidden PowerShell helper that lives only while Nod runs. `powercfg /requests` lists it under `SYSTEM` as "Nod is keeping this computer awake for its work and schedules". If the helper can't start or stops, Nod writes Windows' reason to the startup log and doesn't retry until the next change between holding and releasing. Closing a laptop's lid or choosing Sleep still puts it to sleep. Server tasks run while the server runs.
 - Meta's WhatsApp Cloud API needs a public HTTPS callback. The QR connection works without one. The app doesn't relay webhooks to your computer.
 - Separate local installations start with their own profiles and do not sync or migrate data from a source install. To use the same assistant from several devices, connect them to one server.
 
@@ -305,6 +330,8 @@ The packaged engine includes only the packages in `dependencies` and what they d
 | Replay onboarding                   | `pnpm --dir desktop start --onboarding`                                                  |
 | Use a fresh, throwaway profile      | `NOD_DESKTOP_USER_DATA=/tmp/nod-onboarding-review pnpm --dir desktop start --onboarding` |
 
+The first unpackaged start downloads the PostgreSQL build for your computer into `postgres/` at the repository root, checks its SHA-256 and reuses it afterwards. Packaged builds include it. On Windows, an unpackaged start needs the Microsoft Visual C++ Redistributable installed on your computer.
+
 `NOD_DESKTOP_USER_DATA` works in development and in the deliberately marked [isolated test build](/contribute/desktop-releases/#test-a-local-mac-build). Normal packaged apps always use their own profile.
 
 To test a local connection service, run the unpackaged app with a new, absolute profile path and a proxy origin:
@@ -320,7 +347,9 @@ For OAuth callbacks, use your development service's public HTTPS origin instead.
 <details>
 <summary>Build for Windows</summary>
 
-Run `pnpm run desktop:windows:prepare` on a Linux x64 Docker builder. Then, on Windows x64 with Go 1.26.8 and NSIS, install the root and desktop dependencies from their lockfiles and run `pnpm run build` and `pnpm run desktop:windows:build`.
+Run `pnpm run desktop:windows:prepare` on a Linux x64 Docker builder. Then, on Windows x64 with Go 1.26.8, NSIS and the C++ tools of Visual Studio or its Build Tools, install the root and desktop dependencies from their lockfiles and run `pnpm run build` and `pnpm run desktop:windows:build`.
+
+To build and test on GitHub's Windows runners instead, see [Test on Windows runners](/windows/runners/).
 
 </details>
 

@@ -6,6 +6,7 @@ import { packager } from '@electron/packager';
 import { assetHash } from '../runtime/assets.mjs';
 import { copyBundleSource, copyEngineDependencies } from './engine-dependencies.mjs';
 import { buildDesktopUI } from './build-ui.mjs';
+import { copyPostgres } from './postgres-binaries.mjs';
 import { copyAgentDesktop, desktopBuildOptions, hardenElectron, run } from './release-tools.mjs';
 import { signWindowsFiles, windowsCodeFiles } from './windows-signing.mjs';
 
@@ -48,6 +49,27 @@ await mkdir(engine, { recursive: true });
 await mkdir(output, { recursive: true });
 await copyEngineSource({ root, target: engine, platform: 'win32' });
 await copyEngineDependencies({ root, target: engine, platform: 'win32', arch: 'x64' });
+await copyPostgres({ target: engine, platform: 'win32', arch: 'x64' });
+const visualRuntime = (
+  await run(
+    join(process.env['ProgramFiles(x86)'], 'Microsoft Visual Studio/Installer/vswhere.exe'),
+    [
+      '-latest',
+      '-products',
+      '*',
+      '-find',
+      'VC\\Redist\\MSVC\\*\\x64\\Microsoft.VC*.CRT\\vcruntime140.dll',
+    ],
+    { output: 'stdout' },
+  )
+)
+  .split(/\r?\n/)
+  .filter(Boolean)
+  .sort((left, right) => left.localeCompare(right, 'en', { numeric: true }))
+  .at(-1);
+if (!visualRuntime)
+  throw new Error('The Windows build needs the Visual C++ runtime files from Visual Studio.');
+await cp(dirname(visualRuntime), join(engine, 'postgres/bin'), { recursive: true });
 console.log('Windows engine files prepared.');
 for (const path of ['main', 'preload'])
   await copyBundleSource(join(root, 'desktop', path), join(source, path));

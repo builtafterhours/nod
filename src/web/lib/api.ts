@@ -9,6 +9,7 @@ export class ApiError extends Error {
     readonly status: number,
     readonly step?: string,
     readonly workspaces?: ModelWorkspace[],
+    readonly code?: string,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -93,7 +94,6 @@ async function request<T>(
           'schedule-runs': 'tasks',
           usage: 'usage',
           vault: 'vault',
-          'credential-requests': 'vault',
           'payment-requests': 'vault',
           preferences: 'settings',
           privacy: 'settings',
@@ -167,12 +167,13 @@ async function request<T>(
   }
 }
 
-async function requireOk(response: Response, signal?: AbortSignal) {
-  if (response.ok) return;
+export async function responseError(response: Response, signal?: AbortSignal) {
   const body = (await response.json().catch(() => null)) as {
     error?: unknown;
+    message?: unknown;
     step?: unknown;
     workspaces?: unknown;
+    code?: unknown;
   } | null;
   signal?.throwIfAborted();
   const workspaces =
@@ -188,12 +189,20 @@ async function requireOk(response: Response, signal?: AbortSignal) {
     )
       ? body.workspaces.map(({ id, name }) => ({ id, name }))
       : undefined;
-  throw new ApiError(
-    typeof body?.error === 'string' ? body.error : 'The request could not be completed. Try again.',
+  const reason = [body?.error, body?.message].find(
+    (value): value is string => typeof value === 'string' && !!value.trim(),
+  );
+  return new ApiError(
+    reason ?? `The request could not be completed (HTTP ${response.status}).`,
     response.status,
     typeof body?.step === 'string' ? body.step : undefined,
     workspaces,
+    typeof body?.code === 'string' ? body.code : undefined,
   );
+}
+
+async function requireOk(response: Response, signal?: AbortSignal) {
+  if (!response.ok) throw await responseError(response, signal);
 }
 
 export function api<T>(path: string, options: RequestInit = {}): Promise<T> {

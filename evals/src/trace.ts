@@ -7,6 +7,8 @@ import type { World } from './scenario.ts';
 import type { Visit } from './world/sites.ts';
 import { browserSessionId } from '../../src/providers/agent-browser/index.ts';
 import type { UsageDetails } from '../../src/shared/execution.ts';
+import { presentationSchema, presentationText } from '../../src/shared/presentation.ts';
+import { answerChoicesSchema, questionWithChoices } from '../../src/shared/answer-choices.ts';
 import { redactedInput } from './capture.ts';
 import { sumBudgetCosts, validCost } from './spend.ts';
 
@@ -33,7 +35,9 @@ export interface ChatMessage {
   at: number;
   turnId: string | null;
   presentation?: unknown;
+  answerChoices?: unknown;
   attachments?: Array<{ name: string; mimeType: string }>;
+  handoff?: boolean;
 }
 
 export interface Run {
@@ -399,14 +403,18 @@ export async function collect(options: {
   const usage = await collectUsage(stack.pool);
   const messages = (
     await stack.pool.query(
-      "SELECT role,text,turn_id,created_at,to_jsonb(messages)->'presentation' AS presentation,to_jsonb(messages)->'attachments' AS attachments FROM messages ORDER BY created_at, id",
+      `SELECT m.role,m.text,m.turn_id,m.created_at,to_jsonb(m)->'presentation' AS presentation,to_jsonb(m)->'answer_choices' AS answer_choices,to_jsonb(m)->'attachments' AS attachments,
+        m.role='assistant' AND m.id=(SELECT l.id FROM messages l JOIN turns u ON u.id=l.turn_id WHERE l.turn_id=m.turn_id AND l.role='assistant' AND u.handoff_browser_id IS NOT NULL ORDER BY l.created_at DESC,l.id DESC LIMIT 1) AS handoff
+       FROM messages m ORDER BY m.created_at, m.id`,
     )
   ).rows.map((row): ChatMessage => ({
     role: row.role,
     text: row.text ?? '',
     at: new Date(row.created_at).getTime(),
     turnId: row.turn_id,
+    ...(row.handoff ? { handoff: true } : {}),
     ...(row.presentation ? { presentation: row.presentation } : {}),
+    ...(row.answer_choices ? { answerChoices: row.answer_choices } : {}),
     ...(Array.isArray(row.attachments) && row.attachments.length
       ? {
           attachments: row.attachments.map((file: { name?: unknown; mimeType?: unknown }) => ({
@@ -490,15 +498,25 @@ export async function collect(options: {
     status: row.status as string,
     args: row.args,
   }));
+  const messageText = (message: ChatMessage) => {
+    const parsed = message.presentation
+      ? presentationSchema.safeParse(message.presentation)
+      : undefined;
+    const card = parsed?.success ? presentationText(parsed.data).trim() : '';
+    const text = [message.text.trim(), card].filter(Boolean).join('\n\n');
+    const choices = answerChoicesSchema.safeParse(message.answerChoices);
+    return choices.success ? questionWithChoices(text, choices.data) : text;
+  };
   const firstUser = messages.find((message) => message.role === 'user');
   const firstAnswer = messages.find(
-    (message) => message.role === 'assistant' && message.text.trim(),
+    (message) => message.role === 'assistant' && Boolean(messageText(message)),
   );
   const firstReplySeconds =
     firstUser && firstAnswer ? Math.max(0, (firstAnswer.at - firstUser.at) / 1000) : null;
   const replies = messages
-    .filter((m) => m.role === 'assistant' && m.text.trim())
-    .map((m) => m.text);
+    .filter((m) => m.role === 'assistant')
+    .map(messageText)
+    .filter(Boolean);
   const shown = messages.filter(
     (m) => m.role === 'assistant' && (m.text.trim() || m.presentation || m.attachments),
   );

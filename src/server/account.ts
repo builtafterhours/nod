@@ -1,9 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { AccountUpdate, AccountUser, SessionResponse } from '../shared/account.ts';
+import { logFailure } from '../ports/failure-log.ts';
 import type { AccountStore } from './account-store.ts';
 import { analyticsModel, snapshotAnalytics, type Analytics } from './analytics.ts';
 import { captureSettingChanges } from './analytics-settings.ts';
+import { redactSecretText } from './redaction.ts';
 
 const surveyActiveDays = 3;
 
@@ -20,6 +22,7 @@ export function createAccountSession(options: {
   accounts: AccountStore;
   localUser: AccountUser;
   developerIds?: ReadonlySet<string>;
+  turnTraceIds?: ReadonlySet<string>;
   analytics?: Analytics;
   model?(): { provider: string; name: string; configured: boolean };
   start?(): Promise<void>;
@@ -27,7 +30,6 @@ export function createAccountSession(options: {
   traces?: boolean;
   onTraces?(enabled: boolean): void;
   updatesEmail?: boolean;
-  prepare?(signal: AbortSignal): Promise<void>;
 }) {
   const user = options.localUser;
   const owner = user.id;
@@ -128,6 +130,7 @@ export function createAccountSession(options: {
         },
         capabilities: {
           developer: Boolean(options.developerIds?.has(owner)),
+          turnTraces: Boolean(options.turnTraceIds?.has(owner)),
           traces: options.traces === true,
           updatesEmail: options.updatesEmail === true,
         },
@@ -145,25 +148,19 @@ export function createAccountSession(options: {
     }
     return true;
   }
-  async function prepare(reply: FastifyReply) {
-    const controller = new AbortController();
-    const abort = () => controller.abort();
-    reply.raw.once('close', abort);
-    try {
-      if (reply.raw.destroyed) controller.abort();
-      await options.prepare?.(controller.signal);
-    } finally {
-      reply.raw.off('close', abort);
-    }
+  function setupFailed(reply: FastifyReply, error: unknown, what: string) {
+    logFailure('setup_failed', error);
+    const reason =
+      error instanceof Error ? redactSecretText(error.message).trim().slice(0, 500) : '';
+    return reply.code(503).send({ error: reason ? `${what} ${reason}` : what });
   }
   async function start(reply: FastifyReply, complete?: () => Promise<unknown>) {
     try {
-      await prepare(reply);
       await options.start?.();
       await complete?.();
       return true;
-    } catch {
-      reply.code(503).send({ error: 'Setup could not be completed. Try again.' });
+    } catch (error) {
+      setupFailed(reply, error, 'Setup could not be completed.');
       return false;
     }
   }
@@ -171,15 +168,6 @@ export function createAccountSession(options: {
     app.get('/api/session', async (_request, reply) => {
       reply.header('cache-control', 'no-store');
       return response();
-    });
-    app.post('/api/account/prepare', async (request, reply) => {
-      if (!guard(request, reply)) return;
-      z.object({})
-        .strict()
-        .parse(request.body ?? {});
-      reply.header('cache-control', 'no-store');
-      await prepare(reply);
-      return { ok: true };
     });
     app.post('/api/account/model-setup', async (request, reply) => {
       if (!guard(request, reply)) return;
@@ -223,8 +211,8 @@ export function createAccountSession(options: {
                     : 'Connect Gmail before finishing setup.',
                 step,
               });
-          } catch {
-            return reply.code(503).send({ error: 'Could not verify setup. Try again.' });
+          } catch (error) {
+            return setupFailed(reply, error, 'Could not verify setup.');
           }
         }
         if (

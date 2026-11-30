@@ -1,0 +1,108 @@
+.model-failure-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  max-width: 600px;
+  margin: 0 0 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.model-failure-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 20px;
+}
+.model-failure-icon {
+  flex: none;
+  color: var(--error);
+}
+.model-failure-title {
+  color: var(--foreground);
+  font-weight: 500;
+}
+.model-failure-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.model-failure-badge {
+  padding: 1px 6px;
+  border-radius: 6px;
+  color: var(--muted-foreground);
+  background: var(--surface-subtle);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.model-failure-guidance {
+  margin: 0;
+  color: var(--foreground);
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.model-failure-details {
+  width: 100%;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--muted-foreground);
+}
+.model-failure-details summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.model-failure-details pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  color: var(--muted-foreground);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.model-failure-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+.model-failure-link {
+  color: var(--muted-foreground);
+  font-size: 13px;
+  line-height: 18px;
+  text-decoration: none;
+}
+.model-failure-link:is(:hover, :focus-visible) {
+  color: var(--link);
+  text-decoration: underline;
+}
+.model-failure-inline {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.model-failure-inline-lead {
+  margin: 0;
+  font-size: inherit;
+  line-height: inherit;
+  overflow-wrap: anywhere;
+}
+.model-failure-inline-lead .model-failure-badge {
+  margin-left: 6px;
+}

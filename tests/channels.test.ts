@@ -10,10 +10,9 @@ import Fastify from 'fastify';
 import pg from 'pg';
 import { markdownToPlainText } from 'chat';
 import { channelReply, createChannels } from '../src/server/channels.ts';
+import { channelConnected } from '../src/server/phone-offer.ts';
 import { createAgentReactionService } from '../src/server/agent-reactions.ts';
-import { createChatVerification } from '../src/server/chat-verification.ts';
 import { createCommunication } from '../src/server/communication.ts';
-import { createVault } from '../src/server/vault.ts';
 import { locksTable } from '../src/server/locks.ts';
 import { createChatSdkTransport } from '../src/providers/chat-sdk/index.ts';
 import { MessagingAttachmentError, type MessagingTransport } from '../src/ports/messaging.ts';
@@ -233,6 +232,11 @@ test('contact previews read vCard 2.1, 3.0 and 4.0 without treating field values
     contactCards('BEGIN:VCARD\r\nFN:First\r\nBEGIN:VCARD\r\nFN:Second\r\nEND:VCARD'),
     [],
   );
+  const escaped = contactCards(
+    'BEGIN:VCARD\r\nFN:Synthetic\r\nTITLE:C:\\\\new\\\\\r\nORG:Line\\nOne\\NTwo\\, \\;\r\nEND:VCARD',
+  )[0];
+  assert.equal(escaped.title, 'C:\\new\\');
+  assert.equal(escaped.organization, 'Line\nOne\nTwo, ;');
 });
 
 const vcardOf = (...lines: string[]) => ['BEGIN:VCARD', ...lines, 'END:VCARD'].join('\r\n');
@@ -702,7 +706,6 @@ function describeChannelSchedule(
 test('channel transports check literal instructions against their actual formatting and split rules', async (t) => {
   const sdk = createChatSdkTransport({} as pg.Pool, fixtureEnv);
   const linked = createWhatsAppLinkedTransport({
-    mode: 'bot',
     store: {
       open: async () => {
         throw new Error('This check must not open a linked account.');
@@ -774,8 +777,8 @@ test('channel transports check literal instructions against their actual formatt
 });
 
 test(
-  'WhatsApp links privately, admits only its owner, fences echoes across restart, and reconnects without repeating sends',
-  { skip: !process.env.TEST_DATABASE_URL, timeout: 30_000 },
+  'WhatsApp links privately, admits its own chat and linked phone, fences echoes across restart, and reconnects without repeating sends',
+  { skip: !process.env.TEST_DATABASE_URL, timeout: 30_000, concurrency: true },
   async (t) => {
     const schema = `test_whatsapp_link_${randomUUID().replaceAll('-', '')}`;
     const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
@@ -787,8 +790,15 @@ test(
     const keyStore = { id: 'fixture', configured: true, getKey: async () => key };
     const key = Buffer.alloc(32, 7);
     try {
-      for (const mode of ['bot', 'self-chat'] as const)
-        await t.test(mode, async () => {
+      const setup = await createChannelSessionStore({
+        pool,
+        ownerId: 'fixture-setup',
+        keyStore,
+      }).open();
+      await setup.close();
+      const modes: Promise<void>[] = [];
+      for (const mode of ['other-phone', 'own-number'] as const) {
+        const subtest = t.test(mode, async () => {
           type Options = Parameters<typeof createWhatsAppLinkedTransport>[0];
           type Factory = NonNullable<Options['createSocket']>;
           const sockets: { events: EventEmitter; config: Parameters<Factory>[0] }[] = [];
@@ -812,7 +822,7 @@ test(
           let abortDownload: AbortController | undefined;
           let lateStream: PassThrough | undefined;
           let oversizedDownload = false;
-          const own = mode === 'self-chat' ? '12345678' : '99999999';
+          const own = mode === 'own-number' ? '12345678' : '99999999';
           const owner = '12345678';
           const accountId = `linked:${own}`;
           const jid = `${owner}@s.whatsapp.net`;
@@ -875,8 +885,7 @@ test(
           }) as NonNullable<Options['download']>;
           const open = () =>
             createWhatsAppLinkedTransport({
-              mode,
-              allowedNumber: owner,
+              ...(mode === 'other-phone' ? { allowedNumber: owner } : {}),
               store: {
                 async open() {
                   const session = await store.open();
@@ -922,7 +931,7 @@ test(
             await sockets[0].config.auth.keys.set({
               session: { fixture: Uint8Array.from([1, 2, 3]) },
             });
-            const envelope = (id: string, remoteJid = jid, fromMe = mode === 'self-chat') => ({
+            const envelope = (id: string, remoteJid = jid, fromMe = mode === 'own-number') => ({
               key: { id, remoteJid, fromMe },
               messageTimestamp: Math.floor(Date.now() / 1000),
               message: { conversation: 'Fixture request' },
@@ -933,7 +942,6 @@ test(
                 envelope('owner'),
                 envelope('intruder', '87654321@s.whatsapp.net', false),
                 envelope('group', '12345678@g.us'),
-                { ...envelope('old'), messageTimestamp: Math.floor(Date.now() / 1000) - 3600 },
                 {
                   ...envelope('image'),
                   message: {
@@ -962,7 +970,11 @@ test(
                 envelope('unmapped-lid', '77777777@lid'),
                 envelope('unmapped-intruder', '88888888@lid', false),
                 envelope('unmapped-stranger', '99999999@lid', false),
-                ...(mode === 'self-chat'
+                {
+                  ...envelope('ahead-of-local-clock'),
+                  messageTimestamp: Math.floor(Date.now() / 1000) + 600,
+                },
+                ...(mode === 'own-number'
                   ? [
                       {
                         ...envelope('other-lid', '66666666@lid'),
@@ -993,19 +1005,22 @@ test(
             );
             assert.deepEqual(
               collected.map((message) => message.messageId),
-              mode === 'bot'
-                ? ['owner', 'image', 'quoted', 'lid', 'unmapped-lid']
-                : ['owner', 'image', 'quoted', 'lid'],
+              mode === 'other-phone'
+                ? ['owner', 'image', 'quoted', 'lid', 'unmapped-lid', 'ahead-of-local-clock']
+                : ['owner', 'image', 'quoted', 'lid', 'ahead-of-local-clock'],
             );
-            if (mode === 'bot') assert.equal(collected[4].threadId, '77777777@lid');
+            if (mode === 'other-phone') assert.equal(collected[4].threadId, '77777777@lid');
             assert.deepEqual(
               dropped.filter((drop) => drop.addressing === 'lid'),
-              mode === 'bot'
+              mode === 'other-phone'
                 ? [
-                    { reason: 'lid_lookup_failed', mode: 'bot', addressing: 'lid', suppressed: 0 },
-                    { reason: 'sender_unmatched', mode: 'bot', addressing: 'lid', suppressed: 0 },
+                    { reason: 'lid_lookup_failed', addressing: 'lid', suppressed: 0 },
+                    { reason: 'not_owner', addressing: 'lid', suppressed: 0 },
                   ]
-                : [{ reason: 'self_chat_mismatch', mode: 'own', addressing: 'lid', suppressed: 0 }],
+                : [
+                    { reason: 'from_me', addressing: 'lid', suppressed: 0 },
+                    { reason: 'not_owner', addressing: 'lid', suppressed: 0 },
+                  ],
             );
             assert.ok(dropped.some((drop) => drop.reason === 'resend_ignored'));
             assert.doesNotMatch(JSON.stringify(dropped), /\d{5,}|@/);
@@ -1119,7 +1134,7 @@ test(
               status: 'Synthetic live work',
             });
             assert.deepEqual(presence, [['composing', jid]]);
-            if (mode === 'self-chat') {
+            if (mode === 'own-number') {
               await assert.rejects(
                 transport.post({
                   channelId: 'whatsapp',
@@ -1254,7 +1269,7 @@ test(
                 ],
                 async attachmentFailure(names) {
                   notices++;
-                  assert.deepEqual(names, [file.name]);
+                  assert.deepEqual(names, [{ name: file.name }]);
                   return `The file ${file.name} is available in Nod.`;
                 },
               });
@@ -1293,7 +1308,7 @@ test(
                 attachment('available.png', 'image/png', 'available image'),
               ],
               async attachmentFailure(names) {
-                assert.deepEqual(names, ['missing.png']);
+                assert.deepEqual(names, [{ name: 'missing.png' }]);
                 return 'The missing.png file is available in Nod.';
               },
             });
@@ -1511,6 +1526,9 @@ test(
             await transport.close();
           }
         });
+        modes.push(subtest);
+      }
+      await Promise.all(modes);
     } finally {
       await pool.end();
       await admin.query(`DROP SCHEMA ${schema} CASCADE`);
@@ -1519,7 +1537,99 @@ test(
   },
 );
 
-test('WhatsApp bot mode accepts a confirmed private ID when mapping lookups miss', async (t) => {
+test('Telegram voice, contact and location replies still send when the message they answer is gone', async () => {
+  const delivered: string[] = [];
+  let nextId = 500;
+  const empty = { rows: [], rowCount: 0 };
+  const pool = {
+    query: async () => empty,
+    connect: async () => ({ query: async () => empty, release() {} }),
+    on() {},
+    end: async () => {},
+  } as unknown as pg.Pool;
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const method = String(input).split('/').at(-1)!;
+    const body = init?.body;
+    const raw =
+      body instanceof FormData
+        ? body.get('reply_parameters')
+        : body
+          ? JSON.parse(String(body)).reply_parameters
+          : undefined;
+    const reply = (typeof raw === 'string' ? JSON.parse(raw) : raw) as
+      { message_id: number; allow_sending_without_reply?: boolean } | undefined;
+    if (reply?.message_id === 41 && !reply.allow_sending_without_reply)
+      return Response.json(
+        { ok: false, error_code: 400, description: 'Bad Request: message to be replied not found' },
+        { status: 400 },
+      );
+    if (method !== 'getMe') delivered.push(method);
+    return Response.json({
+      ok: true,
+      result: { message_id: ++nextId, date: 1, chat: { id: 123456, type: 'private' } },
+    });
+  };
+  const transport = createChatSdkTransport(pool, fixtureEnv, { fetch: fakeFetch });
+  const attachment = (name: string, mimeType: string, text: string) => {
+    const bytes = Buffer.from(text);
+    return { name, mimeType, size: bytes.length, read: async () => new Uint8Array(bytes) };
+  };
+  const send = (text: string, ...attachments: ReturnType<typeof attachment>[]) =>
+    transport.post({
+      channelId: 'telegram',
+      accountId: '987',
+      threadId: 'telegram:123456',
+      replyToMessageId: '123456:41',
+      text,
+      attachments,
+    });
+  const original = globalThis.fetch;
+  globalThis.fetch = fakeFetch;
+  try {
+    for (const [text, file] of [
+      ['hello'],
+      ['', attachment('reply.ogg', 'audio/ogg', 'OggS synthetic voice')],
+      [
+        '',
+        attachment(
+          'contact.vcf',
+          'text/vcard',
+          'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Synthetic Contact\r\nTEL:+34600000000\r\nEND:VCARD',
+        ),
+      ],
+      [
+        '',
+        attachment(
+          'location.json',
+          'application/json',
+          JSON.stringify({ latitude: 41.4, longitude: 2.17 }),
+        ),
+      ],
+      [
+        '',
+        attachment(
+          'location.json',
+          'application/json',
+          JSON.stringify({ latitude: 41.4, longitude: 2.17, name: 'Synthetic park' }),
+        ),
+      ],
+    ] as const) {
+      const sent = await send(text, ...(file ? [file] : []));
+      assert.equal(sent.id, `123456:${nextId}`);
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
+  assert.deepEqual(delivered, [
+    'sendMessage',
+    'sendVoice',
+    'sendContact',
+    'sendLocation',
+    'sendVenue',
+  ]);
+});
+
+test('WhatsApp accepts the linked phone by a confirmed private ID when mapping lookups miss', async (t) => {
   type Factory = NonNullable<Parameters<typeof createWhatsAppLinkedTransport>[0]['createSocket']>;
   const events = new EventEmitter();
   const allowedNumber = '12025550101';
@@ -1534,7 +1644,6 @@ test('WhatsApp bot mode accepts a confirmed private ID when mapping lookups miss
   const getLIDForPN = t.mock.fn(async (_pn: string) => lookupLid);
   const dropped: WhatsAppDrop['reason'][] = [];
   const transport = createWhatsAppLinkedTransport({
-    mode: 'bot',
     allowedNumber,
     store: {
       open: async () => ({
@@ -1558,14 +1667,14 @@ test('WhatsApp bot mode accepts a confirmed private ID when mapping lookups miss
   events.emit('connection.update', { connection: 'open' });
   assert.equal((await transport.pairing!()).state, 'connected');
 
-  const upsert = (id: string, remoteJid: string) => {
+  const upsert = (id: string, remoteJid: string, body = text) => {
     events.emit('messages.upsert', {
       type: 'notify',
       messages: [
         {
           key: { id, remoteJid, fromMe: false, addressingMode: 'lid' },
           messageTimestamp: Math.floor(Date.now() / 1000),
-          message: { conversation: text },
+          message: { conversation: body },
         },
       ],
     });
@@ -1577,7 +1686,7 @@ test('WhatsApp bot mode accepts a confirmed private ID when mapping lookups miss
   upsert('before-mapping', lid);
   await transport.poll!(accept);
   assert.equal(accepted.length, 0);
-  assert.deepEqual(dropped, ['sender_unmatched']);
+  assert.deepEqual(dropped, ['not_owner']);
   assert.deepEqual(getPNForLID.mock.calls[0]?.arguments, [lid]);
   assert.deepEqual(getLIDForPN.mock.calls[0]?.arguments, [allowedJid]);
 
@@ -1598,6 +1707,18 @@ test('WhatsApp bot mode accepts a confirmed private ID when mapping lookups miss
       text,
     })),
     [{ messageId: 'from-owner', senderId: allowedNumber, threadId: lid, text }],
+  );
+
+  const paired: Array<{ messageId: string; threadId: string }> = [];
+  upsert('other-request', otherLid);
+  upsert('other-code', otherLid, 'A'.repeat(32));
+  await transport.poll!(accept, async ({ messageId, threadId }) => {
+    paired.push({ messageId, threadId });
+  });
+  assert.deepEqual(paired, [{ messageId: 'other-code', threadId: otherLid }]);
+  assert.deepEqual(
+    accepted.map(({ messageId }) => messageId),
+    ['from-owner'],
   );
 
   for (const [phone, privateId] of [
@@ -1820,7 +1941,7 @@ test(
       threadId: 'telegram:123456',
       replyToMessageId: '123456:7',
       text: `Schedule instruction:\n\n\`\`\`\n${prompt}\n\`\`\`\n\nCreate this schedule?`,
-      approval: true as const,
+      approval: { approve: 'Zeitplan erstellen', decline: 'Abbrechen' },
     };
     try {
       assert.deepEqual(await transport.post(approval), {
@@ -1835,9 +1956,12 @@ test(
       assert.equal(Object(sent.reply_parameters).message_id, 7);
       assert.deepEqual(
         Object(sent.reply_markup).inline_keyboard[0].map(
-          (button: { callback_data: string }) => button.callback_data,
+          (button: { text: string; callback_data: string }) => [button.text, button.callback_data],
         ),
-        ['nod:approval:yes', 'nod:approval:no'],
+        [
+          ['Zeitplan erstellen', 'nod:approval:yes'],
+          ['Abbrechen', 'nod:approval:no'],
+        ],
       );
       rejectMarkdown = true;
       const plain = await transport.post(approval);
@@ -1878,6 +2002,9 @@ test(
       assert.match(String(deliveries.at(-1)?.text), /reply.*yes.*no/i);
       const polled = await polling.post(approval);
       assert.equal(webhookChecks, 3);
+      const tapped = new Promise<void>((resolve) => polling.onInput!(resolve));
+      await polling.poll!(async () => assert.fail('Nothing has arrived yet.'));
+      await tapped;
       await polling.poll!(
         async () => assert.fail('An approval tap must not be treated as a message.'),
         undefined,
@@ -2067,6 +2194,178 @@ test('Telegram media keeps native replies and checks the sender before any downl
   assert.equal(requests.length, 0);
 });
 
+test('Telegram refusing a file still delivers the reply and passes on its reason, while an unclear failure stays unconfirmed', async () => {
+  const sent: { method: string; text?: string }[] = [];
+  let failure: { method: string; status: number } | undefined;
+  const respond = async (input: string | URL | Request, init?: RequestInit) => {
+    const method = String(input).split('/').at(-1)!;
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+    sent.push({ method, text: body.text });
+    if (failure?.method === method)
+      return Response.json(
+        { ok: false, error_code: failure.status, description: 'Bad Request: fixture refusal' },
+        { status: failure.status },
+      );
+    return Response.json({
+      ok: true,
+      result: { message_id: sent.length + 100, date: 1, chat: { id: 123456, type: 'private' } },
+    });
+  };
+  const original = globalThis.fetch;
+  globalThis.fetch = respond as typeof fetch;
+  try {
+    const state = {
+      query: async () => ({ rows: [], rowCount: 0 }),
+      connect: async () => ({ query: async () => ({ rows: [], rowCount: 0 }), release() {} }),
+      on() {},
+      end: async () => {},
+    };
+    const transport = createChatSdkTransport(state as unknown as pg.Pool, fixtureEnv, {
+      fetch: respond,
+    });
+    const file = (name: string, mimeType: string, content: string | Buffer) => ({
+      name,
+      mimeType,
+      size: Buffer.from(content).length,
+      read: async () => new Uint8Array(Buffer.from(content)),
+    });
+    const contact =
+      'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Synthetic Contact\r\nTEL:+34600000000\r\nEND:VCARD';
+    const cases = [
+      ['sendPhoto', file('page.png', 'image/png', Buffer.from('89504e470d0a1a0a', 'hex'))],
+      ['sendVoice', file('reply.ogg', 'audio/ogg', 'OggS fixture voice')],
+      ['sendContact', file('contact.vcf', 'text/vcard', contact)],
+    ] as const;
+    for (const [method, attachment] of cases) {
+      for (const status of [400, 401, 403, 429, 502]) {
+        failure = { method, status };
+        sent.length = 0;
+        const notices: { name: string; reason?: string }[][] = [];
+        const post = transport.post({
+          channelId: 'telegram',
+          accountId: '987',
+          threadId: 'telegram:123456',
+          text: 'Here is the answer.',
+          attachments: [attachment],
+          async attachmentFailure(names) {
+            notices.push(names);
+            return `The file ${names[0].name} is in Nod.`;
+          },
+        });
+        if (status === 400) {
+          const result = await post;
+          const messages = sent.filter((call) => call.method === 'sendMessage');
+          assert.ok(
+            messages.some((call) => call.text?.includes('Here is the answer')),
+            method,
+          );
+          assert.ok(
+            messages.some((call) => call.text?.includes('is in Nod')),
+            method,
+          );
+          assert.deepEqual(
+            notices,
+            [[{ name: attachment.name, reason: 'Bad Request: fixture refusal' }]],
+            method,
+          );
+          assert.equal(result.ids?.length, messages.length, method);
+        } else {
+          await assert.rejects(post, /delivery was not confirmed/, method);
+          assert.deepEqual(notices, [], method);
+          assert.ok(
+            sent.every((call) => call.method !== 'sendMessage' || !call.text?.includes('in Nod')),
+            method,
+          );
+        }
+      }
+    }
+    failure = undefined;
+    sent.length = 0;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith('/sendPhoto')) throw new TypeError('fetch failed');
+      return respond(input, init);
+    }) as typeof fetch;
+    await assert.rejects(
+      transport.post({
+        channelId: 'telegram',
+        accountId: '987',
+        threadId: 'telegram:123456',
+        text: 'Here is the answer.',
+        attachments: [cases[0][1]],
+        attachmentFailure: async () => 'The file is in Nod.',
+      }),
+      /delivery was not confirmed/,
+    );
+    assert.ok(sent.every((call) => call.method !== 'sendMessage'));
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('WhatsApp Cloud API never posts an empty text body before a file or a failed-file notice', async (t) => {
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  const bodies: { type: string; text?: { body: string } }[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (!String(input).startsWith('https://graph.facebook.com/'))
+      throw new Error('Unexpected fixture provider call.');
+    if (String(input).endsWith('/media')) return Response.json({ id: 'fixture-media' });
+    bodies.push(JSON.parse(String(init?.body)));
+    return Response.json({ messages: [{ id: `wamid.fixture-${bodies.length}` }] });
+  });
+  const idle = { rows: [], rowCount: 0 };
+  const pool = {
+    query: async () => idle,
+    connect: async () => ({ query: async () => idle, release() {} }),
+    on() {},
+    end: async () => {},
+  } as unknown as pg.Pool;
+  const transport = createChatSdkTransport(pool, fixtureEnv);
+  const target = {
+    channelId: 'whatsapp',
+    accountId: '555000',
+    threadId: 'whatsapp:555000:351910000000',
+  };
+  const image = {
+    name: 'chart.png',
+    mimeType: 'image/png',
+    size: png.length,
+    read: async () => new Uint8Array(png),
+  };
+  const recording = {
+    name: 'reply.wav',
+    mimeType: 'audio/wav',
+    size: 10,
+    read: async () => new Uint8Array(10),
+  };
+  await transport.post({ ...target, text: '', attachments: [image] });
+  assert.deepEqual(
+    bodies.map((body) => body.type),
+    ['image'],
+  );
+  bodies.length = 0;
+  await assert.rejects(
+    transport.post({
+      ...target,
+      text: '',
+      attachments: [recording],
+      attachmentFailure: async () => undefined,
+    }),
+    /Channel delivery was not confirmed/,
+  );
+  assert.equal(bodies.length, 0);
+  bodies.length = 0;
+  await transport.post({
+    ...target,
+    text: '',
+    attachments: [recording],
+    attachmentFailure: async () => 'The file is in Nod.',
+  });
+  assert.deepEqual(
+    bodies.map((body) => body.text?.body),
+    ['The file is in Nod.'],
+  );
+});
+
 test('Telegram downloads stop at 20 MB whatever size the sender, Bot API or file server reports', async () => {
   const limit = 20 * 1024 * 1024;
   const message = telegramMessage.parse({
@@ -2115,6 +2414,10 @@ test('Telegram downloads stop at 20 MB whatever size the sender, Bot API or file
   assert.equal(
     (await download(undefined, () => new Response(new Uint8Array(limit)))).byteLength,
     limit,
+  );
+  await assert.rejects(
+    download(undefined, () => new Response('Not Found', { status: 404, statusText: 'Not Found' })),
+    (error: Error) => error.message === 'Telegram file download failed (HTTP 404): Not Found',
   );
   const refused = (description: string) =>
     telegramAttachments(message, 'token', async () =>
@@ -2499,6 +2802,69 @@ test('OpenRouter speech refuses failed, empty, oversized and non-audio responses
   await assert.rejects(late.synthesize('Synthetic reply.', abortWhileResolvingKey.signal), {
     name: 'AbortError',
   });
+});
+
+test('speech errors keep the service reason and status, and separate a rate limit from credits', async () => {
+  const reply = (status: number, body: unknown) => async () => Response.json(body, { status });
+  const audio = { bytes: Buffer.from('abc'), mimeType: 'audio/ogg', name: 'a.ogg' };
+  const synthesize = (status: number, body: unknown) =>
+    createOpenRouterSpeechProvider({
+      apiKey: async () => 'fixture-never-live',
+      configured: () => true,
+      fetch: reply(status, body),
+    }).synthesize('Synthetic reply.');
+  const transcribe = (status: number, body: unknown) =>
+    createOpenRouterTranscriptionProvider({
+      apiKey: async () => 'fixture-never-live',
+      configured: () => true,
+      fetch: reply(status, body),
+    }).transcribe(audio);
+  await assert.rejects(
+    synthesize(429, { error: { message: 'Rate limit exceeded: free-models-per-min', code: 429 } }),
+    (error: Error) =>
+      /OpenRouter rate-limited this request: Rate limit exceeded: free-models-per-min/.test(
+        error.message,
+      ) && !/credit/i.test(error.message),
+  );
+  await assert.rejects(
+    synthesize(429, { error: { message: 'x'.repeat(5000) } }),
+    (error: Error) => error.message.length < 400,
+  );
+  await assert.rejects(
+    synthesize(402, { error: { message: 'Insufficient credits', code: 402 } }),
+    /HTTP 402.*Insufficient credits.*credits/,
+  );
+  await assert.rejects(
+    transcribe(400, { error: { message: 'Unsupported audio format: ogg', code: 400 } }),
+    (error: Error) =>
+      /HTTP 400.*Unsupported audio format: ogg/.test(error.message) &&
+      !/voice/i.test(error.message),
+  );
+  await assert.rejects(
+    synthesize(400, { error: { message: 'Bad key fixture-never-live' } }),
+    (error: Error) =>
+      /HTTP 400/.test(error.message) && !error.message.includes('fixture-never-live'),
+  );
+  await assert.rejects(
+    transcribe(401, { error: { message: 'No auth' } }),
+    /needs to be reconnected/,
+  );
+  await assert.rejects(
+    readElevenLabsVoices('fixture-key', reply(500, { error: { message: 'Voice index offline' } })),
+    /ElevenLabs failed \(HTTP 500\).*Voice index offline/,
+  );
+  const elevenLabs = createElevenLabsSpeechProvider({
+    apiKey: async () => 'fixture-key',
+    configured: () => true,
+    fetch: async (url) =>
+      String(url).includes('/v2/voices')
+        ? Response.json({ voices: [{ voice_id: 'v1', name: 'Voice' }], has_more: false })
+        : Response.json({ error: { message: 'Too many concurrent requests' } }, { status: 429 }),
+  });
+  await assert.rejects(
+    elevenLabs.transcribe!(audio),
+    /ElevenLabs rate-limited this request: Too many concurrent requests/,
+  );
 });
 
 test('ElevenLabs lists owned custom voices with bounded pagination and never follows provider redirects', async () => {
@@ -2929,8 +3295,8 @@ test('ElevenLabs preserves safe setup recovery through the speech service withou
                 : /Speech to text.*permission/i,
             );
           if (status === 429) {
-            assert.match(error.message, /ElevenLabs.*limit.*account/i);
-            assert.doesNotMatch(error.message, /credits|balance|quota|rate|retry/i);
+            assert.match(error.message, /ElevenLabs rate-limited this request/);
+            assert.doesNotMatch(error.message, /credits|balance|quota/i);
           }
           assert.equal((error as Error & { statusCode?: number }).statusCode, 400);
           return true;
@@ -4178,7 +4544,7 @@ async function fixtureTurn(
 }
 
 test(
-  'channel verification stays private before inbox persistence and fences duplicate delivery across restart',
+  'channel code refusals stay private before inbox persistence and fence duplicate delivery across restart',
   { skip: !process.env.TEST_DATABASE_URL },
   async () => {
     const schema = `test_channel_codes_${randomUUID().replaceAll('-', '')}`;
@@ -4189,32 +4555,18 @@ test(
       options: `-c search_path=${schema}`,
     });
     const threadId = await createFixtureTables(pool, 'local-development');
-    const turnId = await fixtureTurn(pool, threadId, 'local-development', 'web');
     const accepted: Array<{ clientMessageId: string; channel: string }> = [];
     const submitted: string[] = [];
     const sent: Array<{ channelId: string; accountId: string; threadId: string; text: string }> =
       [];
-    let injections = 0;
-    let modelReady = true;
-    let voiceHold: Promise<void> | undefined;
-    let voiceStarted: (() => void) | undefined;
-    let verification: Awaited<ReturnType<typeof createChatVerification>> | undefined;
-    let beginHeld!: () => void;
-    let releaseHeld!: () => void;
-    const heldStarted = new Promise<void>((resolve) => {
-      beginHeld = resolve;
-    });
-    const heldReleased = new Promise<void>((resolve) => {
-      releaseHeld = resolve;
-    });
-    function transport(accountId = 'fixture-account'): MessagingTransport {
+    function transport(allowedSenderIds = ['fixture-owner']): MessagingTransport {
       return {
         channels: ['telegram', 'whatsapp'].map((id) => ({
           id,
           status: 'configured',
           missing: [],
-          accountId,
-          allowedSenderIds: ['fixture-owner'],
+          accountId: 'fixture-account',
+          allowedSenderIds,
         })),
         receive: async (request) => {
           const input = JSON.parse(Buffer.from(request.body).toString('utf8'));
@@ -4228,13 +4580,6 @@ test(
                 senderId: 'fixture-owner',
                 threadId: 'fixture-thread',
                 ...input,
-                ...(input.voice
-                  ? {
-                      attachments: [
-                        { ...attachment('voice.ogg', 'audio/ogg', 'synthetic voice'), voice: true },
-                      ],
-                    }
-                  : {}),
                 sentAt: new Date(),
               },
             ],
@@ -4247,65 +4592,35 @@ test(
         close: async () => {},
       };
     }
-    async function open() {
+    async function open(allowedSenderIds?: string[]) {
       const app = Fastify();
       const channels = await createChannels(pool, {
         ownerId: 'local-development',
-        transport: transport(),
-        modelConfigured: () => modelReady,
-        verificationPending: async (channel) =>
-          Boolean((await verification?.pending(channel))?.length),
-        media: createChannelMedia({
-          artifacts: {
-            storeArtifact: async () => {
-              throw new Error('Private voice must not be stored.');
-            },
-          },
-          speech: {
-            transcribe: async () => {
-              voiceStarted?.();
-              await voiceHold;
-              return '481927';
-            },
-          },
-        }),
+        transport: transport(allowedSenderIds),
+        modelConfigured: () => true,
         present: async (thread) => {
-          assert.equal(modelReady, true);
           assert.equal(thread, threadId);
-          return 'Usa o pedido de verificação na conversa correspondente.';
+          return 'Abre o pagamento na Nod.';
         },
         intervalMs: 600000,
         subscribe: () => () => {},
         acceptVerification: async (text, input) => {
-          if (verification) return verification.accept(text, input);
           accepted.push(input);
-          if (text === '111111')
-            throw Object.assign(new Error('Ambiguous fixture code 111111.'), { statusCode: 409 });
-          if (text === '222222') throw new Error('Provider failed with code 222222.');
-          if (text !== '483729' && text !== '123456') {
-            const client = await pool.connect();
-            try {
-              await client.query('BEGIN');
-              await input.persistOrdinary(client);
-              await client.query('COMMIT');
-            } catch (error) {
-              await client.query('ROLLBACK');
-              throw error;
-            } finally {
-              client.release();
-            }
-            return;
+          if (text === '111')
+            throw Object.assign(new Error('Payment fixture refused 111.'), { statusCode: 409 });
+          if (text === '222') throw new Error('Provider failed with code 222.');
+          const client = await pool.connect();
+          try {
+            await client.query('BEGIN');
+            await input.persistOrdinary(client);
+            await client.query('COMMIT');
+          } catch (error) {
+            await client.query('ROLLBACK');
+            throw error;
+          } finally {
+            client.release();
           }
-          if (text === '123456') {
-            beginHeld();
-            await heldReleased;
-          }
-          const stored = await pool.query(
-            "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,'local-development','user','Verification code sent securely.',$2,$3) ON CONFLICT(id) DO NOTHING",
-            [input.clientMessageId, threadId, turnId],
-          );
-          if (stored.rowCount) injections++;
-          return { turnId, messageText: 'Verification code sent securely.' };
+          return undefined;
         },
         submit: async (text, sourceId, client, channel) => {
           submitted.push(text);
@@ -4314,6 +4629,12 @@ test(
       });
       channels.registerRoutes(app);
       return { app, channels };
+    }
+    const unpaired = await open([]);
+    try {
+      assert.equal((await unpaired.channels.status()).some(channelConnected), false);
+    } finally {
+      await unpaired.app.close();
     }
     let fixture = await open();
     const send = (messageId: string, text: string, provider = 'telegram', extra = {}) =>
@@ -4324,49 +4645,16 @@ test(
         payload: { messageId, text, ...extra },
       });
     try {
-      await send('foreign', '483729', 'telegram', { senderId: 'someone-else' });
-      await send('foreign-account', '483729', 'telegram', { accountId: 'another-account' });
+      assert.equal((await fixture.channels.status()).every(channelConnected), true);
+      await send('foreign', '111', 'telegram', { senderId: 'someone-else' });
+      await send('foreign-account', '111', 'telegram', { accountId: 'another-account' });
       assert.equal(accepted.length, 0);
       assert.equal((await pool.query('SELECT * FROM channel_inbox')).rowCount, 0);
 
-      await pool.query(
-        "ALTER TABLE channel_inbox ADD CONSTRAINT fixture_insert_failure CHECK(provider <> 'telegram')",
-      );
-      const interrupted = await send('private-code', '483729');
-      assert.equal(interrupted.statusCode, 503);
-      assert.doesNotMatch(interrupted.body, /483729/);
-      assert.equal(injections, 1);
-      assert.equal((await pool.query('SELECT * FROM channel_inbox')).rowCount, 0);
-      await fixture.app.close();
-      await pool.query('ALTER TABLE channel_inbox DROP CONSTRAINT fixture_insert_failure');
-      fixture = await open();
-      const retried = await Promise.all([
-        send('private-code', '483729'),
-        send('private-code', '483729'),
-      ]);
-      assert.ok(retried.every((response) => response.statusCode === 200));
-      await fixture.channels.drain();
-      assert.equal(injections, 1);
-      assert.equal(new Set(accepted.map((input) => input.clientMessageId)).size, 1);
-      const row = (await pool.query('SELECT * FROM channel_inbox')).rows[0];
-      assert.equal(row.text, 'Verification code sent securely.');
-      assert.equal(row.state, 'submitted');
-      assert.equal(row.turn_id, turnId);
-      assert.equal(row.message_id, accepted[0].clientMessageId);
+      const refused = await send('refused-code', '111');
+      assert.equal(refused.statusCode, 200);
+      assert.doesNotMatch(refused.body, /Payment fixture/);
       assert.match(accepted[0].channel, /^telegram:[a-f0-9]{32}$/);
-      assert.deepEqual(submitted, []);
-      const calls = accepted.length;
-      await send('private-code', 'changed duplicate body');
-      assert.equal(accepted.length, calls);
-
-      assert.equal((await send('private-code', '483729', 'whatsapp')).statusCode, 200);
-      assert.match(accepted.at(-1)!.channel, /^whatsapp:[a-f0-9]{32}$/);
-      assert.notEqual(accepted.at(-1)!.clientMessageId, accepted[0].clientMessageId);
-      assert.equal(injections, 2);
-
-      const ambiguous = await send('ambiguous-code', '111111');
-      assert.equal(ambiguous.statusCode, 200);
-      assert.doesNotMatch(ambiguous.body, /111111|Ambiguous fixture/);
       await fixture.channels.drain();
       assert.equal(sent.length, 1);
       assert.deepEqual(
@@ -4375,7 +4663,7 @@ test(
       );
       const guidance = (
         await pool.query(
-          "SELECT i.text,i.state,i.turn_id,m.role,m.turn_id AS reply_turn_id FROM channel_inbox i JOIN channel_outbox o USING(source_id) JOIN messages m ON m.id=o.message_id WHERE i.source_id='channel:telegram:fixture-account:ambiguous-code'",
+          "SELECT i.text,i.state,i.turn_id,m.role,m.turn_id AS reply_turn_id FROM channel_inbox i JOIN channel_outbox o USING(source_id) JOIN messages m ON m.id=o.message_id WHERE i.source_id='channel:telegram:fixture-account:refused-code'",
         )
       ).rows[0];
       assert.deepEqual(guidance, {
@@ -4388,20 +4676,17 @@ test(
       await fixture.app.close();
       fixture = await open();
       const acceptedBeforeDuplicate = accepted.length;
-      await Promise.all([
-        send('ambiguous-code', '111111'),
-        send('ambiguous-code', 'changed duplicate body'),
-      ]);
+      await Promise.all([send('refused-code', '111'), send('refused-code', 'changed duplicate')]);
       await fixture.channels.drain();
       assert.equal(accepted.length, acceptedBeforeDuplicate);
       assert.equal(sent.length, 1);
-      const unavailable = await send('unavailable-code', '222222');
+      const unavailable = await send('unavailable-code', '222');
       assert.equal(unavailable.statusCode, 503);
-      assert.doesNotMatch(unavailable.body, /222222|Provider failed/);
+      assert.doesNotMatch(unavailable.body, /222|Provider failed/);
       await fixture.channels.drain();
       const privateRows = (await pool.query('SELECT text FROM channel_inbox')).rows;
-      assert.equal(privateRows.length, 3);
-      assert.doesNotMatch(JSON.stringify(privateRows), /483729|111111|222222/);
+      assert.equal(privateRows.length, 1);
+      assert.doesNotMatch(JSON.stringify(privateRows), /111|222/);
       assert.deepEqual(submitted, []);
 
       assert.equal((await send('ordinary-number', '2026')).statusCode, 200);
@@ -4415,238 +4700,7 @@ test(
         ).rows[0].text,
         '2026',
       );
-
-      const keyStore = {
-        id: 'fixture',
-        configured: true,
-        getKey: async () => Buffer.alloc(32, 71),
-      };
-      let vaultInjections = 0;
-      const vault = await createVault(pool, {
-        requestKey: Buffer.alloc(32, 42),
-        keyStore,
-        page: async () => ({ url: 'https://1.1.1.1/login', origin: 'https://1.1.1.1' }),
-        inject: async (input) => {
-          assert.equal(input.code, '481927');
-          vaultInjections++;
-        },
-        resume: async () => {},
-        retry: async () => {},
-      });
-      verification = await createChatVerification(pool, {
-        ownerId: 'local-development',
-        keyStore,
-        submitCode: vault.submitChatCode,
-        refresh() {},
-      });
-      const codeTurnId = await fixtureTurn(
-        pool,
-        threadId,
-        'local-development',
-        accepted[0].channel,
-        null,
-        'running',
-      );
-      await pool.query('UPDATE turns SET started_at=now() WHERE id=$1', [codeTurnId]);
-      await vault.request({ threadId, turnId: codeTurnId }, 'local-development', {
-        origin: 'https://1.1.1.1',
-        label: 'Fixture sign-in',
-        kind: 'otp',
-        passwordSelector: '#code',
-      });
-      await send('early-code', 'The code is 481 927');
-      await fixture.channels.drain();
-      assert.equal(vaultInjections, 0);
-      await pool.query(
-        "UPDATE turns SET status='waiting',waiting_reason='credentials',finished_at=now() WHERE id=$1",
-        [codeTurnId],
-      );
-      modelReady = false;
-      assert.equal((await send('vault-code', '', 'telegram', { voice: true })).statusCode, 200);
-      modelReady = true;
-      await fixture.channels.drain();
-      assert.equal(vaultInjections, 1);
-      assert.deepEqual(submitted, ['2026']);
-      const oldQuestion = randomUUID();
-      await pool.query(
-        "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,'local-development','assistant','Synthetic code question',$2,$3)",
-        [oldQuestion, threadId, codeTurnId],
-      );
-      await pool.query(
-        "INSERT INTO channel_outbox(message_id,source_id,state,provider_message_id,provider_message_ids) VALUES($1,'channel:telegram:fixture-account:private-code','sent','native-old-question',ARRAY['native-old-question'])",
-        [oldQuestion],
-      );
-      const nextCodeTurn = await fixtureTurn(
-        pool,
-        threadId,
-        'local-development',
-        accepted[0].channel,
-        null,
-        'running',
-      );
-      await pool.query('UPDATE turns SET background=true,started_at=now() WHERE id=$1', [
-        nextCodeTurn,
-      ]);
-      await vault.request({ threadId, turnId: nextCodeTurn }, 'local-development', {
-        origin: 'https://1.1.1.1',
-        label: 'Other synthetic sign-in',
-        kind: 'otp',
-        passwordSelector: '#code',
-      });
-      await pool.query(
-        "UPDATE turns SET status='waiting',waiting_reason='credentials',finished_at=now() WHERE id=$1",
-        [nextCodeTurn],
-      );
-      for (const target of ['native-old-question', 'unknown-native-question']) {
-        await send(`reply-${target}`, '481927', 'telegram', { replyToMessageId: target });
-        await fixture.channels.drain();
-        assert.equal(vaultInjections, 1);
-      }
-      const nextQuestion = randomUUID();
-      await pool.query(
-        "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,'local-development','assistant','Other synthetic code question',$2,$3)",
-        [nextQuestion, threadId, nextCodeTurn],
-      );
-      await pool.query(
-        "INSERT INTO channel_outbox(message_id,source_id,state,provider_message_id,provider_message_ids) VALUES($1,'channel:telegram:fixture-account:private-code','sent','native-current-question',ARRAY['native-current-question'])",
-        [nextQuestion],
-      );
-      await verification.bindQuestion(nextCodeTurn, nextQuestion);
-      await send('reply-current-code', '481927', 'telegram', {
-        replyToMessageId: 'native-current-question',
-      });
-      await fixture.channels.drain();
-      assert.equal(vaultInjections, 2);
-      await pool.query(
-        "UPDATE turns SET status='running',waiting_reason=NULL,finished_at=NULL WHERE id=$1",
-        [nextCodeTurn],
-      );
-      await vault.request({ threadId, turnId: nextCodeTurn }, 'local-development', {
-        origin: 'https://1.1.1.1',
-        label: 'Next step in the same sign-in',
-        kind: 'otp',
-        passwordSelector: '#code',
-      });
-      await pool.query(
-        "UPDATE turns SET status='waiting',waiting_reason='credentials',finished_at=now() WHERE id=$1",
-        [nextCodeTurn],
-      );
-      await send('reply-closed-same-turn', '481927', 'telegram', {
-        replyToMessageId: 'native-current-question',
-      });
-      await fixture.channels.drain();
-      assert.equal(vaultInjections, 2);
-      const finalQuestion = randomUUID();
-      await pool.query(
-        "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,'local-development','assistant','Next synthetic code question',$2,$3)",
-        [finalQuestion, threadId, nextCodeTurn],
-      );
-      await pool.query(
-        "INSERT INTO channel_outbox(message_id,source_id,state,provider_message_id,provider_message_ids) VALUES($1,'channel:telegram:fixture-account:private-code','sent','native-next-question',ARRAY['native-next-question'])",
-        [finalQuestion],
-      );
-      await verification.bindQuestion(nextCodeTurn, finalQuestion);
-      await send('reply-next-code', '481927', 'telegram', {
-        replyToMessageId: 'native-next-question',
-      });
-      await fixture.channels.drain();
-      assert.equal(vaultInjections, 3);
-      assert.doesNotMatch(
-        JSON.stringify(
-          (await pool.query('SELECT text FROM channel_inbox UNION ALL SELECT text FROM messages'))
-            .rows,
-        ),
-        /481927/,
-      );
-      await pool.query(
-        "UPDATE turns SET status='running',waiting_reason=NULL,finished_at=NULL WHERE id=$1",
-        [nextCodeTurn],
-      );
-      await vault.request({ threadId, turnId: nextCodeTurn }, 'local-development', {
-        origin: 'https://1.1.1.1',
-        label: 'Synthetic held voice',
-        kind: 'otp',
-        passwordSelector: '#code',
-      });
-      await pool.query(
-        "UPDATE turns SET status='waiting',waiting_reason='credentials',finished_at=now() WHERE id=$1",
-        [nextCodeTurn],
-      );
-      modelReady = false;
-      assert.equal(
-        (
-          await send('unknown-native-voice', '', 'telegram', {
-            voice: true,
-            replyToMessageId: 'unknown-native-question',
-          })
-        ).statusCode,
-        200,
-      );
-      await fixture.channels.drain();
-      assert.equal(
-        (
-          await pool.query(
-            "SELECT o.state FROM channel_outbox o JOIN channel_inbox i USING(source_id) WHERE i.source_id LIKE '%:unknown-native-voice'",
-          )
-        ).rows[0].state,
-        'sent',
-      );
-      let releaseVoice!: () => void;
-      const beganVoice = new Promise<void>((resolve) => {
-        voiceStarted = resolve;
-      });
-      voiceHold = new Promise<void>((resolve) => {
-        releaseVoice = resolve;
-      });
-      const voice = send('closed-during-voice', '', 'telegram', { voice: true });
-      await beganVoice;
-      await pool.query(
-        "UPDATE credential_requests SET status='submitted' WHERE turn_id=$1 AND status='pending'",
-        [nextCodeTurn],
-      );
-      modelReady = true;
-      releaseVoice();
-      assert.equal((await voice).statusCode, 200);
-      await fixture.channels.drain();
-      assert.equal(vaultInjections, 3);
-      assert.deepEqual(submitted, ['2026']);
-      assert.deepEqual(
-        (
-          await pool.query(
-            "SELECT state,text FROM channel_inbox WHERE source_id LIKE '%:closed-during-voice'",
-          )
-        ).rows,
-        [{ state: 'discarded', text: '' }],
-      );
-      assert.doesNotMatch(
-        JSON.stringify(
-          (await pool.query('SELECT text FROM channel_inbox UNION ALL SELECT text FROM messages'))
-            .rows,
-        ),
-        /481927/,
-      );
-      verification = undefined;
-
-      const held = send('revoked-code', '123456');
-      await Promise.race([
-        heldStarted,
-        held.then(() => {
-          throw new Error('Expected pending verification.');
-        }),
-      ]);
-      await fixture.channels.replaceTransport(transport('new-account'));
-      releaseHeld();
-      assert.equal((await held).statusCode, 503);
-      assert.equal(
-        (
-          await pool.query(
-            "SELECT * FROM channel_inbox WHERE source_id='channel:telegram:fixture-account:revoked-code'",
-          )
-        ).rowCount,
-        0,
-      );
     } finally {
-      releaseHeld();
       await fixture.app.close();
       await pool.end();
       await admin.query(`DROP SCHEMA ${schema} CASCADE`);
@@ -5238,6 +5292,20 @@ test(
         [ownerMessage],
       );
       assert.deepEqual(await react('👍'), { status: 'updated' });
+      const nextMessage = randomUUID();
+      await pool.query(
+        "INSERT INTO messages(id,owner_id,role,text,thread_id) VALUES($1,'local-development','user','Synthetic context',$2)",
+        [nextMessage, threadId],
+      );
+      assert.deepEqual(
+        await reactions.react({
+          threadId,
+          turnId: reactionTurn,
+          messageId: nextMessage,
+          reaction: '👍',
+        }),
+        { status: 'updated' },
+      );
       failReaction = true;
       assert.deepEqual(await react(null), { status: 'skipped', reason: 'delivery_failed' });
       assert.equal((await storedReaction()).assistant_reaction, '👍');
@@ -5372,12 +5440,8 @@ test(
             pool,
             ownerId: 'local-development',
             canDeliverLiteral: channels.canDeliverLiteral,
-            review: async (_instructions, value) => {
+            review: async () => {
               wordingCalls++;
-              if (Object(value).purpose === 'confirmation_review') {
-                assert.ok(Object(value).text.includes(prompt));
-                return { valid: true };
-              }
               return { text: 'Create this schedule?', action: 'Create schedule' };
             },
           });
@@ -5428,14 +5492,14 @@ test(
             ).rows[0],
             { state: 'sent', provider_message_ids: [`123456:${before + 101}`] },
           );
-          assert.equal(wordingCalls, 2);
+          assert.equal(wordingCalls, 1);
           definition.title = '{{emoji:smile}}';
           proposal.args.title = definition.title;
           await assert.rejects(
             communication.describe(proposal),
             /cannot show the complete schedule confirmation in this channel/,
           );
-          assert.equal(wordingCalls, 2);
+          assert.equal(wordingCalls, 1);
           assert.equal(sent.length, before + 1);
         },
       );

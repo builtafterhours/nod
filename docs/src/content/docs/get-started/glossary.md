@@ -30,13 +30,13 @@ This page explains the words you'll meet in these docs. Select a term to read th
 
 ## Connections
 
-| Term                                 | What it means                                                                                                                                                |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [Model connection](/connect/models/) | How Nod reaches a model: a supported provider's API key, a ChatGPT or OpenRouter sign-in, or an OpenAI-compatible server. A paid provider bills you for use. |
-| [Connected app](/connect/apps/)      | An account Nod can use for you, such as Gmail, Calendar or Slack.                                                                                            |
-| [Composio](/connect/apps/)           | The service Nod uses to connect many apps for you. You sign in to each app and choose what it can access.                                                    |
-| [MCP](/connect/mcp-api-cli/)         | Model Context Protocol, a standard way for an app to offer tools to an assistant. Notion, Linear and n8n connect through their own MCP servers.              |
-| [Channel](/use/channels/)            | Another place to chat with Nod besides the app: Telegram or WhatsApp.                                                                                        |
+| Term                                 | What it means                                                                                                                                                      |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [Model connection](/connect/models/) | How Nod reaches a model: a supported provider's API key, a ChatGPT or OpenRouter sign-in, or an OpenAI-compatible server. A paid provider bills you for use.       |
+| [Connected app](/connect/apps/)      | An account Nod can use for you, such as Gmail, Calendar or Slack.                                                                                                  |
+| [Composio](/connect/apps/)           | The service Nod uses to connect many apps for you. You sign in to each app and choose what it can access.                                                          |
+| [MCP](/connect/mcp-api-cli/)         | Model Context Protocol, a standard way for an app to offer tools to an assistant. Notion, Linear, n8n and other custom apps connect through their own MCP servers. |
+| [Channel](/use/channels/)            | Another place to chat with Nod besides the app: Telegram or WhatsApp.                                                                                              |
 
 ## Safety and control
 
@@ -46,10 +46,9 @@ This page explains the words you'll meet in these docs. Select a term to read th
 | [Approval](/trust/approvals/)                                   | Nod's yes or no question about one exact action. If you reply yes, the action runs once.                                                                                                                                                      |
 | [Standing instruction](/trust/approvals/#standing-instructions) | What you told Nod to do on its own when something arrives, such as "whenever Ana sends an invoice, forward it to accounting". Background work does it without asking. Ask Nod in chat to see or change it.                                    |
 | [Rules](/trust/approvals/#your-rules)                           | What you told Nod it may do without asking, or must always ask you about first, such as "always ask before you pay". The trust check holds every chat, task, scheduled run and background run to them. Ask Nod in chat to see or change them. |
-| [Vault](/trust/vault/)                                          | Where Nod keeps your saved logins and cards, encrypted, and your saved browser sessions. The model never sees saved passwords, codes or card numbers.                                                                                         |
+| [Vault](/trust/vault/)                                          | Where Nod keeps your saved logins and cards, encrypted. The model never sees saved passwords, codes or card numbers.                                                                                                                          |
 | [Saved login](/trust/vault/)                                    | A website username and password in Vault, with an optional authenticator key. Nod enters it privately, and only on that exact website.                                                                                                        |
-| [Saved browser session](/trust/browser-sessions/)               | A signed-in browser profile that Nod can reuse on the websites you allow.                                                                                                                                                                     |
-| [Private form](/trust/vault/)                                   | A secure form where you enter a password, code or card for a task. What you type goes to the website, not to the model.                                                                                                                       |
+| [Private form](/trust/payments/)                                | A secure form where you approve a payment with your card's security code. What you type goes to the website, not to the model.                                                                                                                |
 | [Uncertain outcome](/trust/outcomes/)                           | An approved action that was interrupted, so Nod can't tell if it happened. Nod checks the result instead of running it again.                                                                                                                 |
 
 ## Running Nod

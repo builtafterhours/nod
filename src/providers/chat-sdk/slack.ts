@@ -1925,7 +1925,7 @@ export function createSlackTransport(
           }
         }
         if (unsent.length) {
-          const notice = await input.attachmentFailure?.(unsent);
+          const notice = await input.attachmentFailure?.(unsent.map((name) => ({ name })));
           if (!notice) throw new MessagingConnectionError('Slack failed: attachment_unavailable.');
           let noticePlan: SlackPlan;
           try {

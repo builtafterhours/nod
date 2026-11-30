@@ -20,9 +20,18 @@ export function workspaceFile(id: string, path: string): string {
 
 const artifactChunk = 8 * 1024 * 1024;
 
+const artifactReadFailures = new Map([
+  ['missing', 'No file exists at that workspace path.'],
+  ['not_file', 'That workspace path is not a regular file.'],
+  ['too_large', 'The workspace file is larger than the allowed size.'],
+]);
+
 export const artifactReadProgram = `import os,sys,json,stat
 r=json.load(sys.stdin)
 fds=[]
+def fail(reason):
+ sys.stderr.write(reason)
+ sys.exit(1)
 try:
  limit=int(r['maxBytes'])
  offset=int(r['offset'])
@@ -37,7 +46,9 @@ try:
  fd=os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
  fds.append(fd)
  info=os.fstat(fd)
- if not stat.S_ISREG(info.st_mode) or info.st_size>limit or offset>info.st_size: raise ValueError()
+ if not stat.S_ISREG(info.st_mode): fail('not_file')
+ if info.st_size>limit: fail('too_large')
+ if offset>info.st_size: raise ValueError()
  identity='%d:%d:%d:%d:%d'%(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
  if r.get('identity') not in (None,identity): raise ValueError()
  want=min(${artifactChunk},info.st_size-offset)
@@ -47,6 +58,8 @@ try:
   if not chunk: raise ValueError()
   data.extend(chunk)
  sys.stdout.buffer.write(identity.encode()+b'\\n'+data)
+except FileNotFoundError:
+ fail('missing')
 except Exception:
  sys.exit(1)
 finally:
@@ -99,27 +112,31 @@ export function createDockerWorkspace(options: {
   container: string;
   workspaceRoot: string;
   spawn?: WorkspaceCommandLauncher;
+  ready?(signal?: AbortSignal): Promise<void>;
+  available?(): boolean;
 }): Workspace {
+  const command = (threadId: string, args: string[], input: CommandInput) =>
+    runWorkspaceCommand({
+      container: options.container,
+      threadId,
+      args,
+      ...input,
+      spawn: options.spawn,
+    });
+  const ready = options.ready;
+  const run = ready
+    ? async (threadId: string, args: string[], input: CommandInput) => {
+        await ready(input.signal);
+        return command(threadId, args, input);
+      }
+    : command;
   return createCommandWorkspace({
     workspaceRoot: options.workspaceRoot,
     instructions:
-      'Use IPv4 for internet access from your Linux workspace. Node, Python (with pdfplumber and pillow_heif), pipx, git, curl, ripgrep, jq, ffmpeg, yt-dlp, poppler-utils, qpdf, Ghostscript and Tesseract OCR are installed. Python also has pypdf, openpyxl, python-docx and python-pptx, and LibreOffice (soffice) converts office files. Install trusted Python libraries with pip install <package>, trusted CLIs with npm install -g <package> or pipx install <package>; /home/node persists across tasks and restarts. A connected app CLI never runs from here: Nod installs its own copy from the source you propose. You run as an unprivileged user without sudo or a graphical display; use a CLI or browser web app. Keep outputs in this workspace and install tools here, not on the user’s device.',
-    runCommand: (id, args, input) =>
-      runWorkspaceCommand({
-        container: options.container,
-        threadId: id,
-        args,
-        ...input,
-        spawn: options.spawn,
-      }),
-    runConnectedCommand: (id, args, input) =>
-      runWorkspaceCommand({
-        container: options.container,
-        threadId: id,
-        args,
-        ...input,
-        spawn: options.spawn,
-      }),
+      'Installed: Node, Python (pypdf, pdfplumber, pillow_heif, openpyxl, python-docx, python-pptx), LibreOffice (soffice), ffmpeg, yt-dlp, poppler-utils, qpdf, Ghostscript, Tesseract OCR, git, curl, ripgrep, jq and pipx. Install trusted Python libraries with pip install <package>, trusted CLIs with npm install -g <package> or pipx install <package>; /home/node persists across tasks and restarts. You have no sudo or display, so use a CLI or a web app in the browser, and IPv4 for internet access. Keep outputs in this workspace and never install on the owner\u2019s device.',
+    runCommand: run,
+    runConnectedCommand: run,
+    available: options.available,
   });
 }
 
@@ -143,6 +160,7 @@ export function createCommandWorkspace(options: {
     args: string[],
     input: CommandInput & { environment: Record<string, string>; cli: ConnectedCli },
   ): Promise<CommandResult>;
+  available?(): boolean;
 }): Workspace {
   let unavailable: string | undefined;
   let disposed = false;
@@ -197,11 +215,17 @@ export function createCommandWorkspace(options: {
       ...input,
       input: JSON.stringify(request),
     });
-    if (result.exitCode) throw new Error('The workspace file operation failed.');
+    if (result.exitCode)
+      throw new Error(
+        artifactReadFailures.get(result.stderr.toString().trim()) ??
+          'The workspace file operation failed.',
+      );
     return result;
   }
+  const available = () => !disposed && !unavailable && options.available?.() !== false;
   return {
     connectedCliAvailable: Boolean(options.runConnectedCommand),
+    available,
     dispose: async () => {
       disposed = true;
       lifecycle.abort();
@@ -286,6 +310,7 @@ export function createCommandWorkspace(options: {
       return {
         path: `/workspace/${id}`,
         instructions: options.instructions,
+        available,
         async exec(script, { input: stdin, signal, timeoutMs = 600_000, onData, notices } = {}) {
           const result = await command(
             id,

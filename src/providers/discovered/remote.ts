@@ -9,6 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport, SseError } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
+import { McpError } from '@modelcontextprotocol/sdk/types.js';
 import { isPublicAddress, publicUrl } from '../agent-browser/network.ts';
 import type { DiscoveredTool, DiscoveredTransport } from '../../ports/discovered.ts';
 import { appFile, mcpFiles } from '../app-files.ts';
@@ -41,21 +42,29 @@ function compact(result: object) {
     structuredContent?: unknown;
   };
   if (structuredContent === undefined || !Array.isArray(rest.content)) return result;
-  const texts = rest.content.filter(
-    (block): block is { type: 'text'; text: string } =>
-      Boolean(block) && (block as { type?: unknown }).type === 'text',
-  );
-  if (texts.length !== 1) return result;
-  try {
-    if (!isDeepStrictEqual(JSON.parse(texts[0].text), structuredContent)) return result;
-  } catch {
-    return result;
-  }
+  const values =
+    structuredContent && typeof structuredContent === 'object' && !Array.isArray(structuredContent)
+      ? Object.values(structuredContent)
+      : [];
+  const wrapped =
+    values.length === 1 &&
+    typeof values[0] === 'string' &&
+    rest.content.some((block) => block?.type === 'text' && block.text === values[0]);
+  if (wrapped) return rest;
+  const repeats = (block: { type?: unknown; text?: unknown } | null) => {
+    if (block?.type !== 'text' || typeof block.text !== 'string') return false;
+    try {
+      return isDeepStrictEqual(JSON.parse(block.text), structuredContent);
+    } catch {
+      return false;
+    }
+  };
   return {
     ...rest,
-    content: rest.content.map((block) =>
-      block === texts[0] ? { type: 'text', text: JSON.stringify(structuredContent) } : block,
-    ),
+    content: [
+      ...rest.content.filter((block) => !repeats(block)),
+      { type: 'text', text: JSON.stringify(structuredContent) },
+    ],
   };
 }
 
@@ -229,7 +238,12 @@ export async function safeRemoteFetch(
   }
 }
 
-type PooledClient = { ready: Promise<Client>; active: number; timer?: NodeJS.Timeout };
+type PooledClient = {
+  ready: Promise<Client>;
+  active: number;
+  timer?: NodeJS.Timeout;
+  closed?: boolean;
+};
 
 const idleMs = 60_000;
 const requestTimeoutMs = 600_000;
@@ -242,9 +256,10 @@ function poolFor(request: typeof safeRemoteFetch) {
 }
 
 function release(pool: Map<string, PooledClient>, key: string, entry: PooledClient) {
-  if (pool.get(key) !== entry) return;
-  pool.delete(key);
+  if (pool.get(key) === entry) pool.delete(key);
   clearTimeout(entry.timer);
+  if (entry.closed) return;
+  entry.closed = true;
   void entry.ready.then((client) => client.close()).catch(() => {});
 }
 
@@ -314,10 +329,9 @@ async function withRemoteMcp<T>(
   const current = entry;
   current.active++;
   clearTimeout(current.timer);
-  const abort = () => release(pool, key, current);
-  signal?.addEventListener('abort', abort, { once: true });
+  let client: Client | undefined;
   try {
-    const client = await (signal
+    client = await (signal
       ? Promise.race([
           current.ready,
           new Promise<never>((_resolve, reject) =>
@@ -336,14 +350,19 @@ async function withRemoteMcp<T>(
     signal?.throwIfAborted();
     return result;
   } catch (cause) {
-    release(pool, key, current);
+    const perCall = signal?.aborted || (cause instanceof McpError && client?.transport);
+    if (current.active > 1 && perCall) {
+      if (pool.get(key) === current) pool.delete(key);
+    } else release(pool, key, current);
     throw cause;
   } finally {
-    signal?.removeEventListener('abort', abort);
     current.active--;
-    if (!current.active && pool.get(key) === current) {
-      current.timer = setTimeout(() => release(pool, key, current), idleMs);
-      current.timer.unref();
+    if (!current.active) {
+      if (pool.get(key) !== current) release(pool, key, current);
+      else {
+        current.timer = setTimeout(() => release(pool, key, current), idleMs);
+        current.timer.unref();
+      }
     }
   }
 }
@@ -422,7 +441,7 @@ export function createDiscoveredTransport(
         headers: {
           ...headers,
           Accept: 'application/json, */*;q=0.1',
-          ...(method !== 'GET' ? { 'Content-Type': 'application/json' } : {}),
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       });

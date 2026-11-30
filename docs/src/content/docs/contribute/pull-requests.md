@@ -15,7 +15,7 @@ Every pull request title follows [Conventional Commits](https://www.conventional
 | ---------------------------------------- | ------------------------------- |
 | `fix(backend): handle a missing session` | A bug fix in the backend        |
 | `feat(web): add keyboard controls`       | A new feature in the web client |
-| `docs: explain saved browser sessions`   | A docs change with no scope     |
+| `docs: explain the browser tabs`         | A docs change with no scope     |
 | `feat(api)!: remove the old route`       | A breaking change               |
 
 Use one of these types:
@@ -105,7 +105,7 @@ GitHub doesn't trigger workflows from a merge made with `GITHUB_TOKEN`, so the w
 </details>
 
 :::caution[Not every pin is covered]
-Dependabot doesn't update Python packages installed inline in Dockerfiles, tools downloaded by pinned workflow commands, or the desktop runtime's custom build lock. Update those by hand.
+Dependabot doesn't update Python packages installed inline in Dockerfiles, tools downloaded by pinned workflow commands, or the desktop runtime's custom build lock. Update those by hand. It also skips `@composio/client`, which must match the exact version `@composio/core` depends on: change both together.
 :::
 
 ## Related resources

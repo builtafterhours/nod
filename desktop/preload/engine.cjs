@@ -52,6 +52,9 @@ const localRuntime = remote
         return () => ipcRenderer.removeListener('nod:status', receive);
       },
       prepare: (options) => invoke('nod:prepare', options),
+      installWsl: () => invoke('nod:runtime:install-wsl'),
+      importRuntime: () => invoke('nod:runtime:import'),
+      chooseComputerDirectory: () => invoke('nod:runtime:choose-folder'),
       setup: () => invoke('nod:setup:get'),
       completePreferences: () => invoke('nod:setup:preferences'),
       reconcileSetup: () => invoke('nod:setup:reconcile'),
@@ -141,11 +144,5 @@ contextBridge.exposeInMainWorld('nodDesktop', {
     const receive = (_event, value) => listener(value);
     ipcRenderer.on('nod:preferences', receive);
     return () => ipcRenderer.removeListener('nod:preferences', receive);
-  },
-  getFullScreen: () => invoke('nod:fullscreen:get'),
-  onFullScreen: (listener) => {
-    const receive = (_event, value) => listener(value === true);
-    ipcRenderer.on('nod:fullscreen', receive);
-    return () => ipcRenderer.removeListener('nod:fullscreen', receive);
   },
 });

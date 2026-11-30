@@ -147,6 +147,16 @@
   margin: 0;
   padding-block: 4px;
 }
+.plan-toast .phone-offer {
+  margin: 8px 0 0;
+}
+.phone-offer .choice-card-badge {
+  background: none;
+}
+.phone-offer .choice-card-row > svg {
+  flex: none;
+  color: var(--text-secondary);
+}
 @media (max-width: 640px) {
   .schedule-editor-dialog {
     padding: 24px;

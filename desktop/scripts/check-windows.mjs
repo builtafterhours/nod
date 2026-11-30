@@ -1,10 +1,21 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { copyFile, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { run } from './release-tools.mjs';
 import { assetHash } from '../runtime/assets.mjs';
@@ -89,9 +100,7 @@ if (process.env.WORKSPACE_CONTAINER) {
     await execute('edit', { path: 'notes/report π.txt', edits: [{ oldText: 'beta', newText: 'gamma' }] });
     assert.equal(await execute('read', { path: workspace.path + '/notes/report π.txt' }), 'alpha gamma');
     assert.equal((await provider.readArtifact(id, workspace.path + '/notes/report π.txt', 1024)).toString('utf8'), 'alpha gamma');
-    assert((await execute('ls', {})).split('\\n').includes('notes/'));
-    assert.equal(await execute('ls', { path: 'notes' }), 'report π.txt');
-    assert.equal(await execute('find', { path: 'notes', pattern: '*.txt' }), 'report π.txt');
+    assert.equal((await execute('bash', { command: 'find notes -type f' })).trim(), 'notes/report π.txt');
     assert.equal((await execute('bash', { command: 'pwd' })).trim(), workspace.path);
     await assert.rejects(access(resolve(workspace.path)), { code: 'ENOENT' });
     for (const forward of [false, true]) {
@@ -138,6 +147,9 @@ if (process.env.WORKSPACE_CONTAINER) {
   } finally {
     await database.end();
   }
+  const { transaction } = await import('./src/server/transaction.ts');
+  const { pool } = await import('./src/server/db.ts');
+  assert.equal(await transaction(async (client) => (await client.query('SELECT value FROM windows_check')).rows[0].value, pool, AbortSignal.timeout(30_000)), 42);
   await import('./desktop/main/engine.mjs');
   const origin = 'http://127.0.0.1:' + port;
   const denied = await fetch(origin + '/api/configuration');
@@ -171,12 +183,126 @@ if (process.env.WORKSPACE_CONTAINER) {
   {
     const profile = join(installation, 'synthetic-profile');
     const runtime = await import('../runtime/windows.mjs');
-    let prepared;
+    const { openDatabase } = await import('../runtime/database.mjs');
+    const { availablePort, computerNames } = await import('../runtime/index.mjs');
+    const names = computerNames(profile);
+    const system = (name) => join(process.env.SYSTEMROOT, 'System32', name);
+    console.log('Checking that a WSL failure offers its repair and keeps the Windows error.');
+    const automatic = /AUTO_START/.test(await run(system('sc.exe'), ['qc', 'WslService']));
+    await run(system('sc.exe'), ['config', 'WslService', 'start=', 'disabled']);
+    await run(system('sc.exe'), ['stop', 'WslService']).catch(() => {});
     try {
+      await assert.rejects(
+        runtime.prepareWindowsRuntime(
+          { dataRoot: join(installation, 'synthetic-unavailable'), resourcesPath: engine },
+          () => {},
+        ),
+        (error) => {
+          console.log(error.message);
+          assert.equal(error.code, 'NOD_WSL_REQUIRED');
+          assert.equal(error.step, 'wsl');
+          assert.equal(error.wslCode, 'ERROR_SERVICE_DISABLED');
+          assert.equal(error.message.includes('\0'), false);
+          assert.match(error.message, /Wsl\//);
+          return true;
+        },
+      );
+    } finally {
+      await run(system('sc.exe'), [
+        'config',
+        'WslService',
+        'start=',
+        automatic ? 'auto' : 'demand',
+      ]);
+    }
+    await run(wsl, ['--status']);
+    receipt.wslFailure = true;
+    console.log('Checking that setup replaces a half-installed computer.');
+    const distribution = `nod-${createHash('sha256').update(resolve(profile).toLowerCase()).digest('hex').slice(0, 12)}`;
+    const elsewhere = join(installation, 'synthetic-other-drive');
+    const occupied = join(elsewhere, distribution);
+    const otherDistribution = `synthetic-${randomUUID()}`;
+    const otherRegistration = `HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss\\{${randomUUID()}}`;
+    await mkdir(occupied, { recursive: true });
+    await writeFile(join(occupied, 'ext4.vhdx'), 'synthetic existing computer');
+    const configPath = join(profile, 'desktop-runtime', 'state.json');
+    await mkdir(dirname(configPath), { recursive: true });
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        version: 1,
+        distribution,
+        password: randomBytes(32).toString('hex'),
+        initializing: true,
+      }),
+    );
+    let prepared;
+    let database;
+    const computerEnvironment = () => ({
+      ...environment,
+      ...prepared.environment,
+      NOD_DATA_ROOT: profile,
+      WORKSPACE_CONTAINER: names.workspace,
+      BROWSER_CONTAINER: names.browser,
+      DATABASE_URL: database.url,
+    });
+    try {
+      database = await openDatabase({ dataRoot: profile, resourcesPath: engine });
+      assert.equal(database.pendingMove, false);
+      assert.equal(
+        (
+          await run(
+            system('WindowsPowerShell/v1.0/powershell.exe'),
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              "$ErrorActionPreference = 'Stop'; $process = Get-Process -Id $env:NOD_DATABASE_PROCESS; $own = (Split-Path (Split-Path $process.Path)) + '\\'; $process.Modules.FileName | Where-Object { -not $_.StartsWith($own, 'OrdinalIgnoreCase') -and [IO.File]::GetAccessControl($_).GetOwner([Security.Principal.NTAccount]).Value -ne 'NT SERVICE\\TrustedInstaller' }",
+            ],
+            {
+              env: {
+                ...process.env,
+                NOD_DATABASE_PROCESS: (
+                  await readFile(join(profile, 'database/data/postmaster.pid'), 'utf8')
+                ).split(/\r?\n/)[0],
+              },
+            },
+          )
+        ).trim(),
+        '',
+        'PostgreSQL loaded files that come with neither Nod nor Windows.',
+      );
+      await run(
+        system('WindowsPowerShell/v1.0/powershell.exe'),
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `$ErrorActionPreference = 'Stop'; $key = '${otherRegistration}'; New-Item -Path $key -Force | Out-Null; Set-ItemProperty -Path $key -Name DistributionName -Value '${otherDistribution}'; Set-ItemProperty -Path $key -Name BasePath -Value $env:NOD_OCCUPIED_LOCATION; Set-ItemProperty -Path $key -Name State -Value 1 -Type DWord; Set-ItemProperty -Path $key -Name Version -Value 2 -Type DWord; Set-ItemProperty -Path $key -Name DefaultUid -Value 0 -Type DWord; Set-ItemProperty -Path $key -Name Flags -Value 15 -Type DWord`,
+        ],
+        { env: { ...process.env, NOD_OCCUPIED_LOCATION: occupied } },
+      );
+      await run(
+        system('WindowsPowerShell/v1.0/powershell.exe'),
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `$ErrorActionPreference = 'Stop'; $key = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss\\{${randomUUID()}}'; New-Item -Path $key -Force | Out-Null; Set-ItemProperty -Path $key -Name DistributionName -Value '${distribution}'; Set-ItemProperty -Path $key -Name BasePath -Value $env:NOD_HALF_INSTALLED; Set-ItemProperty -Path $key -Name State -Value 3 -Type DWord; Set-ItemProperty -Path $key -Name Version -Value 2 -Type DWord; Set-ItemProperty -Path $key -Name DefaultUid -Value 0 -Type DWord; Set-ItemProperty -Path $key -Name Flags -Value 15 -Type DWord`,
+        ],
+        { env: { ...process.env, NOD_HALF_INSTALLED: join(profile, 'desktop-runtime', 'wsl') } },
+      );
+      assert.match(
+        await run(wsl, ['--list', '--verbose', '--all'], {
+          env: { ...process.env, WSL_UTF8: '1' },
+        }),
+        new RegExp(`${distribution}\\s+Installing`),
+      );
       prepared = await runtime.prepareWindowsRuntime(
         {
           dataRoot: profile,
           resourcesPath: engine,
+          computerDirectory: elsewhere,
           onStatus: (value) => value.phase === 'downloading' || console.log(value.message),
           resolveDownloadUrl: async () =>
             'https://runtime.example.invalid/nod-Runtime-win32-x64.tar.gz',
@@ -189,6 +315,29 @@ if (process.env.WORKSPACE_CONTAINER) {
       );
       await assert.rejects(stat(archive), { code: 'ENOENT' });
       await assert.rejects(stat(join(profile, 'desktop-runtime/guest.tar.gz')), { code: 'ENOENT' });
+      assert.match(
+        await run(wsl, ['--list', '--verbose', '--all'], {
+          env: { ...process.env, WSL_UTF8: '1' },
+        }),
+        new RegExp(`${distribution}\\s+Running`),
+      );
+      receipt.halfInstalled = true;
+      const saved = JSON.parse(await readFile(join(profile, 'desktop-runtime/state.json'), 'utf8'));
+      assert.equal(dirname(saved.computerPath), elsewhere);
+      assert.ok((await stat(join(saved.computerPath, 'ext4.vhdx'))).size);
+      assert.equal(
+        await readFile(join(occupied, 'ext4.vhdx'), 'utf8'),
+        'synthetic existing computer',
+      );
+      assert.match(
+        await run(wsl, ['--list', '--quiet', '--all'], {
+          env: { ...process.env, WSL_UTF8: '1' },
+        }),
+        new RegExp(otherDistribution),
+      );
+      receipt.occupiedLocation = true;
+      await assert.rejects(stat(join(profile, 'desktop-runtime/wsl')), { code: 'ENOENT' });
+      receipt.chosenFolder = true;
       await run(
         join(engine, 'windows-runtime/bin/docker.exe'),
         [
@@ -197,17 +346,17 @@ if (process.env.WORKSPACE_CONTAINER) {
           'node',
           '--workdir',
           '/workspace/synthetic-windows-check',
-          prepared.env.WORKSPACE_CONTAINER,
+          names.workspace,
           'bash',
           '-c',
           'test ! -e /var/run/docker.sock && test ! -e /mnt/c && test ! -e /app/.env',
         ],
-        { env: { ...environment, ...prepared.env }, timeout: 120_000 },
+        { env: computerEnvironment(), timeout: 120_000 },
       );
       assert.match(
         await run(application, [smoke], {
           cwd: engine,
-          env: { ...environment, ...prepared.env },
+          env: computerEnvironment(),
           timeout: 300_000,
         }),
         /Windows application and browser verified\./,
@@ -217,8 +366,23 @@ if (process.env.WORKSPACE_CONTAINER) {
       receipt.browser = true;
       receipt.workspaceFiles = true;
       console.log('Windows application, browser and workspace verified.');
-      console.log('Checking a relaunch without admin rights after the PC went off.');
-      await run(wsl, ['--terminate', prepared.env.NOD_WSL_DISTRIBUTION]);
+      console.log(
+        'Checking a relaunch without admin rights after the PC went off and WSL lost the computer.',
+      );
+      await run(wsl, ['--terminate', prepared.environment.NOD_WSL_DISTRIBUTION]);
+      await run(wsl, ['--shutdown']);
+      const disk = join(saved.computerPath, 'ext4.vhdx');
+      const kept = join(elsewhere, 'synthetic-kept-ext4.vhdx');
+      await copyFile(disk, kept);
+      await run(wsl, ['--unregister', distribution]);
+      assert.doesNotMatch(
+        await run(wsl, ['--list', '--quiet', '--all'], {
+          env: { ...process.env, WSL_UTF8: '1' },
+        }),
+        new RegExp(distribution),
+      );
+      await mkdir(saved.computerPath, { recursive: true });
+      await rename(kept, disk);
       await run(join(process.env.SYSTEMROOT, 'System32/WindowsPowerShell/v1.0/powershell.exe'), [
         '-NoProfile',
         '-NonInteractive',
@@ -229,6 +393,8 @@ if (process.env.WORKSPACE_CONTAINER) {
         '-ProcessId',
         String(process.pid),
       ]);
+      await database.close();
+      database = await openDatabase({ dataRoot: profile, resourcesPath: engine });
       prepared = await runtime.prepareWindowsRuntime(
         {
           dataRoot: profile,
@@ -240,13 +406,141 @@ if (process.env.WORKSPACE_CONTAINER) {
       assert.match(
         await run(application, [smoke], {
           cwd: engine,
-          env: { ...environment, ...prepared.env, NOD_WINDOWS_REOPEN: '1' },
+          env: { ...computerEnvironment(), NOD_WINDOWS_REOPEN: '1' },
           timeout: 300_000,
         }),
         /Windows application and browser verified\./,
       );
       receipt.reopened = true;
+      receipt.reattached = true;
+      console.log('Checking that data from an earlier version moves out of the private computer.');
+      const docker = (args, env = {}) =>
+        run(join(engine, 'windows-runtime/bin/docker.exe'), args, {
+          env: { ...computerEnvironment(), ...env },
+          timeout: 300_000,
+        });
+      const upgrade = async () => {
+        await database.close();
+        await rm(join(profile, 'database'), { recursive: true, force: true });
+        database = await openDatabase({ dataRoot: profile, resourcesPath: engine });
+        assert.equal(database.pendingMove, true);
+        let moved = 0;
+        prepared = await runtime.prepareWindowsRuntime(
+          {
+            dataRoot: profile,
+            resourcesPath: engine,
+            database,
+            onMoved: () => moved++,
+            onStatus: (value) => console.log(value.message),
+          },
+          () => {},
+        );
+        assert.equal(moved, 1);
+        assert.equal(database.pendingMove, false);
+        assert.doesNotMatch(
+          await docker(['ps', '--all', '--format', '{{.Names}}']),
+          new RegExp(names.postgres),
+        );
+      };
+      await upgrade();
+      const identity = distribution.slice(4);
+      const { images } = JSON.parse(
+        await readFile(join(engine, 'windows-runtime/manifest.json'), 'utf8'),
+      );
+      const legacyPassword = JSON.parse(
+        await readFile(join(profile, 'desktop-runtime/state.json'), 'utf8'),
+      ).password;
+      const legacyPort = await availablePort();
+      await docker(
+        [
+          'run',
+          '--detach',
+          '--name',
+          names.postgres,
+          '--network',
+          `nod-control-${identity}`,
+          '--publish',
+          `127.0.0.1:${legacyPort}:5432`,
+          '--env',
+          'POSTGRES_USER=nod',
+          '--env',
+          'POSTGRES_DB=nod',
+          '--env',
+          'POSTGRES_PASSWORD',
+          '--volume',
+          `nod-postgres-${identity}:/var/lib/postgresql/data`,
+          images.find(({ name }) => name === 'postgres').id,
+        ],
+        { POSTGRES_PASSWORD: legacyPassword },
+      );
+      const legacyUrl = `postgresql://nod:${legacyPassword}@127.0.0.1:${legacyPort}/nod`;
+      const { default: pg } = await import('pg');
+      for (let attempt = 1; ; attempt++) {
+        const client = new pg.Client({
+          connectionString: legacyUrl,
+          connectionTimeoutMillis: 5000,
+        });
+        try {
+          await client.connect();
+          await client.end();
+          break;
+        } catch (error) {
+          await client.end().catch(() => {});
+          if (attempt === 60) throw error;
+          await delay(1000);
+        }
+      }
+      assert.match(
+        await run(application, [smoke], {
+          cwd: engine,
+          env: { ...computerEnvironment(), DATABASE_URL: legacyUrl },
+          timeout: 300_000,
+        }),
+        /Windows application and browser verified\./,
+      );
+      const fingerprint = `SELECT
+        (SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema'))::int AS tables,
+        (SELECT md5(string_agg(body, ',' ORDER BY id)) FROM synthetic_bulk) AS bulk,
+        (SELECT value FROM windows_check) AS marker`;
+      const legacy = new pg.Client({ connectionString: legacyUrl });
+      await legacy.connect();
+      await legacy.query(
+        'CREATE TABLE synthetic_bulk (id bigserial PRIMARY KEY, body text NOT NULL, at timestamptz NOT NULL DEFAULT now())',
+      );
+      await legacy.query(
+        "INSERT INTO synthetic_bulk (body) SELECT repeat(md5(g::text), 4) || ' π' FROM generate_series(1, 200000) g",
+      );
+      const before = (await legacy.query(fingerprint)).rows[0];
+      await legacy.end();
+      assert.ok(before.tables > 10);
+      await docker(['rm', '--force', names.postgres]);
+      await upgrade();
+      const host = new pg.Client({ connectionString: database.url });
+      await host.connect();
+      assert.deepEqual((await host.query(fingerprint)).rows[0], before);
+      await host.end();
+      assert.match(
+        await run(application, [smoke], {
+          cwd: engine,
+          env: { ...computerEnvironment(), NOD_WINDOWS_REOPEN: '1' },
+          timeout: 300_000,
+        }),
+        /Windows application and browser verified\./,
+      );
+      await database.close();
+      database = await openDatabase({ dataRoot: profile, resourcesPath: engine });
+      assert.equal(database.pendingMove, false);
+      receipt.upgraded = true;
     } finally {
+      await run(system('WindowsPowerShell/v1.0/powershell.exe'), [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Remove-Item -LiteralPath '${otherRegistration}' -Recurse -Force -ErrorAction SilentlyContinue`,
+      ]);
+      await database
+        ?.close()
+        .catch((error) => console.log(`The test database did not stop: ${error.message}`));
       console.log('Stopping the test computer.');
       await runtime.stopWindowsRuntime({ dataRoot: profile });
       const saved = await readFile(join(profile, 'desktop-runtime/state.json'), 'utf8')
@@ -254,8 +548,24 @@ if (process.env.WORKSPACE_CONTAINER) {
         .catch(() => null);
       if (saved?.distribution && /^nod-[a-f0-9]{12}$/.test(saved.distribution))
         await run(wsl, ['--unregister', saved.distribution]);
+      else await run(wsl, ['--unregister', distribution]).catch(() => {});
     }
   }
+  const leftover = await run(
+    join(process.env.SYSTEMROOT, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      "Get-CimInstance Win32_Process -Filter \"Name='postgres.exe'\" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($env:NOD_INSTALLATION + '\\', 'OrdinalIgnoreCase') } | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)\" }",
+    ],
+    { env: { ...process.env, NOD_INSTALLATION: installation } },
+  );
+  assert.equal(
+    leftover.trim(),
+    '',
+    `PostgreSQL is still running from the installation:\n${leftover}`,
+  );
   console.log('Checking that an update installs its runtime file.');
   await run(join(output, 'nod-Setup-x64.exe'), ['/S', `/D=${installation}`], { timeout: 600_000 });
   const { guest } = JSON.parse(
@@ -266,7 +576,9 @@ if (process.env.WORKSPACE_CONTAINER) {
   console.log(JSON.stringify(receipt));
 } finally {
   console.log('Removing the test installation.');
-  await rm(installation, { recursive: true, force: true });
+  await rm(installation, { recursive: true, force: true }).catch((error) =>
+    console.log(`The test installation was not removed: ${error.message}`),
+  );
   await rm(foreign, { recursive: true, force: true });
   await rm(alone, { recursive: true, force: true });
 }

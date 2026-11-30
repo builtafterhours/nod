@@ -34,6 +34,7 @@ export class VaultUseError extends Error {
     message: string,
     readonly statusCode: number,
     readonly notEntered = false,
+    readonly detail?: string,
   ) {
     super(message);
   }
@@ -77,6 +78,7 @@ export async function createVaultUses(
     created_at timestamptz NOT NULL DEFAULT now()
   );
   ALTER TABLE vault_uses ADD COLUMN IF NOT EXISTS root_turn_id uuid;
+  ALTER TABLE vault_uses ADD COLUMN IF NOT EXISTS turn_id uuid;
   CREATE INDEX IF NOT EXISTS vault_uses_owner ON vault_uses(owner_id,created_at DESC);`);
   await pool.query(
     'CREATE INDEX IF NOT EXISTS vault_uses_root ON vault_uses(owner_id,root_turn_id,origin,kind,item_id)',
@@ -117,20 +119,25 @@ export async function createVaultUses(
         );
       if (signal.aborted) throw stoppedBeforeEntry();
       const id = use.id ?? randomUUID();
-      const uncertain = (cause?: unknown) =>
-        new VaultUseError(
+      const uncertain = (cause?: unknown) => {
+        const detail =
+          cause instanceof BrowserActionError ? browserErrorMessage(cause.code) : undefined;
+        return new VaultUseError(
           [
             'The private operation did not finish. It may have reached the website. Check its result before another attempt.',
-            cause instanceof BrowserActionError ? browserErrorMessage(cause.code) : undefined,
+            detail,
           ]
             .filter(Boolean)
             .join(' '),
           502,
+          false,
+          detail,
         );
+      };
       const report = (stage: 'claim' | 'entry' | 'completion', error: unknown) =>
         logFailure('vault_private_operation_interrupted', uncertain(), {
           stage,
-          kind: ['identifier', 'password', 'otp', 'method', 'card', 'payment'].includes(use.kind)
+          kind: ['identifier', 'password', 'otp', 'card', 'payment'].includes(use.kind)
             ? use.kind
             : 'other',
           cause: failureCause(error),
@@ -145,9 +152,17 @@ export async function createVaultUses(
         if (prepared === false) return false;
         claimStarted = true;
         const claimed = await client.query(
-          `INSERT INTO vault_uses(id,owner_id,root_turn_id,origin,kind,item_id,status)
-         VALUES($1,$2,$3,$4,$5,$6,'running') ON CONFLICT DO NOTHING RETURNING id`,
-          [id, use.ownerId, use.rootTurnId ?? null, use.origin, use.kind, use.itemId ?? null],
+          `INSERT INTO vault_uses(id,owner_id,root_turn_id,turn_id,origin,kind,item_id,status)
+         VALUES($1,$2,$3,$4,$5,$6,$7,'running') ON CONFLICT DO NOTHING RETURNING id`,
+          [
+            id,
+            use.ownerId,
+            use.rootTurnId ?? null,
+            use.turnId,
+            use.origin,
+            use.kind,
+            use.itemId ?? null,
+          ],
         );
         if (!claimed.rowCount)
           throw new VaultUseError(

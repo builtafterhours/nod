@@ -21,7 +21,7 @@ See [Task sessions](/how-it-works/task-sessions/) for the architecture diagram, 
 
 ## One process and a few containers
 
-One Node process serves the React client and runs the Fastify API, the agent runtime, the thread-drain worker and the schedulers. Docker containers run PostgreSQL, the workspace and the browser. While you pick a login from 1Password, a separate helper process talks to the 1Password app, so the server never loads 1Password's code.
+One Node process serves the React client and runs the Fastify API, the agent runtime, the thread-drain worker and the schedulers. It stores its records in PostgreSQL. Docker containers run the workspace and the browser. The desktop app runs PostgreSQL next to the server and the containers inside its private computer, so chat never waits for the containers; a server you host runs PostgreSQL as a container too.
 
 ```mermaid
 flowchart TD
@@ -44,7 +44,7 @@ The web client reads saved chat state after a server update. A new update during
 <CardGrid>
   <Card title="One thread per owner" icon="comment">
     One conversation shared by web, Telegram, WhatsApp and Slack. Its ID keys the workspace and chat
-    session. Background sessions have their own browsers and saved Pi transcripts.
+    session. Background sessions have their own browser tabs and saved Pi transcripts.
   </Card>
   <Card title="Everything is a turn" icon="list-format">
     Messages, schedule fires, event wakes and resumes each run as a turn. Turns are never retried.

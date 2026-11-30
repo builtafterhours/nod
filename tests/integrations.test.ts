@@ -26,7 +26,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test, { type TestContext } from 'node:test';
+import test, { after, type TestContext } from 'node:test';
 import type { Connection as AppConnection } from '../src/shared/contracts.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -198,7 +198,7 @@ test('app folders reject escaped paths, incomplete contracts, and unsupported se
       (value) => {
         value.mcpServers.linear = { type: 'stdio', command: 'node' };
       },
-      /streamable-http/,
+      /selected server must use streamable-http/,
     ],
     [
       'server',
@@ -206,7 +206,7 @@ test('app folders reject escaped paths, incomplete contracts, and unsupported se
       (value) => {
         value.connection.server = 'missing';
       },
-      /selected server/,
+      /mcp\.json has no server named missing\./,
     ],
     [
       'placeholder',
@@ -301,6 +301,14 @@ test('app scaffolding refuses replacement and requires contributors to complete 
     JSON.stringify(bundledApps.get('linear')!.contract),
   );
   await checkAppContract(loadAppCatalog(directory).get('synthetic-app')!);
+  app.connection.scopes = Array.from(
+    { length: 11 },
+    (_, index) => `https://www.googleapis.com/auth/synthetic${index}.readonly`,
+  );
+  await writeFile(appPath, JSON.stringify(app));
+  assert.throws(() => loadAppCatalog(directory), {
+    message: /^App synthetic-app: invalid app\.json: [\s\S]*500 characters/,
+  });
 });
 
 const communityAccessCases: Array<{
@@ -502,8 +510,37 @@ test('app access paths reject inconsistent API reads and more than 16 CLI fields
     '/x:y/../../z',
     'http://evil.synthetic-nod.dev/x',
     '//evil.synthetic-nod.dev/x',
+    '..%2fx',
+    '%2e%2e%2fx',
+    'a/%2e%2e%2f%2e%2e%2fx',
+    'a%2F..%2F..%2Fx',
+    '%252e%252e/x',
+    '%252e%252e%252fx',
+    '%25%32%65%25%32%65/x',
+    '%25252e%25252e/x',
+    '..%5cx',
+    '%5c..%5cx',
+    'a%255c..%255cx',
+    '../v1%2Fx',
+    '%2e%2e/v1%2fx',
+    'a/%2e%2e/x',
+    'a/.%2e/x',
+    '..;/x',
+    '..%3f/x',
+    '..%23/x',
   ])
     assert.throws(() => appRequestUrl(path.endpoint, escape), /saved API address/);
+  for (const encoded of [
+    'projects/my-group%2Fmy-project/issues',
+    '@scope%2fname',
+    'items/50%25off',
+    'search;v=1',
+  ])
+    assert.equal(
+      appRequestUrl(path.endpoint, encoded),
+      `https://api.synthetic-nod.dev/v1/${encoded}`,
+    );
+  assert.throws(() => appRequestUrl(path.endpoint, 'files/100%'), /invalid % escape/);
 });
 
 test(
@@ -791,7 +828,7 @@ test(
 );
 
 test(
-  'API apps use standard OAuth with PKCE, registration or an owner client ID, refresh and issuer checks',
+  'API apps use standard OAuth with PKCE, registration or an owner client ID, refresh, refresh failures and issuer checks',
   { skip: !process.env.TEST_DATABASE_URL },
   async (t) => {
     for (const registered of [false, true])
@@ -841,6 +878,7 @@ test(
         let reads = 0;
         let token = 'synthetic-oauth-access-token';
         let codeChallenge = '';
+        let failure: ((signal: AbortSignal) => Response | Promise<Response>) | undefined;
         const oauth = createDiscoveredOAuth(
           async (input, init) => {
             const request = new Request(input, init);
@@ -864,6 +902,8 @@ test(
               body.get('client_id'),
               registered ? 'synthetic-owner-client' : 'synthetic-dynamic-client',
             );
+            if (failure && body.get('grant_type') === 'refresh_token')
+              return failure(request.signal);
             if (body.get('grant_type') === 'authorization_code') {
               assert.equal(body.get('code'), 'synthetic-authorization-code');
               assert.equal(
@@ -972,6 +1012,108 @@ test(
         assert(!JSON.stringify(result).includes(token));
         assert.equal(exchanges, 2);
         assert.equal(reads, 2);
+        const connectionId = saved.connectionId;
+        const expire = async () => {
+          const current = await grantVault.read(connectionId);
+          const value = JSON.parse(current.value);
+          value.expiresAt = Date.now() - 120_000;
+          await grantVault.replace(connectionId, current.version, JSON.stringify(value));
+        };
+        const read = (signal?: AbortSignal) =>
+          discovered.execute(
+            'CONNECTED_HTTP',
+            { connectionId: connectionId, pathId: access.id, method: 'GET', path: 'account' },
+            undefined,
+            signal,
+          );
+        const status = async () =>
+          (await discovered.list()).find((app) => app.connectionId === connectionId)?.status;
+        for (const [fail, reason] of [
+          [
+            () => {
+              throw new TypeError('fetch failed', {
+                cause: Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }),
+              });
+            },
+            /fetch failed/,
+          ],
+          [() => new Response('down', { status: 503 }), /server_error: HTTP 503/],
+          [
+            () => Response.json({ error: 'temporarily_unavailable' }, { status: 503 }),
+            /temporarily_unavailable/,
+          ],
+          [
+            () => Response.json({ error: 'too_many_requests' }, { status: 429 }),
+            /too_many_requests/,
+          ],
+        ] as const) {
+          failure = fail;
+          await expire();
+          await assert.rejects(read(), (cause: Error) => {
+            assert.match(cause.message, /^Refreshing the sign-in failed, so nothing ran: /);
+            assert.match(cause.message, reason);
+            assert(!cause.message.includes('synthetic-oauth-refresh-token'));
+            return true;
+          });
+          assert.equal(await status(), 'connected');
+        }
+        let entered!: () => void;
+        let release!: () => void;
+        const reached = new Promise<void>((resolve) => {
+          entered = resolve;
+        });
+        const released = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        failure = async (signal) => {
+          entered();
+          await Promise.race([
+            released,
+            new Promise((_resolve, reject) =>
+              signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+            ),
+          ]);
+          failure = undefined;
+          token = 'synthetic-rotated-oauth-access-token';
+          return Response.json({
+            access_token: token,
+            refresh_token: 'synthetic-rotated-oauth-refresh-token',
+            token_type: 'Bearer',
+            expires_in: 3600,
+          });
+        };
+        await expire();
+        const stop = new AbortController();
+        const abandoned = read(stop.signal);
+        await reached;
+        stop.abort(new Error('synthetic_stop'));
+        await assert.rejects(abandoned, /synthetic_stop/);
+        release();
+        const rotated = async () =>
+          JSON.parse((await grantVault.read(connectionId)).value).tokens.refresh_token;
+        for (
+          let attempt = 0;
+          attempt < 100 && (await rotated()) !== 'synthetic-rotated-oauth-refresh-token';
+          attempt++
+        )
+          await delay(20);
+        assert.equal(await rotated(), 'synthetic-rotated-oauth-refresh-token');
+        const afterStop = reads;
+        await read();
+        assert.equal(reads, afterStop + 1);
+        assert.equal(await status(), 'connected');
+        failure = () =>
+          Response.json(
+            { error: 'invalid_grant', error_description: 'Refresh token revoked' },
+            { status: 400 },
+          );
+        await expire();
+        await assert.rejects(
+          read(),
+          /invalid_grant: Refresh token revoked\)\. Connect this account again\./,
+        );
+        assert.equal(await status(), 'disconnected');
+        failure = undefined;
         const reconnect = await discovered.reconnect(fixture.slug, saved.connectionId);
         const id = new URL(reconnect.url, 'http://localhost').searchParams.get('connect');
         const retry = await server.inject({
@@ -1047,6 +1189,15 @@ test('published app schemas reject unsupported definitions with the runtime vali
     },
     (value: any) => {
       value.displayName = ' Leading space';
+    },
+    (value: any) => {
+      value.displayName = 'Fixture\nApp';
+    },
+    (value: any) => {
+      value.displayName = 'Fixture\u202eApp';
+    },
+    (value: any) => {
+      value.displayName = 'Fixture\u2028App';
     },
     (value: any) => {
       value.requirements = ['   '];
@@ -1388,6 +1539,87 @@ test('remote MCP calls ask the server for progress so long calls can keep report
   });
 });
 
+test('remote MCP results keep structuredContent the text only summarizes', async (t) => {
+  const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+  const { StreamableHTTPServerTransport } =
+    await import('@modelcontextprotocol/sdk/server/streamableHttp.js');
+  const job = { status: 'succeeded', files: [{ id: 'asset-1', url: 'https://example.test/a' }] };
+  const image = Buffer.from('synthetic-png').toString('base64');
+  const prose = [
+    'Successfully retrieved 2 events from calendar "synthetic@example.test":',
+    '- "Synthetic standup" (Starts: 2026-01-05T09:00:00Z, Ends: 2026-01-05T09:15:00Z)',
+    '  Description: "Daily sync for the fixture team."',
+    '  ID: evt-1 | Link: https://example.test/event/evt-1',
+    '- "Fixture review" (Starts: 2026-01-05T14:00:00Z, Ends: 2026-01-05T15:00:00Z)',
+    '  Description: "Review the synthetic plan."',
+    '  ID: evt-2 | Link: https://example.test/event/evt-2',
+  ].join('\n');
+  const server = createServer(async (request, response) => {
+    const mcp = new McpServer({ name: 'synthetic-files', version: '1' });
+    mcp.registerTool('summary', { description: 'Summary' }, async () => ({
+      content: [{ type: 'text', text: 'Job succeeded with 1 file.' }],
+      structuredContent: job,
+    }));
+    mcp.registerTool('same', { description: 'Same' }, async () => ({
+      content: [{ type: 'text', text: JSON.stringify(job, null, 2) }],
+      structuredContent: job,
+    }));
+    mcp.registerTool('image', { description: 'Image' }, async () => ({
+      content: [
+        { type: 'image', data: image, mimeType: 'image/png' },
+        { type: 'text', text: 'ok' },
+      ],
+      structuredContent: { url: 'https://example.test/a.png' },
+    }));
+    mcp.registerTool('plain', { description: 'Plain' }, async () => ({
+      content: [
+        { type: 'text', text: 'first' },
+        { type: 'text', text: 'second' },
+      ],
+    }));
+    mcp.registerTool('wrapped', { description: 'Wrapped' }, async () => ({
+      content: [{ type: 'text', text: prose }],
+      structuredContent: { result: prose },
+    }));
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    response.on('close', () => void transport.close());
+    await mcp.connect(transport);
+    await transport.handleRequest(request, response);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const transport = createDiscoveredTransport(ownerFetch(origin), async (value) => value);
+  assert.deepEqual(await transport.callTool(`${origin}/mcp`, {}, 'summary', {}), {
+    content: [
+      { type: 'text', text: 'Job succeeded with 1 file.' },
+      { type: 'text', text: JSON.stringify(job) },
+    ],
+  });
+  assert.deepEqual(await transport.callTool(`${origin}/mcp`, {}, 'same', {}), {
+    content: [{ type: 'text', text: JSON.stringify(job) }],
+  });
+  assert.deepEqual(await transport.callTool(`${origin}/mcp`, {}, 'image', {}), {
+    content: [
+      { name: 'image-1.png', mimeType: 'image/png', bytes: Buffer.from('synthetic-png') },
+      { type: 'text', text: 'ok' },
+      { type: 'text', text: JSON.stringify({ url: 'https://example.test/a.png' }) },
+    ],
+  });
+  assert.deepEqual(await transport.callTool(`${origin}/mcp`, {}, 'plain', {}), {
+    content: [
+      { type: 'text', text: 'first' },
+      { type: 'text', text: 'second' },
+    ],
+  });
+  const wrapped = await transport.callTool(`${origin}/mcp`, {}, 'wrapped', {});
+  assert.deepEqual(wrapped, { content: [{ type: 'text', text: prose }] });
+  assert.ok(JSON.stringify(wrapped).length <= JSON.stringify(prose).length + 64);
+});
+
 test('remote MCP falls back to HTTP+SSE only when the server refuses Streamable HTTP', async (t) => {
   const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
   const { SSEServerTransport } = await import('@modelcontextprotocol/sdk/server/sse.js');
@@ -1482,6 +1714,96 @@ test('remote MCP falls back to HTTP+SSE only when the server refuses Streamable 
   await transport.listTools(endpoint, legacy);
   assert.deepEqual(streams, ['legacy', 'legacy', 'legacy']);
 });
+
+test(
+  'a stopped remote MCP call ends alone and leaves other calls on the shared connection running',
+  { timeout: 10_000 },
+  async (t) => {
+    const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    const { StreamableHTTPServerTransport } =
+      await import('@modelcontextprotocol/sdk/server/streamableHttp.js');
+    const { isInitializeRequest } = await import('@modelcontextprotocol/sdk/types.js');
+    const sessions = new Map<string, InstanceType<typeof StreamableHTTPServerTransport>>();
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => (finish = resolve));
+    let started!: () => void;
+    const silentStarted = new Promise<void>((resolve) => (started = resolve));
+    const open = new Set<object>();
+    const server = createServer(async (request, response) => {
+      if (request.method === 'POST') {
+        open.add(response);
+        response.on('close', () => open.delete(response));
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk as Buffer);
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : undefined;
+      if (body?.method === 'tools/call' && body.params?.name === 'server-error') {
+        response.writeHead(200, { 'content-type': 'application/json' }).end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            error: { code: -32000, message: 'Synthetic server error.' },
+          }),
+        );
+        return;
+      }
+      const existing = sessions.get(String(request.headers['mcp-session-id']));
+      if (existing) {
+        await existing.handleRequest(request, response, body);
+        return;
+      }
+      if (!isInitializeRequest(body)) {
+        response.writeHead(404).end();
+        return;
+      }
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => randomUUID(),
+        onsessioninitialized: (id) => void sessions.set(id, transport),
+      });
+      const mcp = new McpServer({ name: 'synthetic-shared', version: '1' });
+      mcp.registerTool('long-report', { description: 'Long' }, async () => {
+        await finished;
+        return { content: [{ type: 'text', text: 'synthetic long report' }] };
+      });
+      mcp.registerTool('silent', { description: 'Silent' }, async (extra) => {
+        started();
+        await new Promise((resolve) => extra.signal.addEventListener('abort', resolve));
+        return { content: [] };
+      });
+      await mcp.connect(transport);
+      await transport.handleRequest(request, response, body);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const endpoint = `${origin}/mcp`;
+    const transport = createDiscoveredTransport(ownerFetch(origin), async (value) => value);
+    const headers = { authorization: 'Bearer synthetic-shared-token' };
+    const long = transport.callTool(endpoint, headers, 'long-report', {});
+    long.catch(() => {});
+    const stop = new AbortController();
+    const silent = transport.callTool(endpoint, headers, 'silent', {}, stop.signal);
+    await silentStarted;
+    await assert.rejects(
+      transport.callTool(endpoint, headers, 'server-error', {}),
+      /Synthetic server error\./,
+    );
+    stop.abort(new Error('Synthetic stop.'));
+    await assert.rejects(silent, /Synthetic stop\./);
+    finish();
+    assert.deepEqual(await long, {
+      content: [{ type: 'text', text: 'synthetic long report' }],
+    });
+    for (let wait = 0; open.size && wait < 100; wait++) await delay(10);
+    assert.equal(open.size, 0);
+    assert.deepEqual(await transport.callTool(endpoint, headers, 'long-report', {}), {
+      content: [{ type: 'text', text: 'synthetic long report' }],
+    });
+  },
+);
 
 test(
   'installation identity checkpoints prevent replacement after file loss and recover interrupted first initialization',
@@ -1809,7 +2131,10 @@ test(
             mode = 'body';
             const owner = new AbortController();
             const started = arrival();
-            const pending = execute({ timeout: 1000, signal: owner.signal });
+            const pending = execute({
+              timeout: stopped === 'abort' ? 1000 : 300,
+              signal: owner.signal,
+            });
             const headers = pending.asResponse();
             headers.catch(() => {});
             try {
@@ -1845,7 +2170,10 @@ test(
         mode = 'headers';
         const owner = new AbortController();
         const started = arrival();
-        const pending = execute({ timeout: 1000, signal: owner.signal });
+        const pending = execute({
+          timeout: stopped === 'abort' ? 1000 : 300,
+          signal: owner.signal,
+        });
         const rawFailure = pending.asResponse().then(
           () => assert.fail('The response headers were not held.'),
           (error: unknown) => error,
@@ -1885,7 +2213,7 @@ test(
           mode = outcome;
           const owner = new AbortController();
           const started = arrival();
-          const pending = execute({ timeout: 1000, signal: owner.signal });
+          const pending = execute({ timeout: 300, signal: owner.signal });
           const headers = pending.asResponse();
           headers.catch(() => {});
           try {
@@ -1901,7 +2229,7 @@ test(
               );
             else assert.equal((await pending.withResponse()).response, response);
             assert.equal(getEventListeners(owner.signal, 'abort').length, 0);
-            await delay(1100);
+            await delay(400);
             owner.abort();
             assert.equal(response.bodyUsed, false);
             assert.deepEqual((await response.json()).data, { messages: [] });
@@ -1947,13 +2275,9 @@ test(
         mode = 'success';
         const first = new AbortController();
         const second = new AbortController();
-        let initialLogs = 0;
-        let laterLogs = 0;
+        let logs = 0;
         const record = () => {
-          initialLogs++;
-        };
-        const later = () => {
-          laterLogs++;
+          logs++;
         };
         const client = sdk.withOptions({
           timeout: 5000,
@@ -1961,35 +2285,30 @@ test(
           logger: { debug: record, info: record, warn: record, error: record },
         });
         const body = { tool_slug: 'GMAIL_SEND_EMAIL', arguments: { value: 'before' } };
-        const options: Parameters<typeof sdk.request>[0] = {
-          method: 'post',
-          path: '/api/v3.1/tool_router/session/fixture-session/execute',
+        const options: NonNullable<Parameters<typeof sdk.post>[1]> = {
           body,
           signal: first.signal,
         };
-        const pending = client.request(options);
+        const pending = client.post(
+          '/api/v3.1/tool_router/session/fixture-session/execute',
+          options,
+        );
         options.signal = second.signal;
         body.arguments.value = 'after';
-        client.timeout = 1;
-        client.baseURL = 'https://changed.example.test';
-        client.logger = { debug: later, info: later, warn: later, error: later };
-        client.logLevel = 'error';
         await pending;
         assert.deepEqual(received.at(-1), {
           tool_slug: 'GMAIL_SEND_EMAIL',
           arguments: { value: 'before' },
         });
-        assert.ok(initialLogs > 0);
-        assert.equal(laterLogs, 0);
+        assert.ok(logs > 0);
         assert.equal(getEventListeners(first.signal, 'abort').length, 0);
         assert.equal(getEventListeners(second.signal, 'abort').length, 0);
       },
     );
-    await t.test('derived mutable timeout applies to the next request', async () => {
+    await t.test('a derived client timeout applies to its requests', async () => {
       mode = 'body';
       const owner = new AbortController();
-      const client = sdk.withOptions({ timeout: 10000 });
-      client.timeout = 1000;
+      const client = sdk.withOptions({ timeout: 300 });
       const started = arrival();
       const pending = client.toolRouter.session.execute(
         'fixture-session',
@@ -2494,7 +2813,10 @@ test('managed integration requests bind SDK calls to a private persisted install
   });
   failExecution = true;
   const before = calls.length;
-  await assert.rejects(session.execute('GMAIL_LIST_LABELS', {}, 'ca_fixture_proxy'));
+  await assert.rejects(
+    session.execute('GMAIL_LIST_LABELS', {}, 'ca_fixture_proxy'),
+    (error: unknown) => error instanceof APIError && error.status === 503,
+  );
   assert.equal(calls.length, before + 1);
   assert.equal(new Set(calls.map((call) => call.key)).size, 1);
   assert.deepEqual(
@@ -2506,10 +2828,7 @@ test('managed integration requests bind SDK calls to a private persisted install
   await proxy.client
     .getClient()
     .withOptions({
-      defaultHeaders: {
-        authorization: 'Bearer synthetic-disallowed',
-        'x-api-key': 'synthetic-disallowed',
-      },
+      defaultHeaders: { authorization: 'Bearer synthetic-disallowed' },
     })
     .get('/v2/api/v3.1/toolkits?type=native');
   await chmod(root, 0o755);
@@ -3118,6 +3437,94 @@ test('hosted connection attempts fail closed after expiry or invalid startup', a
   }
 });
 
+test(
+  'a sign-in that expires without returning records one timeout',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    for (const ending of [
+      'returns late',
+      'returns during expiry',
+      'cancelled late',
+      'returns late after a restart',
+      'cancelled late after a restart',
+      'connected',
+    ] as const)
+      await t.test(ending, async (t) => {
+        const expiries: Array<() => Promise<unknown>> = [];
+        const schedule = globalThis.setTimeout;
+        t.mock.method(globalThis, 'setTimeout', ((
+          callback: () => Promise<unknown>,
+          delay?: number,
+          ...rest: unknown[]
+        ) =>
+          delay === 601_000
+            ? (expiries.push(callback), { unref() {} })
+            : schedule(callback, delay, ...rest)) as unknown as typeof setTimeout);
+        const captured: import('../src/server/analytics.ts').AnalyticsEvent[] = [];
+        const changes = () =>
+          captured.flatMap((entry) =>
+            entry.event === 'connection_changed'
+              ? [[entry.properties.status, entry.properties.failure_reason]]
+              : [],
+          );
+        const f = await appsFixture(t, {}, { analytics: (event) => captured.push(event) });
+        let app: Pick<typeof f.app, 'inject'> = f.app;
+        const started = await f.app.inject({
+          method: 'POST',
+          url: '/api/apps/gmail/connect',
+          payload: { returnTo: 'window' },
+        });
+        assert.equal(started.statusCode, 200, started.body);
+        assert.equal(expiries.length, 1);
+        const callback = new URL(f.callbacks.at(-1)!);
+        callback.searchParams.set('account', [...f.accounts.keys()].at(-1)!);
+        const finish = () => app.inject({ url: callback.pathname + callback.search });
+        if (ending === 'connected') {
+          assert.equal(
+            new URL((await finish()).headers.location!).searchParams.get('connection'),
+            'connected',
+          );
+          await expiries[0]!();
+          assert.deepEqual(changes(), [
+            ['started', undefined],
+            ['connected', undefined],
+          ]);
+          return;
+        }
+        await f.pool.query("UPDATE app_connections SET callback_expires=now()-interval '1 second'");
+        const recording = expiries[0]!();
+        const expired = [
+          ['started', undefined],
+          ['failed', 'timeout'],
+        ];
+        if (ending !== 'returns during expiry') {
+          await recording;
+          assert.deepEqual(changes(), expired);
+        }
+        if (ending.endsWith('after a restart')) app = await f.restart();
+        if (ending.startsWith('cancelled late'))
+          assert.equal(
+            (
+              await app.inject({
+                method: 'POST',
+                url: '/api/apps/setup-cancel',
+                payload: {
+                  hash: createHash('sha256').update(new URL(started.json().url).href).digest('hex'),
+                },
+              })
+            ).statusCode,
+            200,
+          );
+        assert.equal(
+          new URL((await finish()).headers.location!).searchParams.get('connection'),
+          'expired',
+        );
+        await recording;
+        assert.deepEqual(changes(), expired);
+      });
+  },
+);
+
 test('connection bridges record the step where an expired attempt stopped', async (t) => {
   const brokerOrigin = 'https://proxy.example.test';
   const pair = `${brokerOrigin}/v2/connect/pair?ticket=synthetic-expiry`;
@@ -3147,8 +3554,8 @@ test('connection bridges record the step where an expired attempt stopped', asyn
     for (const [step, reached] of [
       ['open', 0],
       ['start', 1],
-      ['consent', 2],
-      ['callback', 3],
+      ['pair', 2],
+      ['consent', 3],
       [undefined, 4],
     ] as const) {
       const id = randomBytes(32).toString('base64url');
@@ -3665,10 +4072,15 @@ test('native connection waits for the owner and refuses a cancelled or expired s
       t.after(() => browser.close());
       const id = randomBytes(32).toString('base64url');
       let starts = 0;
-      const url = await browser.open(id, 'https://proxy.example.test', async () => {
-        starts++;
-        return 'https://proxy.example.test/v2/connect/pair?ticket=synthetic-consent';
-      });
+      const url = await browser.open(
+        id,
+        'https://proxy.example.test',
+        async () => {
+          starts++;
+          return 'https://proxy.example.test/v2/connect/pair?ticket=synthetic-consent';
+        },
+        '<img src=x>Synthetic',
+      );
       const html = await (await fetch(url)).text();
       const dom = new JSDOM(html, {
         url,
@@ -3691,6 +4103,11 @@ test('native connection waits for the owner and refuses a cancelled or expired s
       await delay(100);
       assert.equal(Number(starts), 0);
       assert.equal(browser.remote(url), undefined);
+      assert.equal(dom.window.document.querySelector('img'), null);
+      assert.equal(
+        dom.window.document.getElementById('heading')?.textContent,
+        'Connect <img src=x>Synthetic',
+      );
       const button = dom.window.document.getElementById('connect') as HTMLButtonElement;
       assert.ok(button && !button.disabled);
       if (outcome === 'cancel') browser.finish(id);
@@ -4300,6 +4717,7 @@ test(
       'authorize-failure',
       'wrong-email',
       'wrong-owner',
+      'inactive',
       'unknown-identity',
       'foreign-target',
       'superseded',
@@ -4496,7 +4914,7 @@ test(
             completedTokens.add(query.state);
             const account = remote.get(query.account_ref);
             assert.ok(account);
-            if (query.outcome === 'ok') account.active = true;
+            if (query.outcome === 'ok' && variant !== 'inactive') account.active = true;
             if (
               ['restart-during-callback', 'claim-during-start'].includes(variant) &&
               !holdingParse
@@ -4777,7 +5195,7 @@ test(
             ),
             false,
           );
-        if (['wrong-email', 'disconnected'].includes(variant))
+        if (['wrong-email', 'disconnected', 'inactive'].includes(variant))
           assert.equal(remote.has('new-account-1'), false);
         if (variant === 'wrong-owner') assert.equal(removed.includes('new-account-1'), false);
         assert.ok(removed.every((id) => !id.startsWith('old-')));
@@ -4820,10 +5238,8 @@ test(
       }),
     };
     const provider = fakeProvider(session);
-    const discoveredBrowserId = randomUUID();
-    const pendingBrowserId = randomUUID();
     const savedLoginIds = [randomUUID(), randomUUID()];
-    let browserEndpoint = 'https://example.test';
+    let loginOrigin = 'https://login.example.test';
     const iconOrigins: string[] = [];
     const integrations = await createIntegrations(pool, {
       ownerId: 'local-development',
@@ -4838,7 +5254,7 @@ test(
           ...savedLoginIds.map((id, index) => ({
             id,
             label: index ? 'Personal' : 'Work',
-            origin: 'https://login.example.test',
+            origin: index ? 'https://login.example.test' : loginOrigin,
           })),
           ...Array.from({ length: 25 }, (_, index) => ({
             id: randomUUID(),
@@ -4854,19 +5270,6 @@ test(
           updatedAt: '2026-01-01T00:00:00Z',
         }));
       },
-      browserConnections: async () =>
-        [
-          { id: discoveredBrowserId, state: undefined },
-          { id: pendingBrowserId, state: 'pending' as const },
-        ].map(({ id, state }) => ({
-          slug: 'browser-example-test',
-          name: 'example.test',
-          status: 'disconnected' as const,
-          connectionId: id,
-          triggersEnabled: false,
-          accessPaths: [{ id, kind: 'browser' as const, endpoint: browserEndpoint }],
-          ...(state ? { browserState: state } : {}),
-        })),
       wake: async (prompt, id) => {
         delivered.push(id);
         assert.equal(prompt.includes('provider-secret'), false);
@@ -4909,7 +5312,7 @@ test(
         browserPaths
           .filter((connection) => connection.accessPaths?.some((path) => path.kind === 'browser'))
           .map((connection) => connection.connectionId),
-        [discoveredBrowserId, pendingBrowserId, ...savedLoginIds],
+        savedLoginIds,
       );
       assert.deepEqual(
         browserPaths
@@ -4919,11 +5322,6 @@ test(
           connectionId: id,
           accessPaths: [{ id, kind: 'browser', endpoint: 'https://login.example.test' }],
         })),
-      );
-      assert.equal(
-        browserPaths.find((connection) => connection.connectionId === pendingBrowserId)
-          ?.browserAccess,
-        'browser_session',
       );
       assert.doesNotMatch(JSON.stringify(browserPaths), /synthetic-private|usernameHint|password/);
       const byName = await integrations.manageConnections(
@@ -4967,31 +5365,25 @@ test(
           for (const id of [foreign, randomUUID(), 'https%3A%2F%2Funowned.example'])
             assert.equal((await app.inject({ url: `/api/apps/${id}/icon` })).statusCode, 404);
           assert.deepEqual(iconOrigins, []);
-          browserEndpoint = 'https://example.test/private/account?token=private-query#private';
-          const result = await app.inject({ url: `/api/apps/${discoveredBrowserId}/icon` });
+          const result = await app.inject({ url: `/api/apps/${savedLoginIds[0]}/icon` });
           assert.equal(result.statusCode, 200);
           assert.equal(result.headers['content-type'], 'image/png');
           assert.equal(result.headers['cross-origin-resource-policy'], 'same-origin');
           assert.equal(result.headers['x-content-type-options'], 'nosniff');
-          assert.deepEqual(iconOrigins, ['https://example.test']);
-          assert.equal(
-            (await app.inject({ url: `/api/apps/${pendingBrowserId}/icon` })).statusCode,
-            200,
-          );
-          assert.deepEqual(iconOrigins, ['https://example.test']);
-          for (const endpoint of [
-            'https://private-user:private-password@example.test/account',
-            'http://127.0.0.1/account',
+          assert.deepEqual(iconOrigins, ['https://login.example.test']);
+          for (const origin of [
+            'https://private-user:private-password@login.example.test',
+            'http://127.0.0.1',
             'file:///private/account',
           ]) {
-            browserEndpoint = endpoint;
+            loginOrigin = origin;
             assert.equal(
-              (await app.inject({ url: `/api/apps/${discoveredBrowserId}/icon` })).statusCode,
+              (await app.inject({ url: `/api/apps/${savedLoginIds[0]}/icon` })).statusCode,
               404,
             );
           }
-          assert.deepEqual(iconOrigins, ['https://example.test']);
-          browserEndpoint = 'https://example.test';
+          loginOrigin = 'https://login.example.test';
+          assert.deepEqual(iconOrigins, ['https://login.example.test']);
         },
       );
       await pool.query(
@@ -5112,7 +5504,6 @@ async function appsFixture(
   listing: Partial<
     Pick<
       Parameters<typeof createIntegrations>[1],
-      | 'browserConnections'
       | 'browserAccounts'
       | 'wake'
       | 'readWorkspaceFile'
@@ -5125,7 +5516,7 @@ async function appsFixture(
   > = {},
 ) {
   const schema = `test_apps_${randomUUID().replaceAll('-', '')}`;
-  const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
+  const admin = schemaAdministrator();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({
     connectionString: process.env.TEST_DATABASE_URL,
@@ -5194,7 +5585,7 @@ async function appsFixture(
       return JSON.parse(String(body));
     },
   };
-  const service = await createIntegrations(pool, {
+  const options: Parameters<typeof createIntegrations>[1] = {
     mailCheck: async (emails) => emails.map(() => false),
     ...listing,
     ownerId: 'local-development',
@@ -5206,13 +5597,19 @@ async function appsFixture(
         wakes.push(id);
       }),
     settle: async () => settles++,
-  });
+  };
+  const service = await createIntegrations(pool, options);
   service.registerRoutes(app);
+  async function restart() {
+    const restarted = Fastify();
+    (await createIntegrations(pool, options)).registerRoutes(restarted);
+    t.after(() => restarted.close());
+    return restarted;
+  }
   t.after(async () => {
     await app.close();
     await pool.end();
     await admin.query(`DROP SCHEMA ${schema} CASCADE`);
-    await admin.end();
   });
   async function connect(slug: IntegrationService) {
     const response = await app.inject({ method: 'POST', url: `/api/apps/${slug}/connect` });
@@ -5244,6 +5641,7 @@ async function appsFixture(
     wakes,
     settles: () => settles,
     callbacks,
+    restart,
   };
 }
 
@@ -6876,7 +7274,8 @@ test(
   'native app sign-ins survive browser key metadata and preserve owned callback completion',
   { skip: !process.env.TEST_DATABASE_URL, timeout: 30_000 },
   async (t) => {
-    const f = await appsFixture(t);
+    const captured: import('../src/server/analytics.ts').AnalyticsEvent[] = [];
+    const f = await appsFixture(t, {}, { analytics: (event) => captured.push(event) });
     const root = await mkdtemp(join(tmpdir(), 'nod-native-sign-in-'));
     const browser = createIntegrationBrowser();
     t.after(async () => {
@@ -6884,6 +7283,7 @@ test(
       await rm(root, { recursive: true, force: true });
     });
     const starts = new Map<string, { challenge: string; toolkit: string }>();
+    const failed = new Set<string>();
     let completions = 0;
     const proxy = createComposioProxy({
       dataRoot: root,
@@ -6909,7 +7309,10 @@ test(
           });
         }
         if (path === '/v2/connect/status')
-          return Response.json({ pairingConfirmed: starts.has(body.ticket) });
+          return Response.json({
+            pairingConfirmed: starts.has(body.ticket),
+            ...(failed.has(body.ticket) ? { failed: true } : {}),
+          });
         assert.equal(path, '/v2/connect/complete');
         const started = starts.get(body.transactionId)!;
         assert.ok(started);
@@ -7051,6 +7454,25 @@ test(
           await finishing;
         }
         assert.deepEqual(await status(attempt), { completed: [attempt.hash], apps: [] });
+      },
+    );
+    await t.test(
+      'a sign-in that failed at the provider ends at the next status check',
+      async () => {
+        const attempt = await begin('github');
+        assert.equal((await start(attempt, key)).startStatus, 200);
+        captured.length = 0;
+        failed.add(new URL(attempt.callback, 'http://localhost').searchParams.get('state')!);
+        assert.equal((await status(attempt)).apps[0]?.available, false);
+        assert.deepEqual(
+          captured.flatMap((entry) =>
+            entry.event === 'connection_changed'
+              ? [[entry.properties.status, entry.properties.failure_reason]]
+              : [],
+          ),
+          [['failed', 'cancelled']],
+        );
+        assert.equal(await outcome(attempt), 'expired');
       },
     );
     await t.test('invalid keys expire their attempt and a fresh retry succeeds', async () => {
@@ -8068,7 +8490,18 @@ test(
     const admission = createWorkAdmission();
     admission.pause();
     let paused = false;
-    const f = await appsFixture(t, {}, { admission, paused: async () => paused });
+    let pauseChecks = 0;
+    const f = await appsFixture(
+      t,
+      {},
+      {
+        admission,
+        paused: async () => {
+          pauseChecks++;
+          return paused;
+        },
+      },
+    );
     const selected = await f.connect('gmail');
     const metadata = {
       subject: 'Question about the upcoming planning review '.repeat(10),
@@ -8086,7 +8519,11 @@ test(
       hasMore: false,
       messages: cursor ? [message('112233445566'), message('223344556677')] : [],
     });
+    const beforePoll = pauseChecks;
     await f.service.pollInboxes();
+    assert.equal(pauseChecks, beforePoll + 1);
+    await f.service.pollInboxes();
+    assert.equal(pauseChecks, beforePoll + 1);
     const send = (id: string) =>
       f.app.inject({
         method: 'POST',
@@ -8269,6 +8706,69 @@ test(
     ]);
     await f.service.drain();
     assert.equal(f.wakes.length, 4);
+  },
+);
+
+test(
+  'a lost inbox commit reply keeps the saved cursor and receipts without reporting a failed poll',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const f = await appsFixture(t, { max: 1 });
+    f.provider.webhooksConfigured = false;
+    const selected = await f.connect('gmail');
+    const cursors: Array<string | null> = [];
+    f.provider.pollInbox = async (_account, cursor) => {
+      cursors.push(cursor);
+      return {
+        cursor: cursor === null ? 'baseline' : 'complete',
+        hasMore: false,
+        messages:
+          cursor === null
+            ? []
+            : [
+                {
+                  id: 'lost-commit-fixture',
+                  threadId: 'fixture-thread',
+                  subject: 'Fixture update',
+                  sender: 'sender@example.test',
+                  receivedAt: '2026-01-01T00:00:00.000Z',
+                },
+              ],
+      };
+    };
+    await f.service.pollInboxes();
+    await f.pool.query('UPDATE app_connections SET inbox_poll_at=NULL WHERE id=$1', [
+      selected.connectionId,
+    ]);
+    const lost = new Error('Query read timeout');
+    f.pool.once('acquire', (client) => {
+      const query = client.query.bind(client);
+      client.query = ((...args: unknown[]) => {
+        const result = Reflect.apply(query, client, args);
+        if (args[0] !== 'COMMIT') return result;
+        client.query = query;
+        return (result as Promise<pg.QueryResult>).then(() => {
+          throw lost;
+        });
+      }) as typeof client.query;
+    });
+    await assert.rejects(f.service.pollInboxes(), (error) => error === lost);
+    const saved = (
+      await f.pool.query('SELECT inbox_cursor,inbox_failed FROM app_connections WHERE id=$1', [
+        selected.connectionId,
+      ])
+    ).rows[0];
+    assert.equal(saved.inbox_cursor, 'complete');
+    assert.equal(saved.inbox_failed, false);
+    assert.equal((await f.pool.query('SELECT id FROM integration_events')).rowCount, 1);
+    await f.service.pollInboxes();
+    assert.deepEqual(cursors, [null, 'baseline']);
+    await f.pool.query('UPDATE app_connections SET inbox_poll_at=NULL WHERE id=$1', [
+      selected.connectionId,
+    ]);
+    await f.service.pollInboxes();
+    assert.deepEqual(cursors, [null, 'baseline', 'complete']);
+    assert.equal((await f.pool.query('SELECT id FROM integration_events')).rowCount, 1);
   },
 );
 
@@ -8972,7 +9472,11 @@ async function managedReconnectFixture(t: TestContext, watchRequested = true, se
     await control.pause('create', id);
     return snapshot(id);
   });
-  const authorize = async (slug: string, callbackUrl: string, reconnectAccountId?: string) => {
+  const authorize = async (
+    slug: string,
+    callbackUrl: string,
+    { reconnectAccountId }: { reconnectAccountId?: string } = {},
+  ) => {
     assert.equal(slug, service);
     assert.equal(reconnectAccountId, 'old-account');
     const accountId = `replacement-${links.length + 1}`;
@@ -9518,7 +10022,7 @@ test(
     let failed = false;
     const provider = createComposioProvider({
       proxy: composioProxyFixture(client, 'local-development', {
-        authorize: async (service, callbackUrl, reconnectAccountId) => {
+        authorize: async (service, callbackUrl, { reconnectAccountId } = {}) => {
           assert.equal(service, 'gmail');
           assert.equal(reconnectAccountId, undefined);
           if (failed) throw new Error('synthetic-private-provider-detail');
@@ -10041,6 +10545,7 @@ test(
       let cliCalls = 0;
       let cliExitCode: number | undefined;
       const cliRuns: unknown[] = [];
+      const authorizations: string[] = [];
       let blocked: 'http' | 'listTools' | 'callTool' | 'cli' | undefined;
       let entered = () => {};
       const waitForAbort = async (method: typeof blocked, signal?: AbortSignal) => {
@@ -10058,8 +10563,9 @@ test(
         grantVault,
         transport: {
           validateEndpoint: async (endpoint) => endpoint,
-          http: async (_endpoint, _headers, method, _body, signal) => {
+          http: async (_endpoint, headers, method, _body, signal) => {
             await waitForAbort('http', signal);
+            authorizations.push(headers.Authorization);
             assert.equal(method, 'GET');
             return { status: 200, body: { items: [] } };
           },
@@ -10478,6 +10984,15 @@ test(
         ),
         /install source/,
       );
+      await assert.rejects(
+        discovered.execute(
+          'CONNECTED_CLI',
+          { connectionId, pathId: cliPath, argv: ['list', 'synthetic\u0000value'] },
+          ref,
+          new AbortController().signal,
+        ),
+        { name: 'ZodError' },
+      );
       await assert.rejects(discovered.reconnect('legacy-cli', legacyId), /set up this CLI again/);
       assert.equal(cliCalls, 1);
       await discovered.disconnect(legacyId, 'legacy-cli');
@@ -10508,7 +11023,7 @@ test(
         app.inject({
           method: 'POST',
           url: `/api/apps/discovery/${proposalId}/complete`,
-          payload: { token: 'synthetic-new-token', accountName: 'Replacement account' },
+          payload: { token: ' synthetic-new-token\n', accountName: 'Replacement account' },
         });
       const account = async () =>
         (await integrations.connectedApps(owner, true)).find(
@@ -10517,6 +11032,7 @@ test(
       const replacedAccount = await account();
       assert.ok(replacedAccount);
       assert.equal((await complete()).statusCode, 200);
+      assert.equal(authorizations.at(-1), 'Bearer synthetic-new-token');
       assert.equal((await complete()).statusCode, 404);
       assert.equal((await grantVault.read(connectionId)).value, 'synthetic-new-token');
       assert.notEqual(await account(), replacedAccount);
@@ -11234,6 +11750,15 @@ test(
         }),
         { name: 'ZodError' },
       );
+      for (const name of [
+        'Fixture\ncloud',
+        'Fixture\u202ecloud',
+        'Fixture\u0007cloud',
+        'Fixture\u2029cloud',
+      ])
+        await assert.rejects(discovered.propose({ service: 'fixture-cloud', name, paths: [cli] }), {
+          name: 'ZodError',
+        });
       const proposal = await discovered.propose({
         service: 'fixture-cloud',
         name: 'Fixture cloud',
@@ -11252,7 +11777,15 @@ test(
         FIXTURE_ACCESS_KEY_ID: 'synthetic-key-id',
         FIXTURE_SECRET_ACCESS_KEY: 'synthetic-secret-key',
       };
-      assert.equal((await complete(values)).statusCode, 200);
+      assert.equal(
+        (
+          await complete({
+            FIXTURE_ACCESS_KEY_ID: ' synthetic-key-id',
+            FIXTURE_SECRET_ACCESS_KEY: 'synthetic-secret-key\n',
+          })
+        ).statusCode,
+        200,
+      );
       const saved = await pool.query<{ id: string; paths: Array<{ id: string }> }>(
         'SELECT id,paths FROM discovered_connections WHERE owner_id=$1',
         [owner],
@@ -11276,7 +11809,7 @@ test(
           await app.inject({
             method: 'POST',
             url: `/api/apps/discovery/${singleId}/complete`,
-            payload: { token: { FIXTURE_TOKEN: 'synthetic-tool-token' }, accountName: 'Tool' },
+            payload: { token: { FIXTURE_TOKEN: '\tsynthetic-tool-token ' }, accountName: 'Tool' },
           })
         ).statusCode,
         200,
@@ -11353,6 +11886,18 @@ test(
         return new Response(Buffer.from(`echo ${mixedCaseEncoded}`), {
           headers: { 'content-type': 'application/octet-stream' },
         });
+      if (String(input) === 'https://fixture.example/api/items/1/archive') {
+        const type = new Headers(init?.headers).get('content-type');
+        return init?.body === undefined && type
+          ? Response.json(
+              {
+                code: 'FST_ERR_CTP_EMPTY_JSON_BODY',
+                message: `Body cannot be empty when content-type is set to '${type}'`,
+              },
+              { status: 400 },
+            )
+          : Response.json({ archived: true, type, body: init?.body ?? null });
+      }
       if (init?.method === 'GET') return new Response(null, { status: 405 });
       const message = JSON.parse(String(init?.body));
       if (message.id === undefined) return new Response(null, { status: 202 });
@@ -11461,6 +12006,29 @@ test(
         error: 'The file was withheld because it contains the connection credential.',
       },
     });
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE'])
+      assert.deepEqual(
+        await discovered.execute('CONNECTED_HTTP', {
+          connectionId,
+          pathId: httpPath,
+          method,
+          path: 'items/1/archive',
+        }),
+        { status: 200, body: { archived: true, type: null, body: null } },
+      );
+    assert.deepEqual(
+      await discovered.execute('CONNECTED_HTTP', {
+        connectionId,
+        pathId: httpPath,
+        method: 'POST',
+        path: 'items/1/archive',
+        body: { reason: 'done' },
+      }),
+      {
+        status: 200,
+        body: { archived: true, type: 'application/json', body: '{"reason":"done"}' },
+      },
+    );
     const input = {
       query: 'roadmap',
       page_url: 'https://www.notion.so/team/synthetic-page',
@@ -12238,7 +12806,7 @@ test('Composio catalog failures preserve owned accounts', async (t) => {
   await assert.rejects(session.authorize('outlook', callback));
   const authorization = await provider.createSession('fixture-owner', {});
   await authorization.authorize('outlook', callback);
-  assert.deepEqual(authorize.mock.calls[0]!.arguments, ['outlook', callback]);
+  assert.deepEqual(authorize.mock.calls[0]!.arguments, ['outlook', callback, { app: 'Outlook' }]);
   assert.equal(listing.mock.callCount(), 1);
   await session.execute('RETIRED_MCP_LIST', {}, 'owned-account');
   assert.equal(execute.mock.callCount(), 1);
@@ -12496,6 +13064,7 @@ test('Composio catalog and connection requests classify HTTP failures without ex
     if (failure && failure.phase === phase && phase) {
       rejected++;
       response.statusCode = failure.status;
+      response.setHeader('retry-after-ms', '0');
       response.end(
         JSON.stringify({ error: failure.code ?? { message: 'synthetic-private-provider-body' } }),
       );
@@ -12841,6 +13410,25 @@ test('connection service refusals pause the install from Retry-After or a growin
   assert.equal(waited(), 60);
 });
 
+test('a refused file upload keeps the connection service reason in the pause', async (t) => {
+  const service = await connectionServiceFixture(t);
+  service.reply(() => Response.json({ error: 'installation_busy' }, { status: 503 }));
+  const session = await service.provider.createSession('fixture-owner', {
+    gmail: 'ca_fixture_wait',
+  });
+  await assert.rejects(
+    session.upload!(
+      'GMAIL_SEND_EMAIL',
+      { name: 'synthetic.bin', mimeType: 'application/octet-stream', bytes: Uint8Array.of(1) },
+      undefined,
+      'ca_fixture_wait',
+    ),
+    /installation_busy\. HTTP 503\./,
+  );
+  assert.equal(service.provider.connectionBackoff!()?.status, 503);
+  assert.equal(service.provider.connectionBackoff!()?.code, 'installation_busy');
+});
+
 test(
   'a connection service wait skips background reads across apps, refuses writes and lets an owner read try once',
   { skip: !process.env.TEST_DATABASE_URL },
@@ -13035,9 +13623,20 @@ test('Composio proxy sessions omit SDK metadata and refuse unsupported webhooks'
   );
 });
 
+let schemaAdministration: pg.Pool | undefined;
+after(async () => {
+  await schemaAdministration?.end();
+});
+
+function schemaAdministrator() {
+  return (schemaAdministration ??= new pg.Pool({
+    connectionString: process.env.TEST_DATABASE_URL,
+  }));
+}
+
 async function hostedDatabase(options: pg.PoolConfig = {}) {
   const schema = 'test_hosted_integrations_' + randomUUID().replaceAll('-', '');
-  const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
+  const admin = schemaAdministrator();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const pool = new pg.Pool({
     connectionString: process.env.TEST_DATABASE_URL,
@@ -13049,7 +13648,6 @@ async function hostedDatabase(options: pg.PoolConfig = {}) {
     async close() {
       await pool.end();
       await admin.query(`DROP SCHEMA ${schema} CASCADE`);
-      await admin.end();
     },
   };
 }
@@ -14217,6 +14815,7 @@ function inboxPollFixture<M extends 'pollInbox' | 'inboxSnippets' | 'inboxThread
     signal: AbortSignal,
   ) => unknown,
   method: M = 'pollInbox' as M,
+  backoff = false,
 ) {
   const client = new Composio({
     apiKey: 'fixture-key-never-live',
@@ -14243,7 +14842,10 @@ function inboxPollFixture<M extends 'pollInbox' | 'inboxSnippets' | 'inboxThread
       return respond(input, options.signal);
     },
   );
-  return createComposioProvider({ proxy: composioProxyFixture(client) })[method]!;
+  return createComposioProvider({
+    proxy: composioProxyFixture(client),
+    ...(backoff ? {} : { inboxRetryDelay: () => 0 }),
+  })[method]!;
 }
 
 test('Composio inbox polling rejects cancellation and invalid metadata after partial progress', async (t) => {
@@ -14460,11 +15062,16 @@ test('Composio inbox polling defers proxy refusals, retries provider errors and 
 
   const controller = new AbortController();
   let cancelledRequests = 0;
-  const cancellationPoll = inboxPollFixture(t, () => {
-    cancelledRequests++;
-    setTimeout(() => controller.abort(), 25);
-    return { status: 503, data: {} };
-  });
+  const cancellationPoll = inboxPollFixture(
+    t,
+    () => {
+      cancelledRequests++;
+      setTimeout(() => controller.abort(), 25);
+      return { status: 503, data: {} };
+    },
+    'pollInbox',
+    true,
+  );
   await assert.rejects(cancellationPoll('inbox-account', null, controller.signal), {
     name: 'AbortError',
   });
@@ -15148,7 +15755,30 @@ test(
   },
 );
 
-test('proactive readers use fixed GET paths, preserve pages, and check exact source state', async () => {
+async function withinMockedTime<T>(t: TestContext, limit: number, start: () => Promise<T>) {
+  const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+  await turn();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    let pending = true;
+    const work = start().finally(() => {
+      pending = false;
+    });
+    work.catch(() => {});
+    let elapsed = 0;
+    for (await turn(); pending && elapsed < limit; await turn()) {
+      t.mock.timers.tick(250);
+      elapsed += 250;
+    }
+    assert.equal(pending, false);
+    assert.ok(elapsed < limit);
+    return await work;
+  } finally {
+    t.mock.timers.reset();
+  }
+}
+
+test('proactive readers use fixed GET paths, preserve pages, and check exact source state', async (t) => {
   const { composioActivity } = await import('../src/providers/composio/activity.ts');
   const readActivity = async (
     client: Pick<Composio['tools'], 'proxyExecute'>,
@@ -15421,12 +16051,8 @@ test('proactive readers use fixed GET paths, preserve pages, and check exact sou
     },
   } as unknown as Pick<Composio['tools'], 'proxyExecute'>;
   const started = performance.now();
-  const recovered = await readActivity(
-    slow,
-    'gmail',
-    'fixture-account',
-    {},
-    new AbortController().signal,
+  const recovered = await withinMockedTime(t, 10000, () =>
+    readActivity(slow, 'gmail', 'fixture-account', {}, new AbortController().signal),
   );
   assert.ok(performance.now() - started < 10000);
   assert.equal(recovered.records.find((record) => record.id === 'slow')?.error, 'unavailable');
@@ -15434,7 +16060,7 @@ test('proactive readers use fixed GET paths, preserve pages, and check exact sou
   assert.equal(recovered.nextCursor, 'after-slow');
 });
 
-test('generic source privacy checks hide access mail and cannot delay Stop', async () => {
+test('generic source privacy checks hide access mail and cannot delay Stop', async (t) => {
   const { createObservationSources } = await import('../src/server/observation-sources.ts');
   const secret = 'synthetic-known-source-secret';
   const analytics: import('../src/server/analytics.ts').AnalyticsEvent[] = [];
@@ -15563,7 +16189,9 @@ test('generic source privacy checks hide access mail and cannot delay Stop', asy
     },
   );
   const started = Date.now();
-  const page = await recovering.read({ sourceId: 'mail:feed' }, new AbortController().signal);
+  const page = await withinMockedTime(t, 15000, () =>
+    recovering.read({ sourceId: 'mail:feed' }, new AbortController().signal),
+  );
   assert.equal(page.nextCursor, 'second-page');
   assert.equal(page.records.find((record) => record.id === 'slow')?.error, 'unavailable');
   assert.equal(page.records.find((record) => record.id === 'ready')?.available, true);

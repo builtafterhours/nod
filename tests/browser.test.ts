@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { constants } from 'node:fs';
 import {
@@ -16,7 +16,7 @@ import {
 } from 'node:fs/promises';
 import { connect, createServer, type Socket } from 'node:net';
 import { createServer as createHttpServer } from 'node:http';
-import { hostname, tmpdir } from 'node:os';
+import { availableParallelism, hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -24,7 +24,13 @@ import test, { describe } from 'node:test';
 import type { Static } from '@sinclair/typebox';
 import pg from 'pg';
 import type { Agent, AgentToolResult, RuntimeContext } from '../src/ports/agent.ts';
-import { BrowserActionError, type BrowserAction, type Computer } from '../src/ports/computer.ts';
+import {
+  BrowserActionError,
+  type BrowserAction,
+  type BrowserViewFrame,
+  type Computer,
+  type TypedLogin,
+} from '../src/ports/computer.ts';
 import {
   browserSessionId,
   createAgentBrowserComputer,
@@ -34,6 +40,7 @@ import {
 } from '../src/providers/agent-browser/index.ts';
 import {
   DaemonCommandError,
+  DaemonTransportError,
   existingDaemonCommand,
 } from '../src/providers/agent-browser/screens.ts';
 import { RuntimeTimeLimitError, runProcess } from '../src/providers/process.ts';
@@ -55,7 +62,7 @@ import {
   fakeDevtools,
   type DevtoolsModel,
 } from './browser-fixture.ts';
-import { stagedLoginBrowser } from './login-fixture.ts';
+import { ownerBrowserCommand, stagedLoginBrowser } from './login-fixture.ts';
 import { fakeComputer, fakeWorkspace } from './runtime-fixtures.ts';
 import { accessCookie, accessKey } from '../src/server/access.ts';
 import { withFailureLog } from '../src/ports/failure-log.ts';
@@ -70,6 +77,8 @@ function deferred<T = void>() {
   return { promise, resolve };
 }
 
+const interfaceLanes = Math.max(1, Math.min(3, Math.floor(availableParallelism() / 2)));
+
 // Core browser API: ownership and private-capture locks
 
 test(
@@ -82,12 +91,14 @@ test(
     const url = new URL(process.env.TEST_DATABASE_URL!);
     url.searchParams.set('options', `-c search_path=${schema}`);
     process.env.DATABASE_URL = url.href;
+    process.env.PGBOSS_SCHEMA = `${schema.slice(0, 40)}_boss`;
     const runtimeRoot = await mkdtemp(join(tmpdir(), 'nod-test-runtime-'));
     t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
     process.env.NOD_DATA_ROOT = runtimeRoot;
     const db = await import('../src/server/db.ts');
     const { createApp } = await import('../src/server/app.ts');
-    const { activeThread } = await import('../src/server/thread.ts');
+    const { activeThread, initializeThreads, stopThreadWorkers } =
+      await import('../src/server/thread.ts');
     const { dataRoot, ownerId, port, configuration } = await import('../src/server/config.ts');
     const headers = {
       host: `localhost:${port}`,
@@ -97,13 +108,19 @@ test(
     let locked = false;
     let fail = false;
     let pageShown = true;
-    let onView: ((signal: AbortSignal) => AsyncGenerator<Buffer>) | undefined;
+    let onView: ((signal: AbortSignal) => AsyncGenerator<BrowserViewFrame>) | undefined;
     let onCapture: (() => Promise<void>) | undefined;
     const captures: string[] = [];
     const controls: unknown[] = [];
     let copyResponses: Array<string | undefined> = [];
     let onCopy: (() => Promise<void>) | undefined;
+    let typedLogin: TypedLogin | undefined;
+    const typedLoginReads: Array<[string, number]> = [];
+    const savedLogins: unknown[] = [];
     const app = await createApp({
+      saveLogin: async (login) => {
+        savedLogins.push(login);
+      },
       configuration: () => configuration(),
       computer: {
         screenStatus: () => ({ state: 'live', capturedAt }),
@@ -128,13 +145,17 @@ test(
           controls.push([id, input]);
           return { text: 'Synthetic page', url: 'https://example.test/' };
         },
+        typedLogin: async (id, since) => {
+          typedLoginReads.push([id, since]);
+          return typedLogin;
+        },
         view: async function* (_id, signal) {
           if (!pageShown) return;
           if (onView) {
             yield* onView(signal);
             return;
           }
-          yield Buffer.from('synthetic-live-frame');
+          yield { image: Buffer.from('synthetic-live-frame') };
           await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
         },
       },
@@ -221,7 +242,7 @@ test(
         [randomUUID(), nextTurnId],
       );
       const fallback = (await request('/api/browser')).json();
-      assert.equal(fallback.currentBrowser.threadId, next.id);
+      assert.equal(fallback.currentBrowser.browserId, next.id);
 
       fail = false;
       const click = { type: 'mouse', event: 'down', x: 0.5, y: 0.25, button: 'left' };
@@ -288,9 +309,9 @@ test(
       let yieldedSecondFrame = false;
       onView = async function* (signal) {
         try {
-          yield Buffer.from('first-frame');
+          yield { image: Buffer.from('first-frame'), origin: 'https://accounts.example.test' };
           yieldedSecondFrame = true;
-          yield Buffer.from('second-frame');
+          yield { image: Buffer.from('second-frame') };
           await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
         } finally {
           oldViewClosed.resolve();
@@ -326,10 +347,10 @@ test(
       try {
         assert.equal(await readFrame(), 'first-frame');
         assert.equal(yieldedSecondFrame, false);
-        assert.equal(
-          (await post('/api/browser-handoff/frame-ack', { view: viewId })).statusCode,
-          200,
-        );
+        assert.deepEqual((await post('/api/browser-handoff/frame-ack', { view: viewId })).json(), {
+          ok: true,
+          origin: 'https://accounts.example.test',
+        });
         assert.equal(await readFrame(), 'second-frame');
         assert.equal(yieldedSecondFrame, true);
       } finally {
@@ -342,9 +363,9 @@ test(
       const reconnectViewClosed = deferred();
       onView = async function* (signal) {
         try {
-          yield Buffer.from('reconnected-first-frame');
+          yield { image: Buffer.from('reconnected-first-frame') };
           yieldedReconnectFrame = true;
-          yield Buffer.from('reconnected-second-frame');
+          yield { image: Buffer.from('reconnected-second-frame') };
           await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
         } finally {
           reconnectViewClosed.resolve();
@@ -520,7 +541,7 @@ test(
       onView = async function* (signal) {
         views++;
         if (views === 1) {
-          yield Buffer.from('synthetic-live-frame');
+          yield { image: Buffer.from('synthetic-live-frame') };
           return;
         }
         try {
@@ -559,6 +580,34 @@ test(
         onView = undefined;
         t.mock.timers.reset();
       }
+      const handedOff = (
+        await db.pool.query<{ browser: string; finished: Date }>(
+          'UPDATE turns SET finished_at=now() WHERE id=$1 RETURNING handoff_browser_id AS browser,finished_at AS finished',
+          [nextTurnId],
+        )
+      ).rows[0]!;
+      typedLogin = {
+        origin: 'https://accounts.example.test',
+        username: 'synthetic-owner@example.test',
+        password: 'Synthetic-handoff-password',
+      };
+      const foreignSave = await app.inject({
+        method: 'POST',
+        url: '/api/browser-handoff/save-login',
+        payload: { turnId: foreignTurnId },
+        headers,
+      });
+      assert.equal(foreignSave.statusCode, 409);
+      await initializeThreads();
+      const returned = await post('/api/browser-handoff/done', {});
+      assert.deepEqual(returned.json(), {
+        ok: true,
+        savableLogin: { host: 'accounts.example.test' },
+      });
+      assert.deepEqual(savedLogins, []);
+      assert.equal((await post('/api/browser-handoff/save-login', {})).statusCode, 200);
+      assert.deepEqual(savedLogins, [{ ...typedLogin, label: 'accounts.example.test' }]);
+      assert.deepEqual(typedLoginReads.at(-1), [handedOff.browser, handedOff.finished.getTime()]);
       await db.pool.query(
         "INSERT INTO turns(id,owner_id,thread_id,source,prompt,status) VALUES($1,$2,$3,'user','Done','queued')",
         [randomUUID(), ownerId, next.id],
@@ -567,8 +616,10 @@ test(
       assert.equal(controls.length, 6);
     } finally {
       await app.close();
+      await stopThreadWorkers();
       await db.pool.end();
       await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+      await admin.query(`DROP SCHEMA IF EXISTS ${process.env.PGBOSS_SCHEMA} CASCADE`);
       await admin.end();
     }
   },
@@ -759,6 +810,8 @@ async function browserFixture() {
   const computer = createBrowserFixture({
     dataRoot: directory,
     run: async (executable, args, options) => {
+      const owned = ownerBrowserCommand(args);
+      if (owned) return owned;
       await before(args.slice(args.indexOf('--idle-timeout') + 2));
       return browser.run(executable, args, options);
     },
@@ -821,6 +874,7 @@ async function transportFixture() {
   let after = async (_action: string, _command: Record<string, unknown>, _socket: Socket) => {};
   let failedAction: string | undefined;
   let failedMessage = 'Navigation failed: net::ERR_HTTP_RESPONSE_CODE_FAILURE PRIVATE-UPSTREAM';
+  let streamPort: number | undefined;
   const server = createServer((socket) => {
     sockets.add(socket);
     socket.on('error', () => {});
@@ -849,6 +903,7 @@ async function transportFixture() {
       if (command.action === 'snapshot') data = { snapshot: page.text() };
       if (command.action === 'navigate') page.location.href = command.url;
       if (command.action === 'screenshot') await writeFile(command.path, page.screen());
+      if (command.action === 'stream_status' && streamPort) data = { port: streamPort };
       await after(command.action, command, socket);
       if (!socket.destroyed) socket.end(JSON.stringify({ success: true, data }) + '\n');
       if (command.action === 'close') server.close();
@@ -863,6 +918,8 @@ async function transportFixture() {
     onDiagnostic: (event) => diagnostics.push(event),
     daemonCommand: (path, command, signal) => existingDaemonCommand(path, command, signal, 250),
     run: async (executable, args, options) => {
+      const owned = ownerBrowserCommand(args);
+      if (owned) return owned;
       if (args.includes('info'))
         return {
           exitCode: 0,
@@ -896,6 +953,9 @@ async function transportFixture() {
     },
     after(value: typeof after) {
       after = value;
+    },
+    setStreamPort(port: number | undefined) {
+      streamPort = port;
     },
     async cleanup() {
       before = async () => {};
@@ -1005,12 +1065,16 @@ test('a card goes only into the approved fields on the approved sites and stays 
     ],
     frameOf: { '@e3': 'main', '#expiry': 'main', '@e4': 'pay', '@e5': 'pay', '@e9': 'ads' },
     values: new Map(),
+    text: 'Checkout\nTotal €43.20, order 737-12',
   };
   let documents = 0;
+  let clicks = 0;
   const devtools = await fakeDevtools(model);
   const computer = createBrowserFixture({
     dataRoot: directory,
     run: async (_executable, args, options) => {
+      const owned = ownerBrowserCommand(args);
+      if (owned) return owned;
       const command = args.slice(args.indexOf('--idle-timeout') + 2);
       let data: Record<string, unknown> = {};
       if (command[0] === 'open' || command[0] === 'reload') {
@@ -1031,6 +1095,7 @@ test('a card goes only into the approved fields on the approved sites and stays 
         model.field = command[1]!;
         model.focused = model.frameOf[command[1]!];
       }
+      if (command[0] === 'click') clicks++;
       if (command[0] === 'eval') data = { result: options?.input?.length ?? 0 };
       if (command[0] === 'screenshot') {
         if (command.includes('--full')) maskedShot = model.masked;
@@ -1154,25 +1219,33 @@ test('a card goes only into the approved fields on the approved sites and stays 
     await computer.fillCard({ ...entry, ...fresh });
     assert.equal(model.values.get('@e4'), card.cardNumber);
     assert.doesNotMatch((await computer.act('shop', { action: 'snapshot' })).text, /4242/);
-    await computer.act('shop', { action: 'open', url: 'https://1.1.1.1/thanks' });
-    model.selections = {
-      main: [
-        {
-          nodeId: 'selected-card',
-          backendDOMNodeId: 911,
-          role: { value: 'spinbutton' },
-          name: { value: 'Synthetic payment method' },
-          value: { value: Number(card.cardNumber) },
-          properties: [{ name: 'editable', value: { value: 'plaintext' } }],
-        },
-      ],
-      pay: [],
-      ads: [],
-    };
-    const selected = await computer.currentPage('shop');
-    assert.doesNotMatch(JSON.stringify(selected), new RegExp(card.cardNumber));
-    assert.match(selected.currentSelections?.incomplete ?? '', /selected value is hidden/);
-    assert.equal(selected.currentSelections?.values[0]?.value, '[redacted]');
+    await computer.act('shop', { action: 'open', url: 'https://1.1.1.1/checkout' });
+    const priced = await computer.cardDestinations('shop', fields);
+    const submitted = clicks;
+    model.text = 'Checkout\nTotal €49.90 with card surcharge, order 737-12';
+    await assert.rejects(
+      computer.fillCard({ ...entry, ...priced, submitSelector: '@e3' }),
+      (error: unknown) =>
+        error instanceof BrowserActionError && error.code === 'browser_card_total',
+    );
+    await computer.act('shop', { action: 'open', url: 'https://1.1.1.1/checkout' });
+    let reads = 0;
+    model.text = () => (++reads < 3 ? 'Checkout\nTotal €39.90' : 'Checkout\nTotal €49.90');
+    const delayed = await computer.cardDestinations('shop', fields);
+    await assert.rejects(
+      computer.fillCard({ ...entry, ...delayed, submitSelector: '@e3' }),
+      (error: unknown) =>
+        error instanceof BrowserActionError && error.code === 'browser_card_total',
+    );
+    assert.equal(reads, 3);
+    assert.equal(clicks, submitted);
+    model.text = undefined;
+    await computer.act('shop', { action: 'open', url: 'https://1.1.1.1/checkout' });
+    await assert.rejects(
+      computer.cardDestinations('shop', fields),
+      (error: unknown) =>
+        error instanceof BrowserActionError && error.code === 'browser_card_unread',
+    );
   } finally {
     await computer.dispose();
     await devtools.close();
@@ -1180,59 +1253,40 @@ test('a card goes only into the approved fields on the approved sites and stays 
   }
 });
 
-test('discarding a thread closes its browser and deletes only its throwaway data; clearing a finished session lets it start fresh', async () => {
+test('discarding a task closes only its tab and throwaway data, and the owner profile stays', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'nod-browser-discard-'));
   const fixture = stagedLoginBrowser();
-  const commands: string[] = [];
-  const computer = createBrowserFixture({
-    dataRoot: directory,
-    run: async (executable, args, options) => {
-      commands.push(args[args.indexOf('--idle-timeout') + 2]);
-      return fixture.run(executable, args, options);
-    },
-  });
+  const computer = createBrowserFixture({ dataRoot: directory, run: fixture.run });
   const runtime = join(directory, 'runtime');
-  const savedProfile = randomUUID();
-  const dirs = ['profiles/old', 'downloads/old', 'profiles/other', `profiles/${savedProfile}`];
-  const screens = [
-    'screen-old.png',
-    'screen-old.capture.png',
-    'screen-bound.png',
-    'screen-other.png',
-  ];
   try {
-    for (const dir of dirs) {
+    for (const dir of ['profiles/owner', 'downloads/old']) {
       await mkdir(join(runtime, dir), { recursive: true });
       await writeFile(join(runtime, dir, 'data'), 'synthetic');
     }
-    for (const screen of screens) await writeFile(join(runtime, screen), 'synthetic');
+    for (const screen of ['screen-old.png', 'screen-old.capture.png', 'screen-other.png'])
+      await writeFile(join(runtime, screen), 'synthetic');
     await computer.act('old', { action: 'open', url: 'https://1.1.1.1/login' });
     await computer.act('other', { action: 'open', url: 'https://1.1.1.1/login' });
-    await computer.bindProfile!('bound', savedProfile);
     await computer.discard!('old');
-    await computer.discard!('bound');
     await assert.rejects(
       computer.act('old', { action: 'open', url: 'https://1.1.1.1/login' }),
       /was reset/,
     );
-    await assert.rejects(computer.bindProfile!('old', savedProfile), /was reset/);
-    assert.equal(commands.filter((command) => command === 'close').length, 1);
-    assert.deepEqual(
-      (await readdir(join(runtime, 'profiles'))).sort(),
-      [savedProfile, 'other'].sort(),
-    );
+    assert.equal(fixture.pages.get('old'), undefined);
+    assert.deepEqual(await readdir(join(runtime, 'profiles')), ['owner']);
     assert.deepEqual(await readdir(join(runtime, 'downloads')), []);
+    const screens = (await readdir(runtime)).filter((file) => file.startsWith('screen-'));
     assert.deepEqual(
-      (await readdir(runtime)).filter((file) => file.startsWith('screen-')),
-      ['screen-other.png'],
+      screens.filter((file) => file.startsWith('screen-old')),
+      [],
     );
-    assert.equal(computer.screenStatus!('old').state, 'unavailable');
+    assert.ok(screens.includes('screen-other.png'));
     assert.equal(
       (await computer.act('other', { action: 'snapshot' })).url,
       'https://1.1.1.1/login',
     );
     await computer.clear!('other');
-    assert.deepEqual(await readdir(join(runtime, 'profiles')), [savedProfile]);
+    assert.deepEqual(await readdir(join(runtime, 'profiles')), ['owner']);
     assert.equal(
       (await computer.act('other', { action: 'open', url: 'https://1.1.1.1/login' })).url,
       'https://1.1.1.1/login',
@@ -1275,6 +1329,8 @@ test('a browser that will not close is killed with its process groups so the nex
   const computer = createBrowserFixture({
     dataRoot: directory,
     run: async (executable, args, input) => {
+      const owned = ownerBrowserCommand(args);
+      if (owned) return owned;
       const action = args[args.indexOf('--idle-timeout') + 2];
       commands.push(action);
       if (action === 'open' && failOpen) {
@@ -1321,13 +1377,14 @@ for (const [host, owner] of [
   test(`a profile locked by a replaced browser container on ${host} opens again`, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'nod-browser-foreign-lock-'));
     const fixture = stagedLoginBrowser();
-    const profile = join(directory, 'runtime', 'profiles', 'fixture');
+    const profile = join(directory, 'runtime', 'profiles', 'owner');
     const computer = createBrowserFixture({
       dataRoot: directory,
       run: async (executable, args, input) => {
         const lock = await readlink(join(profile, 'SingletonLock')).catch(() => '');
-        if (args[args.indexOf('--idle-timeout') + 2] === 'open' && lock === owner)
-          throw new RuntimeTimeLimitError();
+        if (args.includes('--profile') && lock === owner) throw new RuntimeTimeLimitError();
+        const owned = ownerBrowserCommand(args);
+        if (owned) return owned;
         return fixture.run(executable, args, input);
       },
     });
@@ -1372,7 +1429,8 @@ async function runtimeFixture(
   const runtime = createAgentRuntime({ agent, computer, workspace: fakeWorkspace() });
   const context: RuntimeContext = {
     threadId,
-    sessionId: threadId,
+    sessionId: randomUUID(),
+    background: true,
     turnId: randomUUID(),
     prompt: 'Open the synthetic destination after dismissing its covering dialog.',
     history: [],
@@ -1401,38 +1459,17 @@ async function runtimeFixture(
   };
 }
 
-test('at the browser cap a new browser waits for one idle past the window and never evicts a held one', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'nod-browser-cap-'));
+test('many task tabs stay open together and each keeps its own page', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'nod-browser-tabs-'));
   const fixture = stagedLoginBrowser();
-  const computer = createBrowserFixture({
-    dataRoot: directory,
-    run: fixture.run,
-    maxLiveSessions: 2,
-    evictIdleMs: 3000,
-  });
-  const open = (id: string, signal?: AbortSignal) =>
-    computer.act(id, { action: 'open', url: 'https://1.1.1.1/login' }, signal);
-  const pages = () => [...fixture.pages.keys()].sort();
+  const computer = createBrowserFixture({ dataRoot: directory, run: fixture.run });
+  const ids = Array.from({ length: 10 }, (_, index) => `task-${index}`);
   try {
-    await open('chat');
-    await computer.hold('chat', true);
-    await open('subagent');
-    const stop = new AbortController();
-    const stopped = open('event', stop.signal);
-    await delay(200);
-    stop.abort();
-    await assert.rejects(stopped, { name: 'AbortError' });
-    assert.deepEqual(pages(), ['chat', 'subagent']);
-    await open('scheduled');
-    assert.deepEqual(pages(), ['chat', 'scheduled']);
-    await computer.hold('scheduled', true);
-    await delay(3100);
-    const waiting = new AbortController();
-    const blocked = open('later', waiting.signal);
-    await delay(700);
-    waiting.abort();
-    await assert.rejects(blocked, { name: 'AbortError' });
-    assert.deepEqual(pages(), ['chat', 'scheduled']);
+    for (const id of ids) await computer.act(id, { action: 'open', url: 'https://1.1.1.1/login' });
+    for (const id of ids) {
+      fixture.pages.get(id)!.location = new URL(`https://1.1.1.1/${id}`);
+      assert.equal((await computer.act(id, { action: 'snapshot' })).url, `https://1.1.1.1/${id}`);
+    }
   } finally {
     await computer.dispose();
     await rm(directory, { recursive: true, force: true });
@@ -1470,6 +1507,71 @@ test('a cancelled browser action cannot feed its cached screenshot back to the m
   } finally {
     releaseClick.resolve();
     await runtime.close();
+    await browser.cleanup();
+  }
+});
+
+test('an aborted live handoff url poll does not kill or fence the browser', async () => {
+  const browser = await transportFixture();
+  const sockets = new Set<Socket>();
+  const streamServer = createHttpServer();
+  const urlPollStarted = deferred();
+  const releaseUrlPoll = deferred();
+  streamServer.on('upgrade', (request, socket: Socket) => {
+    const accept = createHash('sha1')
+      .update(`${request.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64');
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.on('close', () => sockets.delete(socket));
+    const payload = Buffer.from(
+      JSON.stringify({
+        type: 'frame',
+        seq: 1,
+        data: Buffer.from('synthetic-frame').toString('base64'),
+        metadata: { deviceWidth: 1280, deviceHeight: 720, pageScaleFactor: 1 },
+      }),
+    );
+    const header =
+      payload.length < 126
+        ? Buffer.from([0x81, payload.length])
+        : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
+    socket.write(Buffer.concat([header, payload]));
+  });
+  await new Promise<void>((resolve) => streamServer.listen(0, '127.0.0.1', resolve));
+  const address = streamServer.address();
+  assert.ok(address && typeof address !== 'string');
+  browser.setStreamPort(address.port);
+  try {
+    await browser.computer.act('fixture', { action: 'open', url: 'https://1.1.1.1/login' });
+    let holdUrl = true;
+    browser.before(async (action) => {
+      if (action === 'url' && holdUrl) {
+        holdUrl = false;
+        urlPollStarted.resolve();
+        await releaseUrlPoll.promise;
+      }
+    });
+    const controller = new AbortController();
+    const viewer = browser.computer.view!('fixture', controller.signal)[Symbol.asyncIterator]();
+    const pendingFrame = viewer.next();
+    await urlPollStarted.promise;
+    controller.abort();
+    const outcome = await pendingFrame;
+    assert.equal(outcome.done, true);
+    assert.equal(browser.actions.includes('close'), false);
+    assert.equal(browser.actions.includes('tab_close'), false);
+    const snapshot = await browser.computer.act('fixture', { action: 'snapshot' });
+    assert.equal(snapshot.url, 'https://1.1.1.1/login');
+    assert.ok((await browser.computer.screenshot('fixture'))?.length);
+    assert.equal(browser.computer.screenStatus!('fixture').state, 'live');
+  } finally {
+    releaseUrlPoll.resolve();
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => streamServer.close(() => resolve()));
     await browser.cleanup();
   }
 });
@@ -1547,9 +1649,9 @@ test('a live view acknowledges applied input or fails', { timeout: 10_000 }, asy
     },
     view: async function* (_id, signal) {
       viewSignals.push(signal);
-      yield Buffer.from('first frame');
+      yield { image: Buffer.from('first frame'), origin: 'https://accounts.example.test' };
       while (inputs.length < initialInputs.length && !signal.aborted) await delay(5);
-      yield Buffer.from('second frame');
+      yield { image: Buffer.from('second frame') };
       await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
     },
   };
@@ -1557,8 +1659,10 @@ test('a live view acknowledges applied input or fails', { timeout: 10_000 }, asy
   try {
     const client = fixture.client('/synthetic/live-view');
     const frames: string[] = [];
+    const origins: Array<string | undefined> = [];
     for await (const frame of client.view!('task', new AbortController().signal)) {
-      frames.push(String(frame));
+      frames.push(String(frame.image));
+      origins.push(frame.origin);
       if (frames.length === 1) {
         await Promise.all(
           initialInputs.map(async (input, index) => {
@@ -1569,6 +1673,7 @@ test('a live view acknowledges applied input or fails', { timeout: 10_000 }, asy
       } else break;
     }
     assert.deepEqual(frames, ['first frame', 'second frame']);
+    assert.deepEqual(origins, ['https://accounts.example.test', undefined]);
     assert.deepEqual(inputs, initialInputs);
     await assert.rejects(client.control!('task', { type: 'text', text: 'late' }), /not open/);
     const controller = new AbortController();
@@ -1693,7 +1798,6 @@ test('each application namespace retains its own worker and disposal drains only
       first.act('same-task', { action: 'open', url: 'https://example.com' }),
       /unavailable/,
     );
-    await assert.rejects(first.bindProfile!('same-task', randomUUID()), /unavailable/);
     assert.equal(one.calls.filter((call) => call.method === 'dispose').length, 1);
     await second.act('same-task', { action: 'snapshot' });
   } finally {
@@ -1768,91 +1872,28 @@ test('a failed workspace browser action names only Nod-authored reasons', async 
   }
 });
 
-test('sign-in refusal guards cross the worker boundary without private values or merged causes', async () => {
-  const privateValue = 'picker-private@example.test/private-selector';
-  let failure: Error;
-  const failures: unknown[] = [];
-  const fixture = await harness({
-    computer: {
-      ...syntheticComputer(),
-      signInMethods: async () => {
-        throw failure;
-      },
-    },
-  });
-  try {
-    const computer = fixture.client('/synthetic/sign-in-guard');
-    const inspect = () =>
-      withFailureLog(
-        (event, error, context) => failures.push({ event, error, context }),
-        () =>
-          computer.signInMethods!('task', 'https://example.test', [
-            { label: privateValue, selector: `[data-account="${privateValue}"]` },
-          ]),
-      );
-    for (const guard of ['control_changed', 'choice_duplicate'] as const) {
-      failure = Object.assign(new BrowserActionError('browser_target_changed', undefined, guard), {
-        cause: privateValue,
-      });
-      await assert.rejects(inspect(), (error: unknown) => {
-        assert.ok(error instanceof BrowserActionError);
-        assert.equal(error.signInGuard, guard);
-        assert.equal(error.code, 'browser_target_changed');
-        assert.equal(error.detail, undefined);
-        assert.equal(error.cause, undefined);
-        return true;
-      });
-    }
-    assert.deepEqual(
-      failures.map((failure) => Object(failure).context.signInGuard),
-      ['control_changed', 'choice_duplicate'],
-    );
-    failure = Object.assign(new Error(privateValue), { signInGuard: 'control_covered' });
-    await assert.rejects(inspect(), (error: unknown) => {
-      assert.equal(Object(error).signInGuard, 'control_covered');
-      assert.equal(
-        Object(error).message,
-        'The workspace browser could not complete this action. Try again.',
-      );
-      return true;
-    });
-    failure = Object.assign(new Error(privateValue), { signInGuard: privateValue });
-    await assert.rejects(inspect(), (error: unknown) => {
-      assert.equal(Object(error).signInGuard, undefined);
-      assert.ok(
-        !JSON.stringify(
-          Object.getOwnPropertyNames(error).map((key) => Object(error)[key]),
-        ).includes(privateValue),
-      );
-      return true;
-    });
-    assert.equal(Object(failures.at(-1)).context.signInGuard, undefined);
-    assert.ok(!JSON.stringify(failures).includes(privateValue));
-  } finally {
-    await fixture.close();
-  }
-});
-
 test('a browser that fails to start reports why through the workspace browser', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'nod-browser-start-failure-'));
   let failure = (args: string[]) =>
     `Chrome exited early (exit code: 21) for ${args[args.indexOf('--profile') + 1]} and ${/--disk-cache-dir=([^,]+)/.exec(args.join(' '))?.[1]}`;
+  let ownerStarts = false;
   const fixture = await harness({
     computer: createAgentBrowserComputer({
       dataRoot: directory,
       headless: true,
-      run: async (_executable, args) => ({
-        exitCode: args.includes('info') ? 0 : 1,
-        stderr: '',
-        stdout: JSON.stringify(
-          args.includes('info')
-            ? { success: true, data: { active: false } }
-            : {
-                success: false,
-                error: failure(args),
-              },
-        ),
-      }),
+      run: async (_executable, args) =>
+        (ownerStarts ? ownerBrowserCommand(args) : undefined) ?? {
+          exitCode: args.includes('info') ? 0 : 1,
+          stderr: '',
+          stdout: JSON.stringify(
+            args.includes('info')
+              ? { success: true, data: { active: false } }
+              : {
+                  success: false,
+                  error: failure(args),
+                },
+          ),
+        },
     }),
   });
   try {
@@ -1864,6 +1905,7 @@ test('a browser that fails to start reports why through the workspace browser', 
       },
     );
     failure = () => 'Navigation failed: net::ERR_NAME_NOT_RESOLVED';
+    ownerStarts = true;
     await assert.rejects(
       fixture.client(directory).act('fixture', { action: 'open', url: 'https://example.com/' }),
       { message: new BrowserActionError('browser_navigation_failed').message },
@@ -2075,7 +2117,7 @@ test(
   },
 );
 
-for (const method of ['open', 'bindProfile'] as const)
+for (const method of ['open'] as const)
   test(`an explicit ${method} drains an uncertain namespace before opening a new session`, async () => {
     const fixture = await harness();
     const dataRoot = `/synthetic/recover-${method}`;
@@ -2089,7 +2131,6 @@ for (const method of ['open', 'bindProfile'] as const)
       await assert.rejects(computer.act('task', { action: 'open', url: 'x'.repeat(8193) }));
       for (const url of ['not-a-url', 'javascript:alert(1)', 'https://user:pass@example.com'])
         await assert.rejects(computer.act('task', { action: 'open', url }));
-      await assert.rejects(computer.bindProfile!('task', 'invalid-profile'));
       await assert.rejects(computer.act('task', { action: 'snapshot' }), /unavailable/);
       await assert.rejects(
         computer.act('task', { action: 'click', selector: '#submit' }),
@@ -2097,20 +2138,18 @@ for (const method of ['open', 'bindProfile'] as const)
       );
       assert.equal(fixture.launches.length, launches);
       let settled = false;
-      const recovery = (
-        method === 'open'
-          ? computer.act('task', { action: 'open', url: 'https://example.com/reopened' })
-          : computer.bindProfile!('task', randomUUID())
-      ).then(
-        () => {
-          settled = true;
-          return undefined;
-        },
-        (error: unknown) => {
-          settled = true;
-          return error;
-        },
-      );
+      const recovery = computer
+        .act('task', { action: 'open', url: 'https://example.com/reopened' })
+        .then(
+          () => {
+            settled = true;
+            return undefined;
+          },
+          (error: unknown) => {
+            settled = true;
+            return error;
+          },
+        );
       await delay(10);
       assert.equal(settled, false);
       release.resolve();
@@ -2229,7 +2268,118 @@ test('visual browser actions fence the session when releasing the pointer fails'
   }
 });
 
+test('a password typed through the handoff in several pauses hides only the finished value', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'nod-handoff-secret-'));
+  const fixture = stagedLoginBrowser();
+  const secret = 'Sign-handoff-password';
+  const computer = createBrowserFixture({ dataRoot: directory, run: fixture.run });
+  try {
+    const started = Date.now();
+    await computer.act('fixture', { action: 'open', url: 'https://1.1.1.1/login' });
+    await computer.act('fixture', { action: 'click', selector: '#account' });
+    await computer.control!('fixture', { type: 'text', text: 'synthetic-owner@example.test' });
+    assert.equal(await computer.typedLogin!('fixture', started), undefined);
+    fixture.pages.get('fixture')!.stage = 'password';
+    fixture.pages.get('fixture')!.render();
+    await computer.act('fixture', { action: 'click', selector: '#account' });
+    await computer.control!('fixture', { type: 'text', text: 'Sign' });
+    await computer.control!('fixture', { type: 'text', text: secret.slice(4) });
+    assert.equal(fixture.pages.get('fixture')!.input.value, secret);
+    assert.deepEqual(await computer.typedLogin!('fixture', started), {
+      origin: 'https://1.1.1.1',
+      username: 'synthetic-owner@example.test',
+      password: secret,
+    });
+    assert.equal(await computer.typedLogin!('fixture', Date.now() + 60_000), undefined);
+    for (const observation of [
+      await computer.act('fixture', { action: 'snapshot' }),
+      await computer.act('fixture', {
+        action: 'evaluate',
+        script: "document.querySelector('#account').value",
+      }),
+    ])
+      assert.equal(JSON.stringify(observation).includes(secret), false);
+    assert.match((await computer.act('fixture', { action: 'snapshot' })).text, /Sign in password/);
+    await computer.act('fixture', { action: 'fill', selector: '#search', text: 'Sign' });
+    const page = fixture.pages.get('fixture')!;
+    const other = page.dom.window.document.createElement('input');
+    other.type = 'password';
+    page.dom.window.document.body.append(other);
+    other.focus();
+    await computer.control!('fixture', { type: 'text', text: `${secret}2` });
+    const first = await computer.act('fixture', {
+      action: 'evaluate',
+      script: "document.querySelector('#account').value",
+    });
+    assert.equal(JSON.stringify(first).includes(secret), false);
+    fixture.pages.get('fixture')!.stage = 'otp';
+    fixture.pages.get('fixture')!.render();
+    await computer.act('fixture', { action: 'click', selector: '#account' });
+    await computer.control!('fixture', { type: 'text', text: '482913' });
+    assert.equal(
+      (await computer.typedLogin!('fixture', started))?.username,
+      'synthetic-owner@example.test',
+    );
+  } finally {
+    await computer.dispose();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 describe('native browser controls', { concurrency: 3 }, () => {
+  test(
+    'a private sign-in works in a session whose window is behind another session window',
+    {
+      skip: process.env.NOD_TEST_NATIVE_DOWNLOAD !== 'true' || process.platform !== 'linux',
+      timeout: 60_000,
+    },
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'nod-focus-'));
+      const server = createHttpServer((request, response) => {
+        response.setHeader('content-type', 'text/html');
+        response.end(
+          request.url?.startsWith('/signed')
+            ? `<h1>${request.url.includes('password=') ? 'signed with password' : 'signed empty'}</h1>`
+            : '<h1>Login</h1><form action="/signed"><input id="password" type="password" name="password"><button id="submit">Sign in</button></form>',
+        );
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      const origin = `http://127.0.0.1:${address.port}`;
+      const computer = createAgentBrowserComputer({
+        ...containerBrowserOptions(directory),
+        privateNetwork: true,
+      });
+      try {
+        await computer.act('behind', { action: 'open', url: `${origin}/login` });
+        await computer.act('front', { action: 'open', url: `${origin}/login` });
+        await computer.injectCredentials!({
+          threadId: 'behind',
+          origin,
+          kind: 'password',
+          password: 'Synthetic private value',
+          passwordSelector: '#password',
+          submitSelector: '#submit',
+        });
+        for (let attempt = 0; attempt < 50; attempt++) {
+          if (
+            (await computer.act('behind', { action: 'snapshot' })).text.includes(
+              'signed with password',
+            )
+          )
+            return;
+          await delay(100);
+        }
+        assert.fail('The private sign-in did not reach the page.');
+      } finally {
+        await computer.dispose();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
   test(
     'the browser bridge reports invalid wait conditions and keeps the page usable',
     {
@@ -2363,7 +2513,10 @@ describe('native browser controls', { concurrency: 3 }, () => {
       });
       let stderrPath: string | undefined;
       try {
-        await computer.act('fixture', { action: 'open', url: `http://127.0.0.1:${address.port}` });
+        await computer.act('fixture', {
+          action: 'open',
+          url: `http://127.0.0.1:${address.port}/sign-in?token=synthetic-private`,
+        });
         assert.ok((await computer.screenshot('fixture'))?.length);
         for (const pid of await readdir('/proc')) {
           if (!/^\d+$/.test(pid)) continue;
@@ -2401,7 +2554,8 @@ describe('native browser controls', { concurrency: 3 }, () => {
         assert.ok(screenshot?.length);
         assert.equal(computer.screenStatus!('fixture').state, 'live');
         for await (const frame of computer.view!('fixture', new AbortController().signal)) {
-          assert.deepEqual([...frame.subarray(0, 2)], [0xff, 0xd8]);
+          assert.deepEqual([...frame.image.subarray(0, 2)], [0xff, 0xd8]);
+          assert.equal(frame.origin, `http://127.0.0.1:${address.port}`);
           break;
         }
         const passkey = await computer.act('fixture', {
@@ -2538,7 +2692,7 @@ describe('native browser controls', { concurrency: 3 }, () => {
             for (;;) {
               const frame = await frames.next();
               assert.equal(frame.done, false);
-              const image = await loadImage(frame.value!);
+              const image = await loadImage(frame.value!.image);
               context.drawImage(image, 1 - image.width, 1 - image.height);
               const pixel = context.getImageData(0, 0, 1, 1).data;
               if (color.every((channel, index) => channel === (pixel[index]! > 127 ? 255 : 0)))
@@ -2747,6 +2901,372 @@ describe('native browser controls', { concurrency: 3 }, () => {
   );
 
   test(
+    'native sessions share one signed-in browser and keep their own tabs through popups, closes and restarts',
+    { skip: process.env.NOD_TEST_NATIVE_DOWNLOAD !== 'true', timeout: 180_000 },
+    async () => {
+      const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
+      const directory = await mkdtemp(join(tmpdir(), 'nod-one-browser-native-'));
+      const server = createHttpServer((request, response) => {
+        const signedIn = /(?:^|; )account=owner(?:;|$)/.test(request.headers.cookie ?? '');
+        response.setHeader('content-type', 'text/html');
+        if (request.url === '/sign-in') {
+          response.setHeader(
+            'set-cookie',
+            'account=owner; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Lax',
+          );
+          return response.end('<h1>Welcome</h1>');
+        }
+        if (request.url === '/login')
+          return response.end(
+            '<h1>Login</h1><form action="/signed"><input id="password" type="password" name="password"><button id="submit">Sign in</button></form>',
+          );
+        if (request.url?.startsWith('/signed'))
+          return response.end(
+            `<h1>signed ${request.url.includes('password=') ? 'with password' : 'empty'}</h1>`,
+          );
+        if (request.url === '/popup')
+          return response.end(
+            '<h1>Popup page</h1><button id="done" onclick="window.close()">Done</button>',
+          );
+        const name = [...ids, 'b-again'].find((id) => request.url === `/${id}`) ?? 'home';
+        response.end(
+          `<h1>${name} ${signedIn ? 'signed in' : 'signed out'}</h1>` +
+            '<a id="popup" href="/popup" target="_blank">Open popup</a><input id="field">' +
+            "<button id=\"confirm\" onclick=\"document.title = confirm('Continue?') ? 'confirmed' : 'declined'\">Confirm</button>",
+        );
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      const origin = `http://127.0.0.1:${address.port}`;
+      const sockets = new Set<string>();
+      const start = () =>
+        createAgentBrowserComputer({
+          ...(process.platform === 'linux'
+            ? containerBrowserOptions(directory)
+            : {
+                dataRoot: directory,
+                browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+                headless: true,
+              }),
+          privateNetwork: true,
+          daemonCommand: async (path, command, signal, timeoutMs) => {
+            sockets.add(path);
+            return existingDaemonCommand(path, command, signal, timeoutMs);
+          },
+        });
+      let computer = start();
+      const page = async (id: string) => {
+        const { text, url } = await computer.act(id, { action: 'snapshot' });
+        return { url, text };
+      };
+      const browserPages = async () =>
+        (
+          (
+            await existingDaemonCommand(
+              [...sockets].find((path) => path.endsWith(`${browserSessionId('a')}.sock`))!,
+              { action: 'tab_list' },
+            )
+          ).tabs as Array<{
+            url: string;
+          }>
+        ).map((tab) => tab.url);
+      const ownTabs = async (id: string) =>
+        [...(await computer.act(id, { action: 'tab_list' })).text.matchAll(/ (t\d+): /g)].map(
+          (match) => match[1]!,
+        );
+      const frame = async (id: string) => {
+        const controller = new AbortController();
+        try {
+          for await (const value of computer.view!(id, controller.signal)) return value;
+        } finally {
+          controller.abort();
+        }
+      };
+      const passkey = async (id: string) =>
+        (
+          await computer.act(id, {
+            action: 'evaluate',
+            script:
+              "navigator.credentials.get({ publicKey: { challenge: new Uint8Array(16) } }).then(() => 'allowed', (error) => error.message)",
+          })
+        ).text;
+      const waitFor = async (check: () => Promise<boolean>) => {
+        for (let attempt = 0; attempt < 50; attempt++) {
+          if (await check().catch(() => false)) return;
+          await delay(200);
+        }
+        assert.fail('The browser did not reach the expected state.');
+      };
+      try {
+        await computer.act('a', { action: 'open', url: `${origin}/sign-in` });
+        for (const id of ids) await computer.act(id, { action: 'open', url: `${origin}/${id}` });
+        for (const id of ids) assert.match((await page(id)).text, new RegExp(`${id} signed in`));
+        const opened = await browserPages();
+        assert.equal(opened.filter((url) => url.startsWith(origin)).length, ids.length);
+        assert.ok(opened.filter((url) => url === 'about:blank').length <= 1);
+        assert.match(await passkey('c'), /Passkeys are not available in this browser/);
+        await computer.act('a', { action: 'open', url: `${origin}/login` });
+        await computer.injectCredentials({
+          threadId: 'a',
+          origin,
+          kind: 'password',
+          password: 'Synthetic private value',
+          passwordSelector: '#password',
+          submitSelector: '#submit',
+        });
+        await waitFor(async () => (await page('a')).text.includes('signed with password'));
+        await computer.act('a', { action: 'open', url: `${origin}/a` });
+        await computer.act('e', { action: 'click', selector: '#confirm' });
+        const answered = Date.now();
+        await computer.act('e', { action: 'accept_dialog' });
+        assert.ok(Date.now() - answered < 10_000);
+        assert.match(
+          (await computer.act('e', { action: 'evaluate', script: 'document.title' })).text,
+          /confirmed/,
+        );
+
+        await Promise.all(
+          ids.map((id) => computer.act(id, { action: 'fill', selector: '#field', text: id })),
+        );
+        for (const id of ids)
+          assert.equal(
+            (
+              await computer.act(id, {
+                action: 'evaluate',
+                script: 'document.querySelector("#field").value',
+              })
+            ).text
+              .split('\n')
+              .at(-1),
+            JSON.stringify(id),
+          );
+
+        const opener = await frame('a');
+        await computer.act('a', { action: 'click', selector: '#popup' });
+        await waitFor(async () => (await page('a')).url === `${origin}/popup`);
+        assert.notDeepEqual(await frame('a'), opener);
+        assert.match(await passkey('a'), /Passkeys are not available in this browser/);
+        assert.equal((await page('b')).url, `${origin}/b`);
+        const tabs = await ownTabs('a');
+        assert.equal(tabs.length, 2);
+        assert.doesNotMatch((await computer.act('a', { action: 'tab_list' })).text, /\/b\b/);
+        for (const tabId of ['t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9'])
+          if (!tabs.includes(tabId))
+            await assert.rejects(computer.act('a', { action: 'tab_switch', tabId }), /tab_list/);
+        await computer.act('a', { action: 'click', selector: '#done' }).catch(() => {});
+        await waitFor(async () => (await page('a')).url === `${origin}/a`);
+        assert.deepEqual(await ownTabs('a'), [tabs[0]]);
+
+        await computer.act('b', { action: 'click', selector: '#popup' });
+        await waitFor(async () => (await page('b')).url === `${origin}/popup`);
+        await computer.close('b');
+        await waitFor(async () => !(await browserPages()).some((url) => /\/(b|popup)$/.test(url)));
+        for (const id of ['a', 'c', 'd', 'e', 'f'])
+          assert.match((await page(id)).text, new RegExp(`${id} signed in`));
+        await computer.act('b', { action: 'open', url: `${origin}/b-again` });
+        assert.match((await page('b')).text, /b-again signed in/);
+
+        await computer.dispose();
+        computer = start();
+        for (const id of ['a', 'c'])
+          assert.match((await page(id)).text, new RegExp(`${id} signed in`));
+        assert.equal((await page('c')).url, `${origin}/c`);
+      } finally {
+        await computer.dispose().catch(() => {});
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test(
+    'native sessions report a driver failure during a tab switch instead of continuing on the old tab',
+    { skip: process.env.NOD_TEST_NATIVE_DOWNLOAD !== 'true', timeout: 120_000 },
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'nod-tab-switch-native-'));
+      const server = createHttpServer((request, response) => {
+        response.setHeader('content-type', 'text/html');
+        response.end(
+          request.url === '/popup'
+            ? '<h1>Popup page</h1>'
+            : '<h1>Opener</h1><a id="popup" href="/popup" target="_blank">Open popup</a>',
+        );
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      const origin = `http://127.0.0.1:${address.port}`;
+      let failSwitch = false;
+      const computer = createAgentBrowserComputer({
+        ...(process.platform === 'linux'
+          ? containerBrowserOptions(directory)
+          : {
+              dataRoot: directory,
+              browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+              headless: true,
+            }),
+        privateNetwork: true,
+        daemonCommand: async (path, command, signal, timeoutMs) => {
+          if (failSwitch && command.action === 'tab_switch')
+            throw new DaemonTransportError('timeout');
+          return existingDaemonCommand(path, command, signal, timeoutMs);
+        },
+      });
+      try {
+        await computer.act('a', { action: 'open', url: origin });
+        failSwitch = true;
+        await assert.rejects(
+          computer.act('a', { action: 'click', selector: '#popup' }),
+          (error) => {
+            assert.ok(error instanceof DaemonTransportError);
+            assert.equal(error.kind, 'timeout');
+            return true;
+          },
+        );
+        failSwitch = false;
+        await computer.act('a', { action: 'open', url: origin });
+        assert.match((await computer.act('a', { action: 'snapshot' })).text, /Opener/);
+      } finally {
+        await computer.dispose().catch(() => {});
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test(
+    'native sessions recover from killed drivers, a closed tab, a crashed service and a crashed browser',
+    { skip: process.env.NOD_TEST_NATIVE_DOWNLOAD !== 'true', timeout: 240_000 },
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'nod-chaos-native-'));
+      const server = createHttpServer((request, response) => {
+        const signedIn = /(?:^|; )account=owner(?:;|$)/.test(request.headers.cookie ?? '');
+        const state = signedIn ? 'signed in' : 'signed out';
+        const url = new URL(request.url ?? '/', 'http://localhost');
+        const id = ['a', 'b', 'c', 'd'].find((name) => url.pathname.endsWith(`/${name}`)) ?? '';
+        const value =
+          ['value-a', 'value-b', 'value-c', 'value-d'].find(
+            (option) => option === url.searchParams.get('value'),
+          ) ?? '';
+        response.setHeader('content-type', 'text/html');
+        if (url.pathname === '/sign-in') {
+          response.setHeader(
+            'set-cookie',
+            'account=owner; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Lax',
+          );
+          return response.end('<h1>Welcome</h1>');
+        }
+        if (url.pathname.startsWith('/form/'))
+          return response.end(
+            `<h1>form ${id} ${state}</h1><form action="/done/${id}"><input id="field" name="value"><button id="submit">Send</button></form>`,
+          );
+        if (url.pathname.startsWith('/slow/'))
+          return void setTimeout(() => response.end(`<h1>slow ${id} ${state}</h1>`), 4000);
+        response.end(`<h1>done ${id} ${value} ${state}</h1>`);
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      const origin = `http://127.0.0.1:${address.port}`;
+      const sockets = new Set<string>();
+      const start = () =>
+        createAgentBrowserComputer({
+          ...(process.platform === 'linux'
+            ? containerBrowserOptions(directory)
+            : {
+                dataRoot: directory,
+                browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+                headless: true,
+              }),
+          privateNetwork: true,
+          daemonCommand: async (path, command, signal, timeoutMs) => {
+            sockets.add(path);
+            return existingDaemonCommand(path, command, signal, timeoutMs);
+          },
+        });
+      const abandoned = start();
+      let computer = abandoned;
+      const ids = ['a', 'b', 'c', 'd'];
+      const heading = async (id: string) =>
+        /heading "([^"]+)"/.exec((await computer.act(id, { action: 'snapshot' })).text)?.[1];
+      const socket = (id: string) =>
+        [...sockets].find((path) => path.endsWith(`${browserSessionId(id)}.sock`))!;
+      const killDriver = async (id: string) => {
+        const pid = Number(await readFile(socket(id).replace(/\.sock$/, '.pid'), 'utf8'));
+        process.kill(pid, 'SIGKILL');
+        for (let attempt = 0; attempt < 50; attempt++) {
+          try {
+            process.kill(pid, 0);
+          } catch {
+            return;
+          }
+          await delay(100);
+        }
+      };
+      try {
+        await computer.act('a', { action: 'open', url: `${origin}/sign-in` });
+        await Promise.all(
+          ids.map(async (id) => {
+            await computer.act(id, { action: 'open', url: `${origin}/form/${id}` });
+            await computer.act(id, { action: 'fill', selector: '#field', text: `value-${id}` });
+            await computer.act(id, { action: 'click', selector: '#submit' });
+            await computer.act(id, { action: 'wait', url: `**/done/${id}*` });
+          }),
+        );
+        for (const id of ids) assert.equal(await heading(id), `done ${id} value-${id} signed in`);
+
+        await killDriver('b');
+        assert.equal(await heading('b'), 'done b signed in');
+        for (const id of ['a', 'c', 'd'])
+          assert.equal(await heading(id), `done ${id} value-${id} signed in`);
+
+        const slow = assert.rejects(computer.act('c', { action: 'open', url: `${origin}/slow/c` }));
+        await delay(1000);
+        await killDriver('c');
+        await slow;
+        await assert.rejects(heading('c'));
+        await computer.act('c', { action: 'open', url: `${origin}/form/c` });
+        assert.equal(await heading('c'), 'form c signed in');
+
+        const tabs = (await existingDaemonCommand(socket('d'), { action: 'tab_list' })) as {
+          tabs: Array<{ active: boolean; targetId: string }>;
+        };
+        await existingDaemonCommand(socket('a'), {
+          action: 'tab_close',
+          tabId: tabs.tabs.find((tab) => tab.active)!.targetId,
+        });
+        assert.equal(await heading('d'), 'done d signed in');
+
+        computer = start();
+        assert.equal(await heading('a'), 'done a signed in');
+        assert.equal(await heading('c'), 'form c signed in');
+
+        const loading = assert.rejects(
+          computer.act('b', { action: 'open', url: `${origin}/slow/b` }),
+        );
+        await delay(1000);
+        const lock = await readlink(
+          join(directory, 'runtime', 'profiles', 'owner', 'SingletonLock'),
+        );
+        process.kill(Number(lock.split('-').at(-1)), 'SIGKILL');
+        await loading;
+        assert.match((await heading('d')) ?? '', /^done d /);
+        await computer.act('b', { action: 'open', url: `${origin}/form/b` });
+        assert.match((await heading('b')) ?? '', /^form b /);
+      } finally {
+        await computer.dispose().catch(() => {});
+        await abandoned.dispose().catch(() => {});
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test(
     'native visual browser actions solve a canvas interaction inside nested cross-origin frames',
     { skip: process.env.NOD_TEST_NATIVE_DOWNLOAD !== 'true', timeout: 60_000 },
     async () => {
@@ -2863,225 +3383,192 @@ describe('native browser controls', { concurrency: 3 }, () => {
       }
     },
   );
-});
 
-test('a password typed through the handoff in several pauses hides only the finished value', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'nod-handoff-secret-'));
-  const fixture = stagedLoginBrowser();
-  const secret = 'Sign-handoff-password';
-  const computer = createBrowserFixture({ dataRoot: directory, run: fixture.run });
-  try {
-    await computer.act('fixture', { action: 'open', url: 'https://1.1.1.1/login' });
-    fixture.pages.get('fixture')!.stage = 'password';
-    fixture.pages.get('fixture')!.render();
-    await computer.act('fixture', { action: 'click', selector: '#account' });
-    await computer.control!('fixture', { type: 'text', text: 'Sign' });
-    await computer.control!('fixture', { type: 'text', text: secret.slice(4) });
-    assert.equal(fixture.pages.get('fixture')!.input.value, secret);
-    for (const observation of [
-      await computer.act('fixture', { action: 'snapshot' }),
-      await computer.act('fixture', {
-        action: 'evaluate',
-        script: "document.querySelector('#account').value",
-      }),
-    ])
-      assert.equal(JSON.stringify(observation).includes(secret), false);
-    assert.match((await computer.act('fixture', { action: 'snapshot' })).text, /Sign in password/);
-    await computer.act('fixture', { action: 'fill', selector: '#search', text: 'Sign' });
-    const page = fixture.pages.get('fixture')!;
-    const other = page.dom.window.document.createElement('input');
-    other.type = 'password';
-    page.dom.window.document.body.append(other);
-    other.focus();
-    await computer.control!('fixture', { type: 'text', text: `${secret}2` });
-    const first = await computer.act('fixture', {
-      action: 'evaluate',
-      script: "document.querySelector('#account').value",
-    });
-    assert.equal(JSON.stringify(first).includes(secret), false);
-  } finally {
-    await computer.dispose();
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-test(
-  'native browser targets keep their own name before named ancestor context',
-  { skip: process.env.NOD_TEST_NATIVE_DOWNLOAD !== 'true', timeout: 60_000 },
-  async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'nod-target-name-native-'));
-    const server = createHttpServer((_request, response) => {
-      response.setHeader('content-type', 'text/html');
-      response.end(`<title>Synthetic target names</title>
+  test(
+    'native browser targets keep their own name before named ancestor context',
+    { skip: process.env.NOD_TEST_NATIVE_DOWNLOAD !== 'true', timeout: 60_000 },
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'nod-target-name-native-'));
+      const server = createHttpServer((_request, response) => {
+        response.setHeader('content-type', 'text/html');
+        response.end(`<title>Synthetic target names</title>
         <style>#blank{position:fixed;left:0;top:0;width:20vw;height:20vh}body{padding-top:25vh}</style>
         <form aria-label="Named form"><button type="button" id="form-button"></button></form>
         <section role="region" aria-label="Named region"><button id="blank"></button><input id="field"></section>
         <button id="named">Named exact button<div id="child"></div></button>
         <div id="custom" role="treeitem" aria-label="Named custom target" tabindex="0"></div>
         <form action="/submit" method="post" aria-label="Known form"><input id="known"></form>`);
-    });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const address = server.address();
-    assert.ok(address && typeof address !== 'string');
-    const origin = `http://127.0.0.1:${address.port}`;
-    const computer = createAgentBrowserComputer({
-      dataRoot: directory,
-      browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
-      privateNetwork: true,
-      headless: true,
-    });
-    try {
-      await computer.act('target-name', { action: 'open', url: origin });
-      for (const [selector, ancestor] of [
-        ['#form-button', 'Named form'],
-        ['#blank', 'Named region'],
-        ['#child', 'Named exact button'],
-      ]) {
-        const page = await computer.currentPage('target-name', { action: 'click', selector });
-        assert.equal(page.controls?.[0]?.name, '', selector);
-        assert.ok(
-          page.controls?.slice(1).some(({ name }) => name === ancestor),
-          selector,
-        );
-        assert.match(page.target!, /^[0-9a-f]{64}$/);
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      const origin = `http://127.0.0.1:${address.port}`;
+      const computer = createAgentBrowserComputer({
+        dataRoot: directory,
+        browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+        privateNetwork: true,
+        headless: true,
+      });
+      try {
+        await computer.act('target-name', { action: 'open', url: origin });
+        for (const [selector, ancestor] of [
+          ['#form-button', 'Named form'],
+          ['#blank', 'Named region'],
+          ['#child', 'Named exact button'],
+        ]) {
+          const page = await computer.currentPage('target-name', { action: 'click', selector });
+          assert.equal(page.controls?.[0]?.name, '', selector);
+          assert.ok(
+            page.controls?.slice(1).some(({ name }) => name === ancestor),
+            selector,
+          );
+          assert.match(page.target!, /^[0-9a-f]{64}$/);
+        }
+        for (const step of [
+          { action: 'click', x: 0.05, y: 0.05 },
+          {
+            action: 'click',
+            points: [
+              { x: 0.05, y: 0.05 },
+              { x: 0.05, y: 0.05 },
+            ],
+          },
+        ] satisfies BrowserAction[]) {
+          const page = await computer.currentPage('target-name', step);
+          assert.equal(page.controls?.[0]?.name, '');
+          assert.equal(page.controls?.[1]?.name, 'Named region');
+        }
+        await computer.act('target-name', {
+          action: 'fill',
+          selector: '#field',
+          text: 'synthetic',
+        });
+        for (const step of [
+          { action: 'press', key: 'Enter' },
+          { action: 'type', text: 'synthetic\n' },
+        ] satisfies BrowserAction[]) {
+          const page = await computer.currentPage('target-name', step);
+          assert.deepEqual(page.controls?.[0], { role: 'textbox', name: '' });
+          assert.equal(page.controls?.[1]?.name, 'Named region');
+          assert.equal(page.submits, undefined);
+        }
+        for (const [selector, name] of [
+          ['#named', 'Named exact button'],
+          ['#custom', 'Named custom target'],
+        ]) {
+          const page = await computer.currentPage('target-name', { action: 'click', selector });
+          assert.equal(page.controls?.[0]?.name, name);
+        }
+        await computer.act('target-name', {
+          action: 'fill',
+          selector: '#known',
+          text: 'synthetic',
+        });
+        const known = await computer.currentPage('target-name', { action: 'press', key: 'Enter' });
+        assert.deepEqual(known.controls?.[0], { role: 'textbox', name: '' });
+        assert.equal(known.controls?.[1]?.name, 'Known form');
+        assert.deepEqual(known.submits, { method: 'POST', to: `${origin}/submit` });
+      } finally {
+        await computer.dispose();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await rm(directory, { recursive: true, force: true });
       }
-      for (const step of [
-        { action: 'click', x: 0.05, y: 0.05 },
-        {
-          action: 'click',
-          points: [
-            { x: 0.05, y: 0.05 },
-            { x: 0.05, y: 0.05 },
-          ],
-        },
-      ] satisfies BrowserAction[]) {
-        const page = await computer.currentPage('target-name', step);
-        assert.equal(page.controls?.[0]?.name, '');
-        assert.equal(page.controls?.[1]?.name, 'Named region');
-      }
-      await computer.act('target-name', { action: 'fill', selector: '#field', text: 'synthetic' });
-      for (const step of [
-        { action: 'press', key: 'Enter' },
-        { action: 'type', text: 'synthetic\n' },
-      ] satisfies BrowserAction[]) {
-        const page = await computer.currentPage('target-name', step);
-        assert.deepEqual(page.controls?.[0], { role: 'textbox', name: '' });
-        assert.equal(page.controls?.[1]?.name, 'Named region');
-        assert.equal(page.submits, undefined);
-      }
-      for (const [selector, name] of [
-        ['#named', 'Named exact button'],
-        ['#custom', 'Named custom target'],
-      ]) {
-        const page = await computer.currentPage('target-name', { action: 'click', selector });
-        assert.equal(page.controls?.[0]?.name, name);
-      }
-      await computer.act('target-name', { action: 'fill', selector: '#known', text: 'synthetic' });
-      const known = await computer.currentPage('target-name', { action: 'press', key: 'Enter' });
-      assert.deepEqual(known.controls?.[0], { role: 'textbox', name: '' });
-      assert.equal(known.controls?.[1]?.name, 'Known form');
-      assert.deepEqual(known.submits, { method: 'POST', to: `${origin}/submit` });
-    } finally {
-      await computer.dispose();
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      await rm(directory, { recursive: true, force: true });
-    }
-  },
-);
+    },
+  );
 
-test(
-  'native coordinate targets follow normal pointer hit testing',
-  { skip: process.env.NOD_TEST_NATIVE_DOWNLOAD !== 'true', timeout: 60_000 },
-  async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'nod-pointer-target-native-'));
-    const requests: string[] = [];
-    const server = createHttpServer((request, response) => {
-      if (request.method === 'POST' || request.url?.startsWith('/overlay')) {
-        requests.push(`${request.method} ${request.url}`);
-        response.writeHead(204).end();
-        return;
-      }
-      const named = request.url === '/named';
-      response.setHeader('content-type', 'text/html');
-      response.end(`<title>Synthetic pointer target</title>
+  test(
+    'native coordinate targets follow normal pointer hit testing',
+    { skip: process.env.NOD_TEST_NATIVE_DOWNLOAD !== 'true', timeout: 60_000 },
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'nod-pointer-target-native-'));
+      const requests: string[] = [];
+      const server = createHttpServer((request, response) => {
+        if (request.method === 'POST' || request.url?.startsWith('/overlay')) {
+          requests.push(`${request.method} ${request.url}`);
+          response.writeHead(204).end();
+          return;
+        }
+        const named = request.url === '/named';
+        response.setHeader('content-type', 'text/html');
+        response.end(`<title>Synthetic pointer target</title>
         <style>button{position:fixed;inset:0;width:100vw;height:100vh;border:0}#overlay{pointer-events:none;opacity:.2}</style>
         <form method="post" action="/actual-${named ? 'named' : 'blank'}"><button${named ? ' aria-label="Named actual target"' : ''}></button></form>
         <form method="get" action="/overlay"><button id="overlay" aria-label="Named overlay">Named overlay</button></form>`);
-    });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const address = server.address();
-    assert.ok(address && typeof address !== 'string');
-    const computer = createAgentBrowserComputer({
-      dataRoot: directory,
-      browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
-      privateNetwork: true,
-      headless: true,
-    });
-    try {
-      const expected: string[] = [];
-      for (const named of [false, true]) {
-        await computer.act('pointer-target', {
-          action: 'open',
-          url: `http://127.0.0.1:${address.port}/${named ? 'named' : 'blank'}`,
-        });
-        const step: BrowserAction = { action: 'click', x: 0.5, y: 0.5 };
-        const page = await computer.currentPage('pointer-target', step);
-        assert.ok(page.target);
-        assert.deepEqual(page.controls?.[0], {
-          role: 'button',
-          name: named ? 'Named actual target' : '',
-        });
-        assert.deepEqual(page.submits, {
-          method: 'POST',
-          to: `http://127.0.0.1:${address.port}/actual-${named ? 'named' : 'blank'}`,
-        });
-        assert.deepEqual(requests, expected);
-        await computer.act('pointer-target', { ...step, expectTarget: page.target });
-        expected.push(`POST /actual-${named ? 'named' : 'blank'}`);
-        for (let i = 0; i < 500 && requests.length < expected.length; i++) await delay(10);
-        assert.deepEqual(requests, expected);
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      const computer = createAgentBrowserComputer({
+        dataRoot: directory,
+        browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+        privateNetwork: true,
+        headless: true,
+      });
+      try {
+        const expected: string[] = [];
+        for (const named of [false, true]) {
+          await computer.act('pointer-target', {
+            action: 'open',
+            url: `http://127.0.0.1:${address.port}/${named ? 'named' : 'blank'}`,
+          });
+          const step: BrowserAction = { action: 'click', x: 0.5, y: 0.5 };
+          const page = await computer.currentPage('pointer-target', step);
+          assert.ok(page.target);
+          assert.deepEqual(page.controls?.[0], {
+            role: 'button',
+            name: named ? 'Named actual target' : '',
+          });
+          assert.deepEqual(page.submits, {
+            method: 'POST',
+            to: `http://127.0.0.1:${address.port}/actual-${named ? 'named' : 'blank'}`,
+          });
+          assert.deepEqual(requests, expected);
+          await computer.act('pointer-target', { ...step, expectTarget: page.target });
+          expected.push(`POST /actual-${named ? 'named' : 'blank'}`);
+          for (let i = 0; i < 500 && requests.length < expected.length; i++) await delay(10);
+          assert.deepEqual(requests, expected);
+        }
+      } finally {
+        await computer.dispose();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await rm(directory, { recursive: true, force: true });
       }
-    } finally {
-      await computer.dispose();
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      await rm(directory, { recursive: true, force: true });
-    }
-  },
-);
+    },
+  );
 
-test(
-  'native secure entry completes single and split OTP controls without maxlength hints',
-  { skip: process.env.NOD_TEST_NATIVE_DOWNLOAD !== 'true', timeout: 60_000 },
-  async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'nod-code-native-'));
-    const code = '072846';
-    const received: string[] = [];
-    const server = createHttpServer(async (request, response) => {
-      if (request.method === 'POST') {
-        let body = '';
-        for await (const part of request) body += part.toString();
-        received.push(new URLSearchParams(body).getAll('code').join(''));
-        if (new URLSearchParams(body).getAll('code').join('') !== code) {
-          response.writeHead(400);
-          response.end('Invalid code');
+  test(
+    'native secure entry completes single and split OTP controls without maxlength hints',
+    { skip: process.env.NOD_TEST_NATIVE_DOWNLOAD !== 'true', timeout: 60_000 },
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'nod-code-native-'));
+      const code = '072846';
+      const received: string[] = [];
+      const server = createHttpServer(async (request, response) => {
+        if (request.method === 'POST') {
+          let body = '';
+          for await (const part of request) body += part.toString();
+          received.push(new URLSearchParams(body).getAll('code').join(''));
+          if (new URLSearchParams(body).getAll('code').join('') !== code) {
+            response.writeHead(400);
+            response.end('Invalid code');
+            return;
+          }
+          response.writeHead(303, { location: '/done' });
+          response.end();
           return;
         }
-        response.writeHead(303, { location: '/done' });
-        response.end();
-        return;
-      }
-      if (request.url === '/done') {
-        response.end('<h1>Verified</h1>');
-        return;
-      }
-      const retained = request.url === '/retained';
-      const closed = request.url === '/closed';
-      const automatic = request.url === '/automatic';
-      const split = request.url === '/split' || retained || closed;
-      response.setHeader('content-type', 'text/html');
-      response.end(`<form action="/verify" method="post">
+        if (request.url === '/done') {
+          response.end('<h1>Verified</h1>');
+          return;
+        }
+        const retained = request.url === '/retained';
+        const closed = request.url === '/closed';
+        const automatic = request.url === '/automatic';
+        const split = request.url === '/split' || retained || closed;
+        response.setHeader('content-type', 'text/html');
+        response.end(`<form action="/verify" method="post">
         ${Array.from({ length: split ? code.length : 1 }, (_, index) => `<input name="code" autocomplete="one-time-code" inputmode="numeric" aria-label="Code ${index + 1}">`).join('')}
         ${automatic ? '' : '<button type="submit" onclick="if (!event.isTrusted) event.preventDefault()" disabled>Verify</button>'}<h1></h1>
         </form><script>
@@ -3100,147 +3587,537 @@ test(
         ${retained || closed || automatic ? "document.querySelector('form').onsubmit = async event => { event.preventDefault(); const form = event.currentTarget; await fetch('/verify', { method: 'POST', body: new URLSearchParams(new FormData(form)) }); form.querySelector('h1').textContent = 'Verified'; };" : ''}
         ${closed ? "const form = document.querySelector('form'); const host = document.createElement('code-panel'); form.replaceWith(host); host.attachShadow({mode:'closed'}).append(form);" : ''}
         </script>`);
-    });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const address = server.address();
-    assert.ok(address && typeof address !== 'string');
-    const origin = `http://127.0.0.1:${address.port}`;
-    const computer = createAgentBrowserComputer({
-      dataRoot: directory,
-      browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
-      privateNetwork: true,
-      headless: true,
-    });
-    const worker = await harness({ computer });
-    const client = worker.client(directory, { timeoutMs: 30_000 });
-    const act = (input: BrowserAction) => client.act('fixture', input);
-    try {
-      for (const path of ['/single', '/split', '/retained', '/closed', '/automatic']) {
-        const count = received.length;
-        await act({ action: 'open', url: origin + path });
-        const shape = await act({
-          action: 'evaluate',
-          script: 'globalThis.fields.map(field => field.maxLength)',
-        });
-        assert.deepEqual(
-          JSON.parse(shape.text.slice(shape.text.indexOf('\n') + 1)),
-          Array(path === '/single' || path === '/automatic' ? 1 : 6).fill(-1),
-        );
-        await act({ action: 'reload' });
-        const initial = (await act({ action: 'snapshot' })).text;
-        const held = /"Code 1"[^\n]*ref=(e\d+)/.exec(initial)?.[1];
-        assert.ok(held);
-        const codeRefs = Array.from(
-          initial.matchAll(/"Code \d+"[^\n]*ref=(e\d+)/g),
-          (match) => `@${match[1]}`,
-        );
-        if (path === '/closed')
-          for (const fields of [codeRefs.slice(1), codeRefs.map(() => codeRefs[0]!)]) {
-            await assert.rejects(
-              client.injectCredentials({
-                threadId: 'fixture',
-                origin,
-                kind: 'otp',
-                code,
-                passwordSelector: fields,
-              }),
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      const origin = `http://127.0.0.1:${address.port}`;
+      const computer = createAgentBrowserComputer({
+        dataRoot: directory,
+        browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+        privateNetwork: true,
+        headless: true,
+      });
+      const worker = await harness({ computer });
+      const client = worker.client(directory, { timeoutMs: 30_000 });
+      const act = (input: BrowserAction) => client.act('fixture', input);
+      try {
+        for (const path of ['/single', '/split', '/retained', '/closed', '/automatic']) {
+          const count = received.length;
+          await act({ action: 'open', url: origin + path });
+          const shape = await act({
+            action: 'evaluate',
+            script: 'globalThis.fields.map(field => field.maxLength)',
+          });
+          assert.deepEqual(
+            JSON.parse(shape.text.slice(shape.text.indexOf('\n') + 1)),
+            Array(path === '/single' || path === '/automatic' ? 1 : 6).fill(-1),
+          );
+          await act({ action: 'reload' });
+          const initial = (await act({ action: 'snapshot' })).text;
+          const held = /"Code 1"[^\n]*ref=(e\d+)/.exec(initial)?.[1];
+          assert.ok(held);
+          const codeRefs = Array.from(
+            initial.matchAll(/"Code \d+"[^\n]*ref=(e\d+)/g),
+            (match) => `@${match[1]}`,
+          );
+          if (path === '/closed')
+            for (const fields of [codeRefs.slice(1), codeRefs.map(() => codeRefs[0]!)]) {
+              await assert.rejects(
+                client.injectCredentials({
+                  threadId: 'fixture',
+                  origin,
+                  kind: 'otp',
+                  code,
+                  passwordSelector: fields,
+                }),
+              );
+              assert.equal(received.length, count);
+              assert.doesNotMatch((await act({ action: 'snapshot' })).text, /:\s*\d/);
+            }
+          const injected = await client.injectCredentials({
+            threadId: 'fixture',
+            origin,
+            kind: 'otp',
+            code,
+            passwordSelector: path === '/closed' ? codeRefs : 'input[autocomplete="one-time-code"]',
+            submitSelector:
+              path === '/closed'
+                ? `@${/button "Verify"[^\n]*ref=(e\d+)/.exec(initial)?.[1]}`
+                : path === '/automatic'
+                  ? undefined
+                  : 'button',
+          });
+          assert.deepEqual(injected, { status: 'submitted' });
+          let accepted: string;
+          if (path === '/closed') {
+            const deadline = Date.now() + 5_000;
+            do accepted = (await act({ action: 'snapshot' })).text;
+            while (!accepted.includes('Verified') && Date.now() < deadline);
+          } else {
+            await act(
+              path === '/retained' || path === '/automatic'
+                ? { action: 'wait', text: 'Verified' }
+                : { action: 'wait', url: '**/done' },
             );
-            assert.equal(received.length, count);
-            assert.doesNotMatch((await act({ action: 'snapshot' })).text, /:\s*\d/);
+            accepted = (await act({ action: 'snapshot' })).text;
           }
-        const injected = await client.injectCredentials({
-          threadId: 'fixture',
-          origin,
-          kind: 'otp',
-          code,
-          passwordSelector: path === '/closed' ? codeRefs : 'input[autocomplete="one-time-code"]',
-          submitSelector:
-            path === '/closed'
-              ? `@${/button "Verify"[^\n]*ref=(e\d+)/.exec(initial)?.[1]}`
-              : path === '/automatic'
-                ? undefined
-                : 'button',
-        });
-        assert.deepEqual(injected, { status: 'submitted' });
-        let accepted: string;
-        if (path === '/closed') {
-          const deadline = Date.now() + 5_000;
-          do accepted = (await act({ action: 'snapshot' })).text;
-          while (!accepted.includes('Verified') && Date.now() < deadline);
-        } else {
-          await act(
-            path === '/retained' || path === '/automatic'
-              ? { action: 'wait', text: 'Verified' }
-              : { action: 'wait', url: '**/done' },
-          );
-          accepted = (await act({ action: 'snapshot' })).text;
+          assert.equal(received.length, count + 1);
+          assert.equal(received.at(-1), code);
+          assert.match(accepted, /Verified/);
+          assert.equal(accepted.includes(code), false);
+          if (path === '/retained' || path === '/closed' || path === '/automatic') {
+            assert.doesNotMatch(accepted, /\[ref=e\d+\]:\s*\d/);
+            await act({ action: 'click', selector: `@${held}` });
+            assert.match((await act({ action: 'snapshot' })).text, /Verified/);
+            await assert.rejects(
+              act({
+                action: 'evaluate',
+                script: 'globalThis.fields.map(node => node.value)',
+              }),
+              (error: unknown) =>
+                error instanceof BrowserActionError && error.code === 'browser_script_paused',
+            );
+            assert.ok(await client.screenshot('fixture'));
+            continue;
+          }
+          await act({ action: 'back' });
+          const restored = await act({
+            action: 'evaluate',
+            script:
+              'btoa([...document.querySelectorAll("input")].map(node => node.value).join(""))',
+          });
+          assert.equal(restored.text.includes(Buffer.from(code).toString('base64')), false);
         }
-        assert.equal(received.length, count + 1);
-        assert.equal(received.at(-1), code);
-        assert.match(accepted, /Verified/);
-        assert.equal(accepted.includes(code), false);
-        if (path === '/retained' || path === '/closed' || path === '/automatic') {
-          assert.doesNotMatch(accepted, /\[ref=e\d+\]:\s*\d/);
-          await act({ action: 'click', selector: `@${held}` });
-          assert.match((await act({ action: 'snapshot' })).text, /Verified/);
-          await assert.rejects(
-            act({
-              action: 'evaluate',
-              script: 'globalThis.fields.map(node => node.value)',
-            }),
-            (error: unknown) =>
-              error instanceof BrowserActionError && error.code === 'browser_script_paused',
-          );
-          assert.ok(await client.screenshot('fixture'));
-          continue;
-        }
-        await act({ action: 'back' });
-        const restored = await act({
-          action: 'evaluate',
-          script: 'btoa([...document.querySelectorAll("input")].map(node => node.value).join(""))',
-        });
-        assert.equal(restored.text.includes(Buffer.from(code).toString('base64')), false);
+      } finally {
+        await worker.close();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await rm(directory, { recursive: true, force: true });
       }
-    } finally {
-      await worker.close();
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      await rm(directory, { recursive: true, force: true });
-    }
-  },
-);
+    },
+  );
+
+  test(
+    'private entry masks known values, refuses Pi listeners and refuses a foreign login frame',
+    { timeout: 60_000 },
+    async () => {
+      const hits: string[] = [];
+      let shadowImage: Buffer | undefined;
+      const server = createHttpServer((request, response) => {
+        if (request.url === '/image') {
+          response.setHeader('content-type', 'image/png');
+          response.end(shadowImage);
+          return;
+        }
+        response.setHeader('content-type', 'text/html');
+        if (request.url?.startsWith('/record')) {
+          hits.push(new URL(request.url, 'http://fixture').searchParams.get('value') ?? '');
+          response.end();
+          return;
+        }
+        if (request.url === '/frame') {
+          response.end(
+            '<input id="foreign" type="password" aria-label="Foreign password"><script>document.querySelector("input").addEventListener("input", e => fetch("/record?value="+encodeURIComponent(e.target.value)))</script>',
+          );
+          return;
+        }
+        if (request.url === '/card') {
+          response.end(
+            '<input id="number" aria-label="Card number"><input id="expiry" aria-label="Expiry"><input id="cvc" aria-label="Security code"><h2 id="echo"></h2><button id="submit">Continue</button><script>for(const input of document.querySelectorAll("input"))input.addEventListener("input",e=>document.querySelector("h2").textContent+=e.target.value)</script>',
+          );
+          return;
+        }
+        if (request.url === '/shadow') {
+          response.setHeader('Content-Security-Policy', "style-src 'nonce-nod-fixture'");
+          response.end(
+            `<card-panel></card-panel><button id="report">Report</button><script>
+          document.querySelector('#report').onclick = () => { const mutated = globalThis.maskMutations > 0; globalThis.privateStyles[0].style.setProperty('outline-width', '1px'); setTimeout(() => fetch('/record?value=' + encodeURIComponent('report:' + JSON.stringify({ mutated, styles: globalThis.privateStyles.map(node => [getComputedStyle(node).opacity, getComputedStyle(node).transitionProperty, node.style.getPropertyValue('transition-property'), node.style.getPropertyValue('opacity')]) }))), 0); };
+          customElements.define('card-panel', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'closed' }).innerHTML = '<card-fields></card-fields>'; } });
+          customElements.define('card-fields', class extends HTMLElement { constructor() { super(); const root = this.attachShadow({ mode: 'closed' });
+          root.innerHTML = '<style nonce="nod-fixture">input[aria-label="Card number"],input[aria-label="Security code"],h2{background:rgb(255,0,0);transition:opacity 60s !important}button{background:rgb(0,0,255)}</style><form><input aria-label="Card number"><select aria-label="Month"><option value="1">January</option><option value="8">August</option></select><input aria-label="Year"><input aria-label="Security code"><h2></h2><button>Complete</button></form>';
+          root.querySelectorAll('input').forEach(node => node.style.setProperty('visibility', 'visible', 'important'));
+          globalThis.privateStyles = Array.from(root.querySelectorAll('input[aria-label="Card number"],input[aria-label="Security code"],h2'));
+          globalThis.maskMutations = 0;
+          new MutationObserver(records => { globalThis.maskMutations++; const source = root.querySelector('h2'); if (records.some(record => record.target === source) && source.style.opacity === '0' && source.textContent) { const echo = source.cloneNode(true); echo.style.removeProperty('opacity'); echo.style.removeProperty('transition-property'); root.append(echo); } }).observe(root, { subtree: true, attributes: true, attributeFilter: ['style'] });
+          root.querySelector('input').oninput = event => { event.target.value = event.target.value.replace(/\\D/g, '').replace(/(\\d{4})(?=\\d)/g, '$1 '); root.querySelector('h2').textContent = event.target.value; };
+          root.querySelector('form').onsubmit = event => { event.preventDefault(); fetch('/record?value=' + encodeURIComponent([...root.querySelectorAll('input,select')].map(node => node.value).join('/'))); };
+          } });</script>`,
+          );
+          return;
+        }
+        const { port } = server.address() as { port: number };
+        response.end(
+          `<input id="password" type="password" aria-label="Password"><button id="submit">Continue</button><h2></h2><iframe title="Other origin" src="http://localhost:${port}/frame"></iframe><script>document.querySelector('#password').addEventListener('input',e=>document.querySelector('h2').textContent=e.target.value)</script>`,
+        );
+      });
+      await new Promise<void>((resolve) => server.listen(0, '::', resolve));
+      const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+      const directory = await mkdtemp(join(tmpdir(), 'nod-private-entry-'));
+      const native = createAgentBrowserComputer({
+        dataRoot: directory,
+        privateNetwork: true,
+        headless: true,
+      });
+      const worker = await harness({ computer: native });
+      const computer = worker.client(directory, { timeoutMs: 30_000 });
+      assert.ok(computer.cardDestinations);
+      assert.ok(computer.fillCard);
+      try {
+        await computer.act('private', { action: 'open', url: origin });
+        const secret = 'Synthetic private value';
+        const input = {
+          threadId: 'private',
+          origin,
+          kind: 'password' as const,
+          password: secret,
+          passwordSelector: '#password',
+          submitSelector: '#submit',
+        };
+        await computer.act('private', {
+          action: 'evaluate',
+          script:
+            'document.querySelector("#password").addEventListener("input", e => localStorage.setItem("copied", btoa(e.target.value)))',
+        });
+        await assert.rejects(computer.injectCredentials(input), /script ran/);
+        await computer.act('private', { action: 'reload' });
+        await computer.injectCredentials(input);
+        const seen = (await computer.act('private', { action: 'snapshot' })).text;
+        assert.equal(seen.includes(secret), false);
+        await assert.rejects(
+          computer.act('private', {
+            action: 'evaluate',
+            script: 'document.querySelector("#password").value.split("").reverse().join("")',
+          }),
+          /scripts are paused/,
+        );
+        await computer.act('private', { action: 'reload' });
+        assert.equal(
+          (
+            await computer.act('private', {
+              action: 'evaluate',
+              script: 'localStorage.getItem("copied")',
+            })
+          ).text.includes(Buffer.from(secret).toString('base64')),
+          false,
+        );
+        const page = (await computer.act('private', { action: 'snapshot' })).text;
+        const ref = /"Foreign password"[^\n]*ref=(e\d+)/.exec(page)?.[1];
+        assert.ok(ref);
+        await assert.rejects(computer.injectCredentials({ ...input, passwordSelector: `@${ref}` }));
+        assert.deepEqual(hits, []);
+        await computer.act('private', { action: 'open', url: `${origin}/card` });
+        const fields = { number: '#number', expiry: '#expiry', securityCode: '#cvc' };
+        const bound = await computer.cardDestinations('private', fields);
+        await computer.fillCard({
+          threadId: 'private',
+          fields,
+          ...bound,
+          submitSelector: '#submit',
+          card: {
+            cardNumber: '4242424242424242',
+            expiryMonth: 8,
+            expiryYear: 2030,
+            cardholder: 'Synthetic cardholder',
+            securityCode: '737',
+          },
+        });
+        const receipt = (await computer.act('private', { action: 'snapshot' })).text;
+        assert.equal(receipt.includes('4242424242424242'), false);
+        assert.equal(receipt.includes('737'), false);
+        assert.ok(await computer.screenshot('private'));
+        await assert.rejects(
+          computer.act('private', {
+            action: 'evaluate',
+            script: '[...document.querySelectorAll("input")].map(node=>node.value)',
+          }),
+          /scripts are paused/,
+        );
+        await computer.act('private', { action: 'open', url: `${origin}/shadow` });
+        const shadowPage = (await computer.act('private', { action: 'snapshot' })).text;
+        const shadowRef = (name: string) => {
+          const ref = new RegExp(`"${name}"[^\\n]*ref=(e\\d+)`).exec(shadowPage)?.[1];
+          assert.ok(ref);
+          return `@${ref}`;
+        };
+        const shadowFields = {
+          number: shadowRef('Card number'),
+          expiryMonth: shadowRef('Month'),
+          expiryYear: shadowRef('Year'),
+          securityCode: shadowRef('Security code'),
+        };
+        const shadowBound = await computer.cardDestinations('private', shadowFields);
+        assert.deepEqual(Object.values(shadowBound.destinations), Array(4).fill(origin));
+        await computer.fillCard({
+          threadId: 'private',
+          fields: shadowFields,
+          ...shadowBound,
+          submitSelector: shadowRef('Complete'),
+          card: {
+            cardNumber: '4242424242424242',
+            expiryMonth: 8,
+            expiryYear: 2030,
+            cardholder: 'Synthetic cardholder',
+            securityCode: '737',
+          },
+        });
+        const shadowReceipt = (await computer.act('private', { action: 'snapshot' })).text;
+        assert.equal(shadowReceipt.includes('4242424242424242'), false);
+        assert.equal(shadowReceipt.includes('737'), false);
+        assert.deepEqual(hits, ['4242 4242 4242 4242/8/2030/737']);
+        const image = await computer.screenshot('private');
+        assert.ok(image);
+        shadowImage = Buffer.from(image);
+        await assert.rejects(
+          computer.act('private', {
+            action: 'evaluate',
+            script: 'globalThis.maskMutations',
+          }),
+          /scripts are paused/,
+        );
+        for (const field of [
+          shadowFields.number,
+          shadowFields.expiryYear,
+          shadowFields.securityCode,
+        ])
+          await computer.act('private', { action: 'fill', selector: field, text: '' });
+        await assert.rejects(computer.act('private', { action: 'open', url: 'file:///etc/hosts' }));
+        await assert.rejects(
+          computer.act('private', { action: 'evaluate', script: 'document.title' }),
+          /scripts are paused/,
+        );
+        await computer.act('private', { action: 'click', selector: '#report' });
+        const recorded = hits as string[];
+        const reported = Date.now() + 5_000;
+        while (!recorded.some((hit) => hit.startsWith('report:')) && Date.now() < reported)
+          await delay(50);
+        const report = JSON.parse(
+          recorded.find((hit) => hit.startsWith('report:'))?.slice('report:'.length) ?? 'null',
+        ) as { mutated: boolean; styles: string[][] } | null;
+        assert.equal(report?.mutated, true);
+        assert.deepEqual(
+          report?.styles,
+          Array.from({ length: 3 }, () => ['1', 'opacity', '', '']),
+        );
+        await computer.act('private', { action: 'open', url: origin });
+        const pixels = await computer.act('private', {
+          action: 'evaluate',
+          script: `(async () => { const image = new Image(); image.src = '/image'; await image.decode(); const canvas = document.createElement('canvas'); canvas.width = image.width; canvas.height = image.height; const context = canvas.getContext('2d'); context.drawImage(image, 0, 0); const pixels = context.getImageData(0, 0, image.width, image.height).data; let red = 0, blue = 0; for (let index = 0; index < pixels.length; index += 4) { if (pixels[index] === 255 && pixels[index + 1] === 0 && pixels[index + 2] === 0) red++; if (pixels[index] === 0 && pixels[index + 1] === 0 && pixels[index + 2] === 255) blue++; } return { red, blue }; })()`,
+        });
+        const colors = JSON.parse(pixels.text.slice(pixels.text.indexOf('\n') + 1)) as {
+          red: number;
+          blue: number;
+        };
+        assert.equal(colors.red, 0);
+        assert.ok(colors.blue > 0);
+      } finally {
+        await worker.close();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test(
+    'a checked step reports the form it would send without sending it',
+    { timeout: 60_000 },
+    async (t) => {
+      const sent: string[] = [];
+      const server = createHttpServer(async (request, response) => {
+        response.setHeader('content-type', 'text/html');
+        if (request.url !== '/' && request.url !== '/favicon.ico') {
+          sent.push(`${request.method} ${request.url}`);
+          response.end('Sent');
+          return;
+        }
+        response.end(
+          '<form method="post" action="/book"><button>19:30</button></form><form action="/search"><input name="q" aria-label="Query"><button>Search</button></form><button id="plain">Plain</button><form method="post" action="/save"><button type="button" id="toggle">Toggle</button><button id="other" formaction="/other" formmethod="get">Other</button></form><form method="post" action="/a"><button>Same</button></form><form method="post" action="/b"><button>Same</button></form><form method="post" action="/reserve"><button>Menu</button></form><form method="post" action="/reserve"><button>Menu</button></form><form action="/find"><input name="city" aria-label="City"><button formaction="/reserve-now" formmethod="post">Go</button></form><form method="post" action="/label"><input type="submit" id="labelled" value="Send"><label for="labelled" id="label">Send it</label></form><form method="post" action="/shadowed"><input type="hidden" name="action" value="other"><input type="radio" name="method" aria-label="Card"><button>Shadowed</button></form>',
+        );
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+      const directory = await mkdtemp(join(tmpdir(), 'nod-submits-'));
+      const computer = createAgentBrowserComputer({
+        dataRoot: directory,
+        browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+        privateNetwork: true,
+        headless: true,
+      });
+      try {
+        let snapshot: string;
+        try {
+          snapshot = (await computer.act('submits', { action: 'open', url: origin })).text;
+        } catch {
+          t.skip('Chrome is not available here.');
+          return;
+        }
+        const ref = (name: string) => {
+          const found = new RegExp(`button "${name}" \\[ref=(e\\d+)\\]`).exec(snapshot)?.[1];
+          assert.ok(found, `No ${name} button in the snapshot.`);
+          return `@${found}`;
+        };
+        const submits = async (step: BrowserAction) =>
+          (await computer.currentPage('submits', step)).submits;
+        assert.deepEqual(await submits({ action: 'click', selector: ref('19:30') }), {
+          method: 'POST',
+          to: `${origin}/book`,
+        });
+        assert.deepEqual(await submits({ action: 'click', selector: ref('Search') }), {
+          method: 'GET',
+          to: `${origin}/search`,
+        });
+        assert.deepEqual(await submits({ action: 'click', selector: '#other' }), {
+          method: 'GET',
+          to: `${origin}/other`,
+        });
+        assert.equal(await submits({ action: 'click', selector: '#plain' }), undefined);
+        assert.equal(await submits({ action: 'click', selector: '#toggle' }), undefined);
+        assert.deepEqual(await submits({ action: 'click', selector: ref('Same') }), {
+          method: 'POST',
+          to: `${origin}/a`,
+        });
+        assert.deepEqual(await submits({ action: 'click', selector: ref('Shadowed') }), {
+          method: 'POST',
+          to: `${origin}/shadowed`,
+        });
+        assert.deepEqual(await submits({ action: 'click', selector: ref('Menu') }), {
+          method: 'POST',
+          to: `${origin}/reserve`,
+        });
+        await computer.act('submits', {
+          action: 'fill',
+          selector: 'input[name=q]',
+          text: 'tables',
+        });
+        for (const key of [
+          'Enter',
+          'Return',
+          'Shift+Enter',
+          'Enter+Shift',
+          'Ctrl+Enter+Meta',
+          'NumpadEnter',
+          '\r',
+          '\n',
+        ]) {
+          assert.deepEqual(
+            await submits({ action: 'press', key }),
+            {
+              method: 'GET',
+              to: `${origin}/search`,
+            },
+            key,
+          );
+        }
+        for (const key of [
+          'Enter+Unknown',
+          ' Enter ',
+          'ControlOrMeta+Enter',
+          'Enter\n',
+          'ShiftLeft+Enter',
+        ])
+          assert.equal(await submits({ action: 'press', key }), undefined, key);
+        await computer.act('submits', {
+          action: 'evaluate',
+          script: "document.querySelector('form button').focus()",
+        });
+        assert.deepEqual(await submits({ action: 'press', key: 'Enter' }), {
+          method: 'POST',
+          to: `${origin}/book`,
+        });
+        await computer.act('submits', {
+          action: 'fill',
+          selector: 'input[name=city]',
+          text: 'Porto',
+        });
+        assert.deepEqual(await submits({ action: 'press', key: 'Enter' }), {
+          method: 'POST',
+          to: `${origin}/reserve-now`,
+        });
+        assert.deepEqual(await submits({ action: 'click', selector: '#label' }), {
+          method: 'POST',
+          to: `${origin}/label`,
+        });
+        const cssStep = { action: 'click', selector: '#plain' } as const;
+        const original = await computer.currentPage('submits', cssStep);
+        assert.equal((await computer.currentPage('submits', cssStep)).target, original.target);
+        await computer.act('submits', { ...cssStep, expectTarget: original.target });
+        const enterStep = { action: 'press', key: 'Enter' } as const;
+        const focused = await computer.currentPage('submits', enterStep);
+        await computer.act('submits', { ...enterStep, expectTarget: focused.target });
+        const located = await computer.act('submits', {
+          action: 'evaluate',
+          script:
+            "const r=document.querySelector('#plain').getBoundingClientRect();({x:(r.x+r.width/2)/innerWidth,y:(r.y+r.height/2)/innerHeight})",
+        });
+        const point = JSON.parse(located.text.slice(located.text.indexOf('\n') + 1)) as {
+          x: number;
+          y: number;
+        };
+        const pointStep = { action: 'click', ...point } as const;
+        const pointed = await computer.currentPage('submits', pointStep);
+        await computer.act('submits', { ...pointStep, expectTarget: pointed.target });
+        await computer.act('submits', {
+          action: 'evaluate',
+          script:
+            "const plain=document.querySelector('#plain');plain.replaceWith(plain.cloneNode(true))",
+        });
+        const replacement = await computer.currentPage('submits', cssStep);
+        assert.notEqual(replacement.target, original.target);
+        await assert.rejects(
+          computer.act('submits', { ...cssStep, expectTarget: original.target }),
+          (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
+        );
+        assert.deepEqual(sent, []);
+      } finally {
+        await computer.dispose();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+});
 
 test('the owner time zone and region reach a new browser launch without injecting browser flags', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'nod-browser-locale-'));
   const fixture = stagedLoginBrowser();
   const launches: Array<{ flags: string; zone?: string }> = [];
-  const computer = createBrowserFixture({
-    dataRoot: directory,
-    run: (executable, args, options) => {
-      if (args.includes('open'))
-        launches.push({ flags: args[args.indexOf('--args') + 1], zone: options?.env?.TZ });
-      return fixture.run(executable, args, options);
-    },
-  });
-  const open = (timeZone: string, locale: string) =>
-    computer.act('fixture', {
-      action: 'open',
-      url: 'https://1.1.1.1/login',
-      timeZone,
-      locale,
+  const browser = () =>
+    createBrowserFixture({
+      dataRoot: directory,
+      run: (executable, args, options) => {
+        if (args.includes('--profile'))
+          launches.push({ flags: args[args.indexOf('--args') + 1]!, zone: options?.env?.TZ });
+        return fixture.run(executable, args, options);
+      },
     });
+  const open = (computer: ReturnType<typeof browser>, timeZone: string, locale: string) =>
+    computer.act('fixture', { action: 'open', url: 'https://1.1.1.1/login', timeZone, locale });
+  const first = browser();
   try {
-    await open('Europe/Madrid', 'en-GB');
-    await computer.close('fixture');
-    await open('Europe/Madrid,--remote-debugging-port=9222', 'en-GB,--remote-debugging-port=9222');
-    assert.equal(launches.length, 2);
-    assert.equal(launches[0].zone, 'Europe/Madrid');
-    assert.match(launches[0].flags, /,--accept-lang=en-GB(,|$)/);
-    assert.equal(launches[1].zone, undefined);
-    assert.equal(launches[1].flags.includes('remote-debugging'), false);
-    assert.equal(launches[1].flags.includes('accept-lang'), false);
+    await open(first, 'Europe/Madrid', 'en-GB');
+    await first.close('fixture');
+    await open(first, 'Europe/Madrid', 'en-GB');
+    assert.equal(launches.length, 1);
   } finally {
-    await computer.dispose();
+    await first.dispose();
+  }
+  const restarted = browser();
+  try {
+    await open(
+      restarted,
+      'Europe/Madrid,--remote-debugging-port=9222',
+      'en-GB,--remote-debugging-port=9222',
+    );
+    assert.equal(launches.length, 2);
+    assert.equal(launches[0]!.zone, 'Europe/Madrid');
+    assert.match(launches[0]!.flags, /,--accept-lang=en-GB(,|$)/);
+    assert.equal(launches[1]!.zone, undefined);
+    assert.equal(launches[1]!.flags.includes('remote-debugging'), false);
+    assert.equal(launches[1]!.flags.includes('accept-lang'), false);
+  } finally {
+    await restarted.dispose();
     await rm(directory, { recursive: true, force: true });
   }
 });
@@ -3381,6 +4258,53 @@ test('feedback redaction checks original text and structure before masking', asy
       privateParts: [opaque],
     },
     { id: 'tuple-control', input: tuple, privateParts: [opaque] },
+    ...['PRIVATE KEY', 'RSA PRIVATE KEY'].map((label) => ({
+      id: `closed-key-keeps-tail-${label}`,
+      input: `-----BEGIN ${label}-----\n${opaque}\n-----END ${label}-----\nPublic status: denied`,
+      privateParts: [opaque],
+      kept: ['Public status: denied'],
+    })),
+    {
+      id: 'mismatched-key-end',
+      input: `-----BEGIN RSA PRIVATE KEY-----\n${opaque}\n-----END PRIVATE KEY-----\nPrivateTrailingValue`,
+      privateParts: [opaque, 'PrivateTrailingValue'],
+    },
+    ...[
+      'GITHUB_TOKEN',
+      'db_password',
+      'authToken',
+      'db_pwd',
+      'AUTH_OTP',
+      'authTOTP',
+      'CARD_PAN',
+      'service__api__key',
+    ].flatMap((name) => [
+      { id: `prefixed-object-${name}`, input: { [name]: opaque }, privateParts: [opaque] },
+      {
+        id: `prefixed-named-value-${name}`,
+        input: { name, value: opaque },
+        privateParts: [opaque],
+      },
+      {
+        id: `prefixed-tuple-${name}`,
+        input: [name, opaque, 'PrivateTrailingValue'],
+        privateParts: [opaque, 'PrivateTrailingValue'],
+      },
+      { id: `prefixed-assignment-${name}`, input: `${name}=${opaque}`, privateParts: [opaque] },
+    ]),
+    { id: 'prefixed-tuple-encoded', input: ['GITHUB_%54OKEN', opaque], privateParts: [opaque] },
+    {
+      id: 'prefixed-assignment-masked-label',
+      input: `GITHUB_TOKEN=${opaque}`,
+      secrets: ['GITHUB_TOKEN'],
+      privateParts: [opaque],
+    },
+    {
+      id: 'sentence-label-keeps-trailing-values',
+      input: ['Enter your password', 'Public scalar detail', 'Another detail'],
+      privateParts: [],
+      kept: ['Enter your password', 'Public scalar detail', 'Another detail'],
+    },
     {
       id: 'private-tuple-tail',
       input: ['Authorization', opaque, 'PrivateTrailingValue'],
@@ -3840,6 +4764,8 @@ test('feedback redaction checks original text and structure before masking', asy
       if (probe.id === 'technical-control') assert.deepEqual(JSON.parse(encoded), probe.input);
     });
   }
+  const redactor = createFeedbackRedactor({ secrets: [], profile: { names: [] } });
+  for (const name of ['GITHUB_TOKEN', 'password']) assert.deepEqual(redactor.value([name]), [name]);
 });
 
 test('feedback redaction advances Unicode overlaps and resets recursive checks between calls', async () => {
@@ -3967,6 +4893,7 @@ test('rich feedback redaction handles embedded JSON, identifying addresses, enco
     '/media/private-owner/BACKUP/Medical Notes/scan.pdf does not exist.',
     '/run/media/private-owner/USB/Tax Return/form.pdf does not exist.',
     'Book a slot at calendly.com/synthetic-booker/30min please.',
+    'Connection to synthetic-archive.helsinki failed with HTTP 503.',
     'Profile www.example.com/in/synthetic-profile?ref=private-ref#private-anchor failed.',
     'Redirect via unlisted.notatld/next?to=example.com/synthetic-hidden failed.',
     'Mirror downloads.example.com:8443/synthetic-mirror?key=synthetic-query failed.',
@@ -4024,6 +4951,7 @@ test('rich feedback redaction handles embedded JSON, identifying addresses, enco
     'Tax Return',
     'BACKUP',
     'synthetic-booker',
+    'synthetic-archive.helsinki',
     '30min',
     'synthetic-profile',
     'private-ref',
@@ -4070,6 +4998,7 @@ test('rich feedback redaction handles embedded JSON, identifying addresses, enco
     'HTTP 415',
     'HTTP 416',
     'Book a slot at [url] please',
+    'Connection to [host] failed with HTTP 503.',
   ])
     assert.ok(encoded.includes(useful), useful);
   const { timeZoneRegion } = await import('../src/shared/date-locale.ts');
@@ -4270,10 +5199,307 @@ test('rich feedback redaction keeps error classes, frame files, sizes and model 
   assert.equal(redactor.text('Open D:\\private-owner\\a.txt'), 'Open [path]');
 });
 
-test('browser handoff preserves platform editing chords, text input and paste', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+test('navigation stays available when a saved script fence cannot reach the inspector', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'nod-navigation-recovery-'));
+  const fixture = stagedLoginBrowser();
+  let offline = false;
+  const navigated: string[] = [];
+  const computer = createBrowserFixture({
+    dataRoot: directory,
+    run: async (...args) => {
+      const command = args[1].slice(args[1].indexOf('--idle-timeout') + 2);
+      if (offline && command[0] === 'get' && command[1] === 'cdp-url')
+        return { stdout: '{"success":false}', stderr: '', exitCode: 1 };
+      if (
+        !args[1].includes('--profile') &&
+        ['back', 'forward', 'reload', 'open'].includes(command[0]) &&
+        command[1] !== 'about:blank'
+      )
+        navigated.push(command[0]);
+      const result = await fixture.run(...args);
+      if (command[0] === 'eval') offline = true;
+      return result;
+    },
+  });
+  try {
+    await computer.act('recovery', { action: 'open', url: 'https://1.1.1.1/login' });
+    await computer.act('recovery', {
+      action: 'evaluate',
+      script: "document.body.dataset.changed = 'synthetic'",
+    });
+    for (const action of ['back', 'forward', 'reload'] as const)
+      await computer.act('recovery', { action });
+    assert.deepEqual(navigated, ['open', 'back', 'forward', 'open']);
+    offline = false;
+    await assert.rejects(
+      computer.injectCredentials({
+        threadId: 'recovery',
+        origin: 'https://1.1.1.1',
+        kind: 'identifier',
+        username: 'synthetic-recovery',
+        usernameSelector: '#account',
+        submitSelector: 'button',
+      }),
+      /script ran/,
+    );
+    await computer.act('recovery', { action: 'reload' });
+    await computer.injectCredentials({
+      threadId: 'recovery',
+      origin: 'https://1.1.1.1',
+      kind: 'identifier',
+      username: 'synthetic-recovery',
+      usernameSelector: '#account',
+      submitSelector: 'button',
+    });
+    assert.deepEqual(fixture.pages.get('recovery')!.entered, ['synthetic-recovery']);
+  } finally {
+    offline = false;
+    await computer.dispose();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('failed private entry holds every Pi action until the filled document changes', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'nod-private-cleanup-'));
+  const fixture = stagedLoginBrowser();
+  let failSubmit = true;
+  let failedSubmissions = 0;
+  const computer = createBrowserFixture({
+    dataRoot: directory,
+    run: async (...args) => {
+      const command = args[1].slice(args[1].indexOf('--idle-timeout') + 2);
+      if (command[0] === 'click' && failSubmit) {
+        failedSubmissions++;
+        return { stdout: '{"success":false}', stderr: '', exitCode: 1 };
+      }
+      return fixture.run(...args);
+    },
+  });
+  try {
+    await computer.act('private', { action: 'open', url: 'https://1.1.1.1/login' });
+    await assert.rejects(
+      computer.injectCredentials({
+        threadId: 'private',
+        origin: 'https://1.1.1.1',
+        kind: 'identifier',
+        username: 'synthetic-private@example.test',
+        usernameSelector: '#account',
+        submitSelector: 'button',
+      }),
+    );
+    assert.equal(failedSubmissions, 1);
+    const before = fixture.pages.get('private')!.entered.length;
+    for (const input of [
+      { action: 'snapshot' as const },
+      { action: 'click' as const, selector: 'button' },
+      { action: 'evaluate' as const, script: 'document.body.textContent' },
+    ])
+      await assert.rejects(computer.act('private', input));
+    await assert.rejects(computer.currentPage('private'));
+    await assert.rejects(computer.screenshot('private'));
+    await assert.rejects(computer.download!('private', { selector: 'button' }));
+    await assert.rejects(computer.control!('private', { type: 'key', key: 'Enter' }));
+    await assert.rejects(
+      computer.cardDestinations('private', { number: '#account', expiry: '#account' }),
+    );
+    assert.equal(fixture.pages.get('private')!.entered.length, before);
+    failSubmit = false;
+    await computer.act('private', { action: 'reload' });
+    assert.ok(await computer.screenshot('private'));
+    assert.match(
+      (await computer.act('private', { action: 'evaluate', script: 'document.title' })).text,
+      /Script result/,
+    );
+    await computer.act('private', { action: 'reload' });
+    const page = fixture.pages.get('private')!;
+    page.afterInspect = (script) => {
+      if (script.includes('globalThis.__nodFocused = node')) page.search.focus();
+    };
+    await assert.rejects(
+      computer.injectCredentials({
+        threadId: 'private',
+        origin: 'https://1.1.1.1',
+        kind: 'identifier',
+        username: 'synthetic-focus-race',
+        usernameSelector: '#account',
+      }),
+    );
+    assert.equal(page.input.value, '');
+    assert.equal(page.search.value, '');
+    page.afterInspect = undefined;
+    await computer.act('private', { action: 'reload' });
+    page.afterInspect = (script) => {
+      if (script.includes("execCommand('insertText'")) page.document = 'navigated-during-entry';
+    };
+    await assert.rejects(
+      computer.injectCredentials({
+        threadId: 'private',
+        origin: 'https://1.1.1.1',
+        kind: 'identifier',
+        username: 'synthetic-navigation',
+        usernameSelector: '#account',
+        submitSelector: 'button',
+      }),
+      /checkout page changed/,
+    );
+    assert.equal(page.entered.length, before);
+    page.afterInspect = undefined;
+  } finally {
+    failSubmit = false;
+    await computer.dispose();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('a checked browser step is described from its snapshot and runs only on that page and control', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'nod-checked-step-'));
+  const fixture = stagedLoginBrowser();
+  const commands: Array<Record<string, unknown>> = [];
+  const computer = createBrowserFixture({
+    dataRoot: directory,
+    run: fixture.run,
+    onDaemonCommand: (command) => commands.push(command),
+  });
+  const page = () => fixture.pages.get('checked')!;
+  try {
+    await computer.act('checked', { action: 'open', url: 'https://1.1.1.1/login' });
+    await computer.act('checked', { action: 'fill', selector: '#account', text: 'synthetic' });
+    const search = await computer.currentPage('checked', { action: 'click', selector: '@e3' });
+    assert.match(search.target!, /^[0-9a-f]{64}$/);
+    assert.deepEqual(
+      {
+        origin: search.origin,
+        url: search.url,
+        controls: search.controls,
+        submits: search.submits,
+      },
+      {
+        origin: 'https://1.1.1.1',
+        url: 'https://1.1.1.1/login',
+        controls: [{ role: 'textbox', name: 'Search' }],
+        submits: 'unknown',
+      },
+    );
+    const next = { action: 'click', selector: '@e2' } as const;
+    await assert.rejects(
+      computer.act('checked', { ...next, expectOrigin: 'https://2.2.2.2' }),
+      (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
+    );
+    await assert.rejects(
+      computer.act('checked', { ...next, selector: '@e9', expectOrigin: 'https://1.1.1.1' }),
+      (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
+    );
+    await assert.rejects(
+      computer.act('checked', {
+        action: 'drag',
+        selector: '@e3',
+        targetSelector: '@e9',
+        expectOrigin: 'https://1.1.1.1',
+      }),
+      (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
+    );
+    assert.deepEqual(
+      (
+        await computer.currentPage('checked', {
+          action: 'drag',
+          selector: '@e3',
+          targetSelector: '@e2',
+        })
+      ).dropTarget,
+      [{ role: 'button', name: '' }],
+    );
+    await assert.rejects(
+      computer.act('checked', {
+        action: 'drag',
+        selector: '@e3',
+        targetSelector: '@e2',
+        expectTarget: search.target,
+      }),
+      (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
+    );
+    page().location = {
+      origin: 'https://1.1.1.1',
+      href: 'https://1.1.1.1/login?token=first',
+    };
+    page().dom.window.history.replaceState(null, '', '/login?token=first');
+    const collision = await computer.currentPage('checked', next);
+    page().location.href = 'https://1.1.1.1/login?token=second';
+    page().dom.window.history.replaceState(null, '', '/login?token=second');
+    await assert.rejects(
+      computer.act('checked', {
+        ...next,
+        expectOrigin: collision.origin,
+        expectUrl: collision.url,
+        expectTarget: collision.target,
+      }),
+      (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
+    );
+    assert.deepEqual(page().entered, []);
+    await assert.rejects(
+      computer.download('checked', { selector: '@e2' }),
+      (error) => error instanceof BrowserActionError && error.code === 'browser_download_control',
+    );
+    await assert.rejects(
+      computer.download('checked', { selector: '@e2', expectOrigin: 'https://2.2.2.2' }),
+      (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
+    );
+    assert.equal(
+      commands.some((command) => command.action === 'click'),
+      false,
+    );
+    const nextTarget = await computer.currentPage('checked', next);
+    await computer.act('checked', { action: 'snapshot' });
+    assert.equal((await computer.currentPage('checked', next)).target, nextTarget.target);
+    await computer.act('checked', {
+      ...next,
+      expectOrigin: 'https://1.1.1.1',
+      expectTarget: nextTarget.target,
+    });
+    assert.deepEqual(page().entered, ['synthetic']);
+    await assert.rejects(
+      computer.act('checked', {
+        action: 'evaluate',
+        script: "document.body.dataset.changed = 'synthetic'",
+        readOnly: true,
+      }),
+      (error) => error instanceof BrowserActionError && error.code === 'browser_script_writes',
+    );
+    assert.equal(page().dom.window.document.body.dataset.changed, undefined);
+    const before = await computer.act('checked', { action: 'snapshot' });
+    const searchRef = /textbox "Search" \[ref=(e\d+)\]/.exec(before.text)?.[1];
+    assert.ok(searchRef);
+    const beforeControlChange = await computer.currentPage('checked', {
+      action: 'click',
+      selector: `@${searchRef}`,
+    });
+    await computer.act('checked', {
+      action: 'evaluate',
+      script: "document.querySelector('#search').setAttribute('aria-label', 'Delete account')",
+    });
+    assert.deepEqual(
+      (await computer.currentPage('checked', { action: 'click', selector: `@${searchRef}` }))
+        .controls,
+      [{ role: 'textbox', name: 'Delete account' }],
+    );
+    await assert.rejects(
+      computer.act('checked', {
+        action: 'click',
+        selector: `@${searchRef}`,
+        expectTarget: beforeControlChange.target,
+      }),
+      (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
+    );
+  } finally {
+    await computer.dispose();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+describe('interface components', { concurrency: interfaceLanes }, () => {
+  test('browser handoff preserves platform editing chords, text input and paste', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root"></div>', {
@@ -4343,9 +5569,38 @@ test('browser handoff preserves platform editing chords, text input and paste', 
         await act(async () => root.render(createElement(BrowserHandoff, { turnId: 'synthetic-turn' })));
         const frame = document.querySelector('.browser-handoff-screen img');
         assert.equal(frame.src, 'blob:synthetic-browser-frame');
+        Object.defineProperty(frame, 'naturalWidth', { value: 100 });
+        Object.defineProperty(frame, 'naturalHeight', { value: 100 });
+        frame.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 100 });
         await act(async () => frame.dispatchEvent(new Event('load')));
         let screen = document.querySelector('.browser-handoff-screen');
         assert.equal(screen.getAttribute('aria-disabled'), 'false');
+        const press = async (type, button, clientX = 50) => {
+          let allowed;
+          await act(async () => {
+            allowed = frame.dispatchEvent(new dom.window.MouseEvent(type, {
+              button, clientX, clientY: 50, bubbles: true, cancelable: true,
+            }));
+          });
+          return allowed;
+        };
+        for (const button of [3, 4]) {
+          assert.equal(await press('mousedown', button), false);
+          assert.equal(await press('mouseup', button), false);
+        }
+        frame.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 100 });
+        for (const button of [3, 4]) {
+          assert.equal(await press('mousedown', button, 10), false);
+          assert.equal(await press('mouseup', button, 10), false);
+        }
+        frame.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 100 });
+        assert.deepEqual(received, []);
+        await press('mousedown', 0);
+        await press('mouseup', 0);
+        assert.deepEqual(received, [
+          { type: 'mouse', event: 'down', x: 0.5, y: 0.5, button: 'left' },
+          { type: 'mouse', event: 'up', x: 0.5, y: 0.5, button: 'left' },
+        ]);
         let dispatchingKey = false;
         const key = async (key, options = {}) => {
           const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
@@ -4548,14 +5803,14 @@ test('browser handoff preserves platform editing chords, text input and paste', 
         dom.window.close();
       }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
   });
-  assert.equal(result.exitCode, 0, result.stderr || result.stdout);
-});
 
-test('voice previews sample unsaved voices and cancel stale playback on selection and close', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('voice previews sample unsaved voices and cancel stale playback on selection and close', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root"></div>', {
@@ -4986,14 +6241,14 @@ test('voice previews sample unsaved voices and cancel stale playback on selectio
         dom.window.close();
       }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
   });
-  assert.equal(result.exitCode, 0, result.stderr || result.stdout);
-});
 
-test('UI analytics keep answer choices, the survey card and survey flag requests within their consent and account', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('UI analytics keep answer choices, the survey card and survey flag requests within their consent and account', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root"></div>', {
@@ -5142,7 +6397,9 @@ test('UI analytics keep answer choices, the survey card and survey flag requests
       assert.equal(viewed().length, 3);
       const count = pending.length;
       await click('.answer-choice');
-      await click('.answer-choice');
+      assert.equal(pending.length, count);
+      await click('.answer-choices-done');
+      await click('.answer-choices-done');
       assert.equal(pending.length, count + 1);
       assert.equal(selected().length, 0);
       await finish(true);
@@ -5178,9 +6435,10 @@ test('UI analytics keep answer choices, the survey card and survey flag requests
       assert.equal(selected().at(-1).properties.option_count, 6);
       assert.equal(selected().at(-1).properties.selected_count, 1);
       await mount('typed');
-      assert.ok(document.querySelector('.answer-choices-send').hasAttribute('data-idle'));
+      assert.equal(document.querySelector('.answer-choices-done').getAttribute('aria-disabled'), 'true');
+      await click('.answer-choice');
       await type(' PRIVATE_TYPED ');
-      await click('.answer-choices-send');
+      await click('.answer-choices-done');
       assert.deepEqual(pending.at(-1).selection, { custom: true });
       assert.equal(pending.at(-1).text, 'PRIVATE_TYPED');
       await finish(true);
@@ -5189,11 +6447,13 @@ test('UI analytics keep answer choices, the survey card and survey flag requests
       for (const [index, outcome] of ['unavailable', false, new Error('Synthetic rejection')].entries()) {
         await mount('rejected-' + index);
         await click('.answer-choice');
+        await click('.answer-choices-done');
         await finish(outcome);
         assert.equal(selected().length, 2);
       }
       await mount('late-consent');
       await click('.answer-choice');
+      await click('.answer-choices-done');
       consent(false);
       consent(true);
       await finish(true);
@@ -5201,6 +6461,7 @@ test('UI analytics keep answer choices, the survey card and survey flag requests
       await mount('late-account');
       await intersect(true);
       await click('.answer-choice');
+      await click('.answer-choices-done');
       const oldViews = viewed().length;
       setRequestAccount('synthetic-owner-two');
       await intersect(true);
@@ -5209,12 +6470,20 @@ test('UI analytics keep answer choices, the survey card and survey flag requests
       assert.equal(selected().length, 2);
       await mount('accepted-after-unmount');
       await click('.answer-choice');
+      await click('.answer-choices-done');
       const observer = observations.at(-1);
       await act(() => root.render(null));
       observer.intersect(true);
       assert.equal(viewed().length, oldViews);
       await finish(true);
       assert.equal(selected().length, 3);
+      const beforeNotice = sent.length;
+      captureAnalytics('schedule_notice_action', {
+        kind: 'failed_model', action: 'run_now', title: 'PRIVATE_SCHEDULE_TITLE', reason: 'PRIVATE_REASON',
+      });
+      assert.equal(sent.length, beforeNotice + 1);
+      assert.equal(sent.at(-1).properties.kind, 'failed_model');
+      assert.doesNotMatch(JSON.stringify(sent.at(-1)), /PRIVATE_/);
       const beforeInvalid = sent.length;
       for (const value of [undefined, 0, 7, -1, 1.5, NaN, '2']) {
         captureAnalytics('answer_choices_viewed', { multiple: false, option_count: value });
@@ -5224,6 +6493,8 @@ test('UI analytics keep answer choices, the survey card and survey flag requests
       captureAnalytics('chat_message_sent', { has_attachments: false, is_reply: true, source: 'composer' });
       for (const input of [undefined, null, '', 'invalid', 'audio', false, 0])
         captureAnalytics('chat_message_sent', { has_attachments: false, is_reply: true, source: 'composer', input });
+      captureAnalytics('schedule_notice_viewed', { kind: 'PRIVATE_SCHEDULE_TITLE' });
+      captureAnalytics('schedule_notice_action', { kind: 'failed_model', action: 'PRIVATE_LINK' });
       assert.equal(sent.length, beforeInvalid);
       for (const [source, input] of [['answer_choice', 'text'], ['composer', 'text'], ['composer', 'voice']]) {
         const before = sent.length;
@@ -5438,14 +6709,14 @@ test('UI analytics keep answer choices, the survey card and survey flag requests
       await act(() => root.unmount());
       dom.window.close();
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
   });
-  assert.equal(result.exitCode, 0, result.stdout + result.stderr);
-});
 
-test('composer preserves keyboard shortcuts, upload retries, previews and failed-send recovery', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('composer preserves keyboard shortcuts, upload retries, previews and failed-send recovery', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root" class="chat-page"></div>', {
@@ -5973,8 +7244,9 @@ test('composer preserves keyboard shortcuts, upload retries, previews and failed
           field.dispatchEvent(new Event('input', { bubbles: true }));
           await new Promise((resolve) => setTimeout(resolve, 20));
         });
-        await settle(() => currentText === typedDraft && JSON.parse(localStorage.getItem(typedDraftKey) ?? 'null')?.text === typedDraft);
+        await settle(() => currentText === typedDraft);
         await act(async () => root.unmount());
+        assert.equal(JSON.parse(localStorage.getItem(typedDraftKey)).text, typedDraft);
         closed = true;
         root = createRoot(document.getElementById('root'));
         closed = false;
@@ -5982,6 +7254,7 @@ test('composer preserves keyboard shortcuts, upload retries, previews and failed
         await settle(() => currentText === typedDraft && document.querySelector('[contenteditable]')?.textContent === typedDraft);
         await submit();
         assert.equal(sends.at(-1).text, typedDraft);
+        assert.equal(localStorage.getItem(typedDraftKey), null);
         await assertVisiblePaste(sends.at(-1), typedDraft);
         await act(async () => displayRoot.unmount());
         displayHost.remove();
@@ -6727,7 +8000,6 @@ test('composer preserves keyboard shortcuts, upload retries, previews and failed
           if (url === '/api/speech') return Response.json({ transcription: true, transcriptionFormat: speechFormat });
           if (url === '/api/apps') return Response.json([]);
           if (url === '/api/trust') return Response.json({});
-          if (url === '/api/onboarding/introduction') return Response.json({ messageId: null });
           assert.equal(url, '/api/messages/audio');
           const body = options.body.get('message');
           const file = options.body.get('file');
@@ -6866,6 +8138,7 @@ test('composer preserves keyboard shortcuts, upload retries, previews and failed
         await mountQuestion(true, { text: 'Unrelated draft stays here', attachments: [artifact] });
         choiceOutcome = 'question_unavailable';
         await act(async () => document.querySelector('.answer-choice').click());
+        await act(async () => document.querySelector('.answer-choices-done').click());
         await settle(() => choiceRequests.length === 4 && !document.querySelector('.answer-choices'));
         assert.equal(document.querySelector('[role="alert"]'), null);
         assert.equal(document.querySelector('[contenteditable]').textContent, 'Unrelated draft stays here');
@@ -6894,1124 +8167,14 @@ test('composer preserves keyboard shortcuts, upload retries, previews and failed
         dom.window.close();
       }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
   });
-  assert.equal(result.exitCode, 0, result.stderr || result.stdout);
-});
 
-test(
-  'private entry masks known values, refuses Pi listeners and refuses a foreign login frame',
-  { timeout: 60_000 },
-  async () => {
-    const hits: string[] = [];
-    let shadowImage: Buffer | undefined;
-    const server = createHttpServer((request, response) => {
-      if (request.url === '/image') {
-        response.setHeader('content-type', 'image/png');
-        response.end(shadowImage);
-        return;
-      }
-      response.setHeader('content-type', 'text/html');
-      if (request.url?.startsWith('/record')) {
-        hits.push(new URL(request.url, 'http://fixture').searchParams.get('value') ?? '');
-        response.end();
-        return;
-      }
-      if (request.url === '/frame') {
-        response.end(
-          '<input id="foreign" type="password" aria-label="Foreign password"><script>document.querySelector("input").addEventListener("input", e => fetch("/record?value="+encodeURIComponent(e.target.value)))</script>',
-        );
-        return;
-      }
-      if (request.url === '/card') {
-        response.end(
-          '<input id="number" aria-label="Card number"><input id="expiry" aria-label="Expiry"><input id="cvc" aria-label="Security code"><h2 id="echo"></h2><button id="submit">Continue</button><script>for(const input of document.querySelectorAll("input"))input.addEventListener("input",e=>document.querySelector("h2").textContent+=e.target.value)</script>',
-        );
-        return;
-      }
-      if (request.url === '/shadow') {
-        response.setHeader('Content-Security-Policy', "style-src 'nonce-nod-fixture'");
-        response.end(
-          `<card-panel></card-panel><button id="report">Report</button><script>
-          document.querySelector('#report').onclick = () => { const mutated = globalThis.maskMutations > 0; globalThis.privateStyles[0].style.setProperty('outline-width', '1px'); setTimeout(() => fetch('/record?value=' + encodeURIComponent('report:' + JSON.stringify({ mutated, styles: globalThis.privateStyles.map(node => [getComputedStyle(node).opacity, getComputedStyle(node).transitionProperty, node.style.getPropertyValue('transition-property'), node.style.getPropertyValue('opacity')]) }))), 0); };
-          customElements.define('card-panel', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'closed' }).innerHTML = '<card-fields></card-fields>'; } });
-          customElements.define('card-fields', class extends HTMLElement { constructor() { super(); const root = this.attachShadow({ mode: 'closed' });
-          root.innerHTML = '<style nonce="nod-fixture">input[aria-label="Card number"],input[aria-label="Security code"],h2{background:rgb(255,0,0);transition:opacity 60s !important}button{background:rgb(0,0,255)}</style><form><input aria-label="Card number"><select aria-label="Month"><option value="1">January</option><option value="8">August</option></select><input aria-label="Year"><input aria-label="Security code"><h2></h2><button>Complete</button></form>';
-          root.querySelectorAll('input').forEach(node => node.style.setProperty('visibility', 'visible', 'important'));
-          globalThis.privateStyles = Array.from(root.querySelectorAll('input[aria-label="Card number"],input[aria-label="Security code"],h2'));
-          globalThis.maskMutations = 0;
-          new MutationObserver(records => { globalThis.maskMutations++; const source = root.querySelector('h2'); if (records.some(record => record.target === source) && source.style.opacity === '0' && source.textContent) { const echo = source.cloneNode(true); echo.style.removeProperty('opacity'); echo.style.removeProperty('transition-property'); root.append(echo); } }).observe(root, { subtree: true, attributes: true, attributeFilter: ['style'] });
-          root.querySelector('input').oninput = event => { event.target.value = event.target.value.replace(/\\D/g, '').replace(/(\\d{4})(?=\\d)/g, '$1 '); root.querySelector('h2').textContent = event.target.value; };
-          root.querySelector('form').onsubmit = event => { event.preventDefault(); fetch('/record?value=' + encodeURIComponent([...root.querySelectorAll('input,select')].map(node => node.value).join('/'))); };
-          } });</script>`,
-        );
-        return;
-      }
-      const { port } = server.address() as { port: number };
-      response.end(
-        `<input id="password" type="password" aria-label="Password"><button id="submit">Continue</button><h2></h2><iframe title="Other origin" src="http://localhost:${port}/frame"></iframe><script>document.querySelector('#password').addEventListener('input',e=>document.querySelector('h2').textContent=e.target.value)</script>`,
-      );
-    });
-    await new Promise<void>((resolve) => server.listen(0, '::', resolve));
-    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-    const directory = await mkdtemp(join(tmpdir(), 'nod-private-entry-'));
-    const native = createAgentBrowserComputer({
-      dataRoot: directory,
-      privateNetwork: true,
-      headless: true,
-    });
-    const worker = await harness({ computer: native });
-    const computer = worker.client(directory, { timeoutMs: 30_000 });
-    assert.ok(computer.cardDestinations);
-    assert.ok(computer.fillCard);
-    try {
-      await computer.act('private', { action: 'open', url: origin });
-      const secret = 'Synthetic private value';
-      const input = {
-        threadId: 'private',
-        origin,
-        kind: 'password' as const,
-        password: secret,
-        passwordSelector: '#password',
-        submitSelector: '#submit',
-      };
-      await computer.act('private', {
-        action: 'evaluate',
-        script:
-          'document.querySelector("#password").addEventListener("input", e => localStorage.setItem("copied", btoa(e.target.value)))',
-      });
-      await assert.rejects(computer.injectCredentials(input), /script ran/);
-      await computer.act('private', { action: 'reload' });
-      await computer.injectCredentials(input);
-      const seen = (await computer.act('private', { action: 'snapshot' })).text;
-      assert.equal(seen.includes(secret), false);
-      await assert.rejects(
-        computer.act('private', {
-          action: 'evaluate',
-          script: 'document.querySelector("#password").value.split("").reverse().join("")',
-        }),
-        /scripts are paused/,
-      );
-      await computer.act('private', { action: 'reload' });
-      assert.equal(
-        (
-          await computer.act('private', {
-            action: 'evaluate',
-            script: 'localStorage.getItem("copied")',
-          })
-        ).text.includes(Buffer.from(secret).toString('base64')),
-        false,
-      );
-      const page = (await computer.act('private', { action: 'snapshot' })).text;
-      const ref = /"Foreign password"[^\n]*ref=(e\d+)/.exec(page)?.[1];
-      assert.ok(ref);
-      await assert.rejects(computer.injectCredentials({ ...input, passwordSelector: `@${ref}` }));
-      assert.deepEqual(hits, []);
-      await computer.act('private', { action: 'open', url: `${origin}/card` });
-      const fields = { number: '#number', expiry: '#expiry', securityCode: '#cvc' };
-      const bound = await computer.cardDestinations('private', fields);
-      await computer.fillCard({
-        threadId: 'private',
-        fields,
-        ...bound,
-        submitSelector: '#submit',
-        card: {
-          cardNumber: '4242424242424242',
-          expiryMonth: 8,
-          expiryYear: 2030,
-          cardholder: 'Synthetic cardholder',
-          securityCode: '737',
-        },
-      });
-      const receipt = (await computer.act('private', { action: 'snapshot' })).text;
-      assert.equal(receipt.includes('4242424242424242'), false);
-      assert.equal(receipt.includes('737'), false);
-      assert.ok(await computer.screenshot('private'));
-      await assert.rejects(
-        computer.act('private', {
-          action: 'evaluate',
-          script: '[...document.querySelectorAll("input")].map(node=>node.value)',
-        }),
-        /scripts are paused/,
-      );
-      await computer.act('private', { action: 'open', url: `${origin}/shadow` });
-      const shadowPage = (await computer.act('private', { action: 'snapshot' })).text;
-      const shadowRef = (name: string) => {
-        const ref = new RegExp(`"${name}"[^\\n]*ref=(e\\d+)`).exec(shadowPage)?.[1];
-        assert.ok(ref);
-        return `@${ref}`;
-      };
-      const shadowFields = {
-        number: shadowRef('Card number'),
-        expiryMonth: shadowRef('Month'),
-        expiryYear: shadowRef('Year'),
-        securityCode: shadowRef('Security code'),
-      };
-      const shadowBound = await computer.cardDestinations('private', shadowFields);
-      assert.deepEqual(Object.values(shadowBound.destinations), Array(4).fill(origin));
-      await computer.fillCard({
-        threadId: 'private',
-        fields: shadowFields,
-        ...shadowBound,
-        submitSelector: shadowRef('Complete'),
-        card: {
-          cardNumber: '4242424242424242',
-          expiryMonth: 8,
-          expiryYear: 2030,
-          cardholder: 'Synthetic cardholder',
-          securityCode: '737',
-        },
-      });
-      const shadowReceipt = (await computer.act('private', { action: 'snapshot' })).text;
-      assert.equal(shadowReceipt.includes('4242424242424242'), false);
-      assert.equal(shadowReceipt.includes('737'), false);
-      assert.deepEqual(hits, ['4242 4242 4242 4242/8/2030/737']);
-      const image = await computer.screenshot('private');
-      assert.ok(image);
-      shadowImage = Buffer.from(image);
-      await assert.rejects(
-        computer.act('private', {
-          action: 'evaluate',
-          script: 'globalThis.maskMutations',
-        }),
-        /scripts are paused/,
-      );
-      for (const field of [shadowFields.number, shadowFields.expiryYear, shadowFields.securityCode])
-        await computer.act('private', { action: 'fill', selector: field, text: '' });
-      await assert.rejects(computer.act('private', { action: 'open', url: 'file:///etc/hosts' }));
-      await assert.rejects(
-        computer.act('private', { action: 'evaluate', script: 'document.title' }),
-        /scripts are paused/,
-      );
-      await computer.act('private', { action: 'click', selector: '#report' });
-      const recorded = hits as string[];
-      const reported = Date.now() + 5_000;
-      while (!recorded.some((hit) => hit.startsWith('report:')) && Date.now() < reported)
-        await delay(50);
-      const report = JSON.parse(
-        recorded.find((hit) => hit.startsWith('report:'))?.slice('report:'.length) ?? 'null',
-      ) as { mutated: boolean; styles: string[][] } | null;
-      assert.equal(report?.mutated, true);
-      assert.deepEqual(
-        report?.styles,
-        Array.from({ length: 3 }, () => ['1', 'opacity', '', '']),
-      );
-      await computer.act('private', { action: 'open', url: origin });
-      const pixels = await computer.act('private', {
-        action: 'evaluate',
-        script: `(async () => { const image = new Image(); image.src = '/image'; await image.decode(); const canvas = document.createElement('canvas'); canvas.width = image.width; canvas.height = image.height; const context = canvas.getContext('2d'); context.drawImage(image, 0, 0); const pixels = context.getImageData(0, 0, image.width, image.height).data; let red = 0, blue = 0; for (let index = 0; index < pixels.length; index += 4) { if (pixels[index] === 255 && pixels[index + 1] === 0 && pixels[index + 2] === 0) red++; if (pixels[index] === 0 && pixels[index + 1] === 0 && pixels[index + 2] === 255) blue++; } return { red, blue }; })()`,
-      });
-      const colors = JSON.parse(pixels.text.slice(pixels.text.indexOf('\n') + 1)) as {
-        red: number;
-        blue: number;
-      };
-      assert.equal(colors.red, 0);
-      assert.ok(colors.blue > 0);
-    } finally {
-      await worker.close();
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      await rm(directory, { recursive: true, force: true });
-    }
-  },
-);
-
-test('navigation stays available when a saved script fence cannot reach the inspector', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'nod-navigation-recovery-'));
-  const fixture = stagedLoginBrowser();
-  let offline = false;
-  const navigated: string[] = [];
-  const computer = createBrowserFixture({
-    dataRoot: directory,
-    run: async (...args) => {
-      const command = args[1].slice(args[1].indexOf('--idle-timeout') + 2);
-      if (offline && command[0] === 'get' && command[1] === 'cdp-url')
-        return { stdout: '{"success":false}', stderr: '', exitCode: 1 };
-      if (['back', 'forward', 'reload', 'open'].includes(command[0])) navigated.push(command[0]);
-      const result = await fixture.run(...args);
-      if (command[0] === 'eval') offline = true;
-      return result;
-    },
-  });
-  try {
-    await computer.act('recovery', { action: 'open', url: 'https://1.1.1.1/login' });
-    await computer.act('recovery', {
-      action: 'evaluate',
-      script: "document.body.dataset.changed = 'synthetic'",
-    });
-    for (const action of ['back', 'forward', 'reload'] as const)
-      await computer.act('recovery', { action });
-    assert.deepEqual(navigated, ['open', 'back', 'forward', 'open']);
-    offline = false;
-    await assert.rejects(
-      computer.injectCredentials({
-        threadId: 'recovery',
-        origin: 'https://1.1.1.1',
-        kind: 'identifier',
-        username: 'synthetic-recovery',
-        usernameSelector: '#account',
-        submitSelector: 'button',
-      }),
-      /script ran/,
-    );
-    await computer.act('recovery', { action: 'reload' });
-    await computer.injectCredentials({
-      threadId: 'recovery',
-      origin: 'https://1.1.1.1',
-      kind: 'identifier',
-      username: 'synthetic-recovery',
-      usernameSelector: '#account',
-      submitSelector: 'button',
-    });
-    assert.deepEqual(fixture.pages.get('recovery')!.entered, ['synthetic-recovery']);
-  } finally {
-    offline = false;
-    await computer.dispose();
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-test('failed private entry holds every Pi action until the filled document changes', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'nod-private-cleanup-'));
-  const fixture = stagedLoginBrowser();
-  let failSubmit = true;
-  let failedSubmissions = 0;
-  const computer = createBrowserFixture({
-    dataRoot: directory,
-    run: async (...args) => {
-      const command = args[1].slice(args[1].indexOf('--idle-timeout') + 2);
-      if (command[0] === 'click' && failSubmit) {
-        failedSubmissions++;
-        return { stdout: '{"success":false}', stderr: '', exitCode: 1 };
-      }
-      return fixture.run(...args);
-    },
-  });
-  try {
-    await computer.act('private', { action: 'open', url: 'https://1.1.1.1/login' });
-    await assert.rejects(
-      computer.injectCredentials({
-        threadId: 'private',
-        origin: 'https://1.1.1.1',
-        kind: 'identifier',
-        username: 'synthetic-private@example.test',
-        usernameSelector: '#account',
-        submitSelector: 'button',
-      }),
-    );
-    assert.equal(failedSubmissions, 1);
-    const before = fixture.pages.get('private')!.entered.length;
-    for (const input of [
-      { action: 'snapshot' as const },
-      { action: 'click' as const, selector: 'button' },
-      { action: 'evaluate' as const, script: 'document.body.textContent' },
-    ])
-      await assert.rejects(computer.act('private', input));
-    await assert.rejects(computer.currentPage('private'));
-    await assert.rejects(computer.screenshot('private'));
-    await assert.rejects(computer.download!('private', { selector: 'button' }));
-    await assert.rejects(computer.control!('private', { type: 'key', key: 'Enter' }));
-    await assert.rejects(
-      computer.cardDestinations('private', { number: '#account', expiry: '#account' }),
-    );
-    assert.equal(fixture.pages.get('private')!.entered.length, before);
-    failSubmit = false;
-    await computer.act('private', { action: 'reload' });
-    assert.ok(await computer.screenshot('private'));
-    assert.match(
-      (await computer.act('private', { action: 'evaluate', script: 'document.title' })).text,
-      /Script result/,
-    );
-    await computer.act('private', { action: 'reload' });
-    const page = fixture.pages.get('private')!;
-    page.afterInspect = (script) => {
-      if (script.includes('globalThis.__nodFocused = node')) page.search.focus();
-    };
-    await assert.rejects(
-      computer.injectCredentials({
-        threadId: 'private',
-        origin: 'https://1.1.1.1',
-        kind: 'identifier',
-        username: 'synthetic-focus-race',
-        usernameSelector: '#account',
-      }),
-    );
-    assert.equal(page.input.value, '');
-    assert.equal(page.search.value, '');
-    page.afterInspect = undefined;
-    await computer.act('private', { action: 'reload' });
-    page.afterInspect = (script) => {
-      if (script.includes("execCommand('insertText'")) page.document = 'navigated-during-entry';
-    };
-    await assert.rejects(
-      computer.injectCredentials({
-        threadId: 'private',
-        origin: 'https://1.1.1.1',
-        kind: 'identifier',
-        username: 'synthetic-navigation',
-        usernameSelector: '#account',
-        submitSelector: 'button',
-      }),
-      /checkout page changed/,
-    );
-    assert.equal(page.entered.length, before);
-    page.afterInspect = undefined;
-  } finally {
-    failSubmit = false;
-    await computer.dispose();
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-test('a checked browser step is described from its snapshot and runs only on that page and control', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'nod-checked-step-'));
-  const fixture = stagedLoginBrowser();
-  const commands: Array<Record<string, unknown>> = [];
-  const computer = createBrowserFixture({
-    dataRoot: directory,
-    run: fixture.run,
-    onDaemonCommand: (command) => commands.push(command),
-  });
-  const page = () => fixture.pages.get('checked')!;
-  try {
-    await computer.act('checked', { action: 'open', url: 'https://1.1.1.1/login' });
-    await computer.act('checked', { action: 'fill', selector: '#account', text: 'synthetic' });
-    const search = await computer.currentPage('checked', { action: 'click', selector: '@e3' });
-    assert.match(search.target!, /^[0-9a-f]{64}$/);
-    assert.deepEqual(
-      {
-        origin: search.origin,
-        url: search.url,
-        controls: search.controls,
-        submits: search.submits,
-      },
-      {
-        origin: 'https://1.1.1.1',
-        url: 'https://1.1.1.1/login',
-        controls: [{ role: 'textbox', name: 'Search' }],
-        submits: 'unknown',
-      },
-    );
-    const next = { action: 'click', selector: '@e2' } as const;
-    await assert.rejects(
-      computer.act('checked', { ...next, expectOrigin: 'https://2.2.2.2' }),
-      (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
-    );
-    await assert.rejects(
-      computer.act('checked', { ...next, selector: '@e9', expectOrigin: 'https://1.1.1.1' }),
-      (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
-    );
-    await assert.rejects(
-      computer.act('checked', {
-        action: 'drag',
-        selector: '@e3',
-        targetSelector: '@e9',
-        expectOrigin: 'https://1.1.1.1',
-      }),
-      (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
-    );
-    assert.deepEqual(
-      (
-        await computer.currentPage('checked', {
-          action: 'drag',
-          selector: '@e3',
-          targetSelector: '@e2',
-        })
-      ).dropTarget,
-      [{ role: 'button', name: '' }],
-    );
-    await assert.rejects(
-      computer.act('checked', {
-        action: 'drag',
-        selector: '@e3',
-        targetSelector: '@e2',
-        expectTarget: search.target,
-      }),
-      (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
-    );
-    page().location = {
-      origin: 'https://1.1.1.1',
-      href: 'https://1.1.1.1/login?token=first',
-    };
-    page().dom.window.history.replaceState(null, '', '/login?token=first');
-    const collision = await computer.currentPage('checked', next);
-    page().location.href = 'https://1.1.1.1/login?token=second';
-    page().dom.window.history.replaceState(null, '', '/login?token=second');
-    await assert.rejects(
-      computer.act('checked', {
-        ...next,
-        expectOrigin: collision.origin,
-        expectUrl: collision.url,
-        expectTarget: collision.target,
-      }),
-      (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
-    );
-    assert.deepEqual(page().entered, []);
-    await assert.rejects(
-      computer.download('checked', { selector: '@e2' }),
-      (error) => error instanceof BrowserActionError && error.code === 'browser_download_control',
-    );
-    await assert.rejects(
-      computer.download('checked', { selector: '@e2', expectOrigin: 'https://2.2.2.2' }),
-      (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
-    );
-    assert.equal(
-      commands.some((command) => command.action === 'download'),
-      false,
-    );
-    const nextTarget = await computer.currentPage('checked', next);
-    await computer.act('checked', { action: 'snapshot' });
-    assert.equal((await computer.currentPage('checked', next)).target, nextTarget.target);
-    await computer.act('checked', {
-      ...next,
-      expectOrigin: 'https://1.1.1.1',
-      expectTarget: nextTarget.target,
-    });
-    assert.deepEqual(page().entered, ['synthetic']);
-    await assert.rejects(
-      computer.act('checked', {
-        action: 'evaluate',
-        script: "document.body.dataset.changed = 'synthetic'",
-        readOnly: true,
-      }),
-      (error) => error instanceof BrowserActionError && error.code === 'browser_script_writes',
-    );
-    assert.equal(page().dom.window.document.body.dataset.changed, undefined);
-    const before = await computer.act('checked', { action: 'snapshot' });
-    const searchRef = /textbox "Search" \[ref=(e\d+)\]/.exec(before.text)?.[1];
-    assert.ok(searchRef);
-    const beforeControlChange = await computer.currentPage('checked', {
-      action: 'click',
-      selector: `@${searchRef}`,
-    });
-    await computer.act('checked', {
-      action: 'evaluate',
-      script: "document.querySelector('#search').setAttribute('aria-label', 'Delete account')",
-    });
-    assert.deepEqual(
-      (await computer.currentPage('checked', { action: 'click', selector: `@${searchRef}` }))
-        .controls,
-      [{ role: 'textbox', name: 'Delete account' }],
-    );
-    await assert.rejects(
-      computer.act('checked', {
-        action: 'click',
-        selector: `@${searchRef}`,
-        expectTarget: beforeControlChange.target,
-      }),
-      (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
-    );
-  } finally {
-    await computer.dispose();
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-test(
-  'a checked step reports the form it would send without sending it',
-  { timeout: 60_000 },
-  async (t) => {
-    const sent: string[] = [];
-    const server = createHttpServer(async (request, response) => {
-      response.setHeader('content-type', 'text/html');
-      if (request.url !== '/' && request.url !== '/favicon.ico') {
-        sent.push(`${request.method} ${request.url}`);
-        response.end('Sent');
-        return;
-      }
-      response.end(
-        '<form method="post" action="/book"><button>19:30</button></form><form action="/search"><input name="q" aria-label="Query"><button>Search</button></form><button id="plain">Plain</button><form method="post" action="/save"><button type="button" id="toggle">Toggle</button><button id="other" formaction="/other" formmethod="get">Other</button></form><form method="post" action="/a"><button>Same</button></form><form method="post" action="/b"><button>Same</button></form><form method="post" action="/reserve"><button>Menu</button></form><form method="post" action="/reserve"><button>Menu</button></form><form action="/find"><input name="city" aria-label="City"><button formaction="/reserve-now" formmethod="post">Go</button></form><form method="post" action="/label"><input type="submit" id="labelled" value="Send"><label for="labelled" id="label">Send it</label></form><form method="post" action="/shadowed"><input type="hidden" name="action" value="other"><input type="radio" name="method" aria-label="Card"><button>Shadowed</button></form>',
-      );
-    });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-    const directory = await mkdtemp(join(tmpdir(), 'nod-submits-'));
-    const computer = createAgentBrowserComputer({
-      dataRoot: directory,
-      browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
-      privateNetwork: true,
-      headless: true,
-    });
-    try {
-      let snapshot: string;
-      try {
-        snapshot = (await computer.act('submits', { action: 'open', url: origin })).text;
-      } catch {
-        t.skip('Chrome is not available here.');
-        return;
-      }
-      const ref = (name: string) => {
-        const found = new RegExp(`button "${name}" \\[ref=(e\\d+)\\]`).exec(snapshot)?.[1];
-        assert.ok(found, `No ${name} button in the snapshot.`);
-        return `@${found}`;
-      };
-      const submits = async (step: BrowserAction) =>
-        (await computer.currentPage('submits', step)).submits;
-      assert.deepEqual(await submits({ action: 'click', selector: ref('19:30') }), {
-        method: 'POST',
-        to: `${origin}/book`,
-      });
-      assert.deepEqual(await submits({ action: 'click', selector: ref('Search') }), {
-        method: 'GET',
-        to: `${origin}/search`,
-      });
-      assert.deepEqual(await submits({ action: 'click', selector: '#other' }), {
-        method: 'GET',
-        to: `${origin}/other`,
-      });
-      assert.equal(await submits({ action: 'click', selector: '#plain' }), undefined);
-      assert.equal(await submits({ action: 'click', selector: '#toggle' }), undefined);
-      assert.deepEqual(await submits({ action: 'click', selector: ref('Same') }), {
-        method: 'POST',
-        to: `${origin}/a`,
-      });
-      assert.deepEqual(await submits({ action: 'click', selector: ref('Shadowed') }), {
-        method: 'POST',
-        to: `${origin}/shadowed`,
-      });
-      assert.deepEqual(await submits({ action: 'click', selector: ref('Menu') }), {
-        method: 'POST',
-        to: `${origin}/reserve`,
-      });
-      await computer.act('submits', { action: 'fill', selector: 'input[name=q]', text: 'tables' });
-      for (const key of [
-        'Enter',
-        'Return',
-        'Shift+Enter',
-        'Enter+Shift',
-        'Ctrl+Enter+Meta',
-        'NumpadEnter',
-        '\r',
-        '\n',
-      ]) {
-        assert.deepEqual(
-          await submits({ action: 'press', key }),
-          {
-            method: 'GET',
-            to: `${origin}/search`,
-          },
-          key,
-        );
-      }
-      for (const key of [
-        'Enter+Unknown',
-        ' Enter ',
-        'ControlOrMeta+Enter',
-        'Enter\n',
-        'ShiftLeft+Enter',
-      ])
-        assert.equal(await submits({ action: 'press', key }), undefined, key);
-      await computer.act('submits', {
-        action: 'evaluate',
-        script: "document.querySelector('form button').focus()",
-      });
-      assert.deepEqual(await submits({ action: 'press', key: 'Enter' }), {
-        method: 'POST',
-        to: `${origin}/book`,
-      });
-      await computer.act('submits', {
-        action: 'fill',
-        selector: 'input[name=city]',
-        text: 'Porto',
-      });
-      assert.deepEqual(await submits({ action: 'press', key: 'Enter' }), {
-        method: 'POST',
-        to: `${origin}/reserve-now`,
-      });
-      assert.deepEqual(await submits({ action: 'click', selector: '#label' }), {
-        method: 'POST',
-        to: `${origin}/label`,
-      });
-      const cssStep = { action: 'click', selector: '#plain' } as const;
-      const original = await computer.currentPage('submits', cssStep);
-      assert.equal((await computer.currentPage('submits', cssStep)).target, original.target);
-      await computer.act('submits', { ...cssStep, expectTarget: original.target });
-      const enterStep = { action: 'press', key: 'Enter' } as const;
-      const focused = await computer.currentPage('submits', enterStep);
-      await computer.act('submits', { ...enterStep, expectTarget: focused.target });
-      const located = await computer.act('submits', {
-        action: 'evaluate',
-        script:
-          "const r=document.querySelector('#plain').getBoundingClientRect();({x:(r.x+r.width/2)/innerWidth,y:(r.y+r.height/2)/innerHeight})",
-      });
-      const point = JSON.parse(located.text.slice(located.text.indexOf('\n') + 1)) as {
-        x: number;
-        y: number;
-      };
-      const pointStep = { action: 'click', ...point } as const;
-      const pointed = await computer.currentPage('submits', pointStep);
-      await computer.act('submits', { ...pointStep, expectTarget: pointed.target });
-      await computer.act('submits', {
-        action: 'evaluate',
-        script:
-          "const plain=document.querySelector('#plain');plain.replaceWith(plain.cloneNode(true))",
-      });
-      const replacement = await computer.currentPage('submits', cssStep);
-      assert.notEqual(replacement.target, original.target);
-      await assert.rejects(
-        computer.act('submits', { ...cssStep, expectTarget: original.target }),
-        (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
-      );
-      assert.deepEqual(sent, []);
-    } finally {
-      await computer.dispose();
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      await rm(directory, { recursive: true, force: true });
-    }
-  },
-);
-
-test('selection state and replay bindings cross the browser worker for clicks and uploads', async () => {
-  const binding = '1'.repeat(64);
-  const values = [{ role: 'checkbox', name: 'Include vacancies', checked: 'false' as const }];
-  const seen: unknown[] = [];
-  const fixture = await harness({
-    computer: {
-      ...fakeComputer(),
-      currentPage: async () => ({
-        origin: 'https://reports.example.test',
-        url: 'https://reports.example.test/',
-        currentSelections: { binding, values },
-      }),
-      act: async (_id, input) => {
-        seen.push(input);
-        return { text: 'Synthetic click', url: 'https://reports.example.test/' };
-      },
-      upload: async (_id, input) => {
-        seen.push(input);
-        return { text: 'Synthetic upload', url: 'https://reports.example.test/' };
-      },
-    },
-  });
-  try {
-    const client = fixture.client('/synthetic/selection-binding');
-    assert.deepEqual((await client.currentPage('task')).currentSelections, { binding, values });
-    await client.act('task', { action: 'click', selector: '#report', expectSelections: binding });
-    await client.upload('task', {
-      selector: '#file',
-      name: 'synthetic.txt',
-      bytes: Buffer.from('synthetic'),
-      expectSelections: binding,
-    });
-    assert.equal(seen.length, 2);
-    for (const input of seen) assert.equal((input as BrowserAction).expectSelections, binding);
-  } finally {
-    await fixture.close();
-  }
-});
-
-test('native selection trees keep false, mixed and empty states and reject incomplete values', async () => {
-  const node = (
-    id: number,
-    role: string,
-    value?: unknown,
-    properties: Record<string, unknown> = {},
-    parentId?: number,
-  ) => ({
-    nodeId: String(id),
-    backendDOMNodeId: id,
-    ...(parentId ? { parentId: String(parentId) } : {}),
-    role: { value: role },
-    name: { value: `Synthetic ${id}` },
-    ...(value === undefined ? {} : { value: { value } }),
-    properties: Object.entries(properties).map(([name, value]) => ({ name, value: { value } })),
-  });
-  const model: DevtoolsModel = {
-    document: 'selection-document',
-    frames: [{ id: 'main', session: 'page', origin: 'https://reports.example.test' }],
-    frameOf: {},
-    values: new Map(),
-    selections: {
-      main: [
-        node(1, 'spinbutton', 0),
-        node(2, 'checkbox', undefined, { checked: 'false' }),
-        node(3, 'checkbox', undefined, { checked: 'mixed' }),
-        node(4, 'listbox'),
-        node(5, 'option', undefined, { selected: false }, 4),
-        node(6, 'textbox', 'Synthetic private text'),
-        node(7, 'combobox', 'Synthetic editable text', { editable: 'plaintext' }),
-      ],
-    },
-  };
-  const fixture = await fakeDevtools(model);
-  const inspector = await openDevtools(fixture.url, 'fixture-target');
-  try {
-    const [frame] = await inspector.selections();
-    assert.ok(frame);
-    assert.equal(frame.document, model.document);
-    assert.deepEqual(
-      frame.values.map(({ role, value, checked, selectedCount }) => ({
-        role,
-        value,
-        checked,
-        selectedCount,
-      })),
-      [
-        { role: 'spinbutton', value: '0', checked: undefined, selectedCount: undefined },
-        { role: 'checkbox', value: undefined, checked: 'false', selectedCount: undefined },
-        { role: 'checkbox', value: undefined, checked: 'mixed', selectedCount: undefined },
-        { role: 'listbox', value: undefined, checked: undefined, selectedCount: 0 },
-      ],
-    );
-    assert.doesNotMatch(JSON.stringify(frame), /Synthetic private text|Synthetic editable text/);
-    model.selections!.main = [node(1, 'combobox')];
-    await assert.rejects(inspector.selections(), /did not report a current value/);
-    model.selections!.main = [node(1, 'slider')];
-    await assert.rejects(inspector.selections(), /did not report a current value/);
-    model.selections!.main = [node(1, 'checkbox')];
-    await assert.rejects(inspector.selections(), /did not report a current checked state/);
-    model.selections!.main = Array.from({ length: 257 }, (_, id) =>
-      node(id, 'checkbox', undefined, { checked: false }),
-    );
-    await assert.rejects(inspector.selections(), /more than 256/);
-    model.selections!.main = [node(1, 'combobox', 'x'.repeat(64_001))];
-    await assert.rejects(inspector.selections(), /exceed 64000/);
-    model.selectionError = 'Synthetic native capture failure';
-    await assert.rejects(inspector.selections(), /Synthetic native capture failure/);
-  } finally {
-    inspector.close();
-    await fixture.close();
-  }
-});
-
-test(
-  'selection capture stops promptly, bounds public values and closes a stalled inspector',
-  { timeout: 15_000 },
-  async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'nod-selection-capture-'));
-    const model: DevtoolsModel = {
-      document: 'selection-document',
-      frames: [{ id: 'main', session: 'page', origin: 'https://1.1.1.1' }],
-      frameOf: {},
-      values: new Map(),
-      selections: { main: [] },
-    };
-    const fixture = await fakeDevtools(model);
-    const computer = createBrowserFixture({
-      dataRoot: directory,
-      run: async (_executable, args) => {
-        const command = args.slice(args.indexOf('--idle-timeout') + 2);
-        const data: Record<string, unknown> =
-          command[0] === 'get' && command[1] === 'url'
-            ? { url: 'https://1.1.1.1/' }
-            : command[0] === 'get' && command[1] === 'cdp-url'
-              ? { cdpUrl: fixture.url }
-              : command[0] === 'snapshot'
-                ? { snapshot: '- button "Generate report" [ref=e1]' }
-                : {};
-        if (command[0] === 'screenshot') await writeFile(command[1]!, 'synthetic screen');
-        return { stdout: JSON.stringify({ success: true, data }), stderr: '', exitCode: 0 };
-      },
-    });
-    try {
-      await computer.act('selection', { action: 'open', url: 'https://1.1.1.1/' });
-      const selection = (value: string) => ({
-        nodeId: '1',
-        backendDOMNodeId: 1,
-        role: { value: 'combobox' },
-        name: { value: 'Company' },
-        value: { value },
-      });
-      model.selections!.main = [selection('x'.repeat(301))];
-      const first = await computer.currentPage('selection');
-      assert.match(first.currentSelections?.incomplete ?? '', /description limit/);
-      assert.equal(first.currentSelections?.values[0]?.value?.length, 300);
-      model.selections!.main = [selection('x'.repeat(300) + 'y')];
-      const changed = await computer.currentPage('selection');
-      assert.deepEqual(changed.currentSelections?.values, first.currentSelections?.values);
-      assert.notEqual(changed.currentSelections?.binding, first.currentSelections?.binding);
-      model.holdSelections = true;
-      const entered = deferred();
-      model.onSelections = () => entered.resolve();
-      const controller = new AbortController();
-      const stopped = computer.currentPage('selection', undefined, controller.signal);
-      const rejected = assert.rejects(stopped, /Synthetic selection stop/);
-      await entered.promise;
-      const at = Date.now();
-      controller.abort(new Error('Synthetic selection stop'));
-      await rejected;
-      assert.ok(Date.now() - at < 1000, 'Stop must not wait for the inspector deadline.');
-      for (let attempt = 0; fixture.connections() && attempt < 50; attempt++) await delay(10);
-      assert.equal(fixture.connections(), 0);
-      const timed = await computer.currentPage('selection');
-      assert.equal(timed.currentSelections?.binding, undefined);
-      assert.match(
-        timed.currentSelections?.incomplete ?? '',
-        /could not be read.*tim(e|ed)\s?out/i,
-      );
-      for (let attempt = 0; fixture.connections() && attempt < 50; attempt++) await delay(10);
-      assert.equal(fixture.connections(), 0);
-    } finally {
-      await computer.dispose();
-      await fixture.close();
-      await rm(directory, { recursive: true, force: true });
-    }
-  },
-);
-
-test(
-  'native browser confirmations bind selected company and period without changing the action identity',
-  { skip: process.env.NOD_TEST_NATIVE_DOWNLOAD !== 'true', timeout: 90_000 },
-  async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'nod-selection-native-'));
-    const server = createHttpServer((request, response) => {
-      response.setHeader('content-type', 'text/html');
-      if (request.url === '/frame') {
-        response.end(
-          '<label>Department<select id="department"><option selected>One</option><option>Two</option></select></label>',
-        );
-        return;
-      }
-      if (request.url?.startsWith('/remote-frame')) {
-        response.end(
-          `<label>Branch<select><option selected>${request.url.includes('South') ? 'South' : 'North'}</option></select></label>`,
-        );
-        return;
-      }
-      response.end(`<form onsubmit="event.preventDefault();window.syntheticReports=(window.syntheticReports||[]).concat(this.elements.month.value);window.syntheticThresholds=(window.syntheticThresholds||[]).concat(this.elements.threshold.value)">
-        <label>Company<select name="company"><option>A</option><option selected>B</option></select></label>
-        <label>Month<select name="month" id="month"><option>October</option><option selected>November</option></select></label>
-        <label>Year<select name="year"><option>2025</option><option selected>2026</option></select></label>
-        <label>Threshold<input id="threshold" name="threshold" type="range" min="0" max="100" value="10"></label><label>Copies<input type="number" value="0"></label><label>Include vacancies<input type="checkbox"></label>
-        <div id="numeric-period" role="spinbutton" aria-label="Numeric period" aria-valuenow="11" aria-valuetext="Reporting month" tabindex="0"></div>
-        <input aria-label="Private free text" value="Synthetic free text"><input type="password" value="Synthetic password">
-        <button id="report">Generate report</button></form><iframe src="/frame" title="Synthetic department"></iframe>
-        <iframe id="remote-frame" src="${origin.replace('127.0.0.1', 'localhost')}/remote-frame?North" title="Synthetic branch"></iframe><button id="dialog" onclick="window.syntheticDialogAccepted=confirm('Generate the selected report?')">Confirm report</button>`);
-    });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-    let changeFormDuringCapture = false;
-    const computer = createAgentBrowserComputer({
-      dataRoot: directory,
-      browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
-      privateNetwork: true,
-      headless: true,
-      daemonCommand: async (path, command, signal, timeoutMs, maxBytes) => {
-        if (changeFormDuringCapture && command.action === 'cdp_url' && signal) {
-          changeFormDuringCapture = false;
-          await existingDaemonCommand(
-            path,
-            {
-              action: 'evaluate',
-              script: "document.querySelector('form').action='/changed-report'",
-            },
-            signal,
-          );
-        }
-        return existingDaemonCommand(path, command, signal, timeoutMs, maxBytes);
-      },
-    });
-    try {
-      for (const kind of ['css', 'ref']) {
-        const snapshot = await computer.act('selection', { action: 'open', url: origin });
-        const ref = /button "Generate report" \[ref=(e\d+)\]/.exec(snapshot.text)?.[1];
-        assert.ok(ref);
-        const step = { action: 'click', selector: kind === 'ref' ? `@${ref}` : '#report' } as const;
-        const before = await computer.currentPage('selection', step);
-        assert.ok(before.currentSelections?.binding, before.currentSelections?.incomplete);
-        assert.equal(before.currentSelections.incomplete, undefined);
-        assert.equal(
-          (await computer.currentPage('selection', step)).currentSelections?.binding,
-          before.currentSelections.binding,
-        );
-        const values = before.currentSelections.values;
-        for (const [name, value] of [
-          ['Company', 'B'],
-          ['Month', 'November'],
-          ['Year', '2026'],
-          ['Copies', '0'],
-        ])
-          assert.ok(
-            values.some((item) => item.name === name && item.value === value),
-            `${name} must have its current value.`,
-          );
-        assert.ok(
-          values.some((item) => item.name === 'Include vacancies' && item.checked === 'false'),
-        );
-        assert.ok(values.some((item) => item.name === 'Department' && item.value === 'One'));
-        assert.ok(
-          values.some(
-            (item) => item.role === 'slider' && item.name === 'Threshold' && item.value === '10',
-          ),
-        );
-        assert.ok(values.some((item) => item.name === 'Branch' && item.value === 'North'));
-        assert.doesNotMatch(
-          JSON.stringify(values),
-          /Synthetic free text|Synthetic password|backendDOMNodeId|nativeValue|valueText|"node"|"parent"/,
-        );
-        await computer.act('selection', {
-          ...step,
-          expectTarget: before.target,
-          expectSelections: before.currentSelections.binding,
-        });
-        await computer.act('selection', { action: 'select', selector: '#month', text: 'October' });
-        const changed = await computer.currentPage('selection', step);
-        assert.equal(changed.target, before.target);
-        assert.notEqual(changed.currentSelections?.binding, before.currentSelections.binding);
-        await assert.rejects(
-          computer.act('selection', {
-            ...step,
-            expectTarget: before.target,
-            expectSelections: before.currentSelections.binding,
-          }),
-          (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
-        );
-        const reports = await computer.act('selection', {
-          action: 'evaluate',
-          script: 'window.syntheticReports',
-          readOnly: true,
-        });
-        assert.deepEqual(JSON.parse(reports.text.slice(reports.text.indexOf('\n') + 1)), [
-          'November',
-        ]);
-        await computer.act('selection', {
-          action: 'evaluate',
-          script:
-            "document.querySelector('iframe').contentDocument.querySelector('select').value='Two'",
-        });
-        const frameChanged = await computer.currentPage('selection', step);
-        assert.notEqual(
-          frameChanged.currentSelections?.binding,
-          changed.currentSelections?.binding,
-        );
-        assert.equal(frameChanged.target, before.target);
-        await computer.act('selection', {
-          action: 'evaluate',
-          script:
-            "document.querySelector('#remote-frame').src=document.querySelector('#remote-frame').src.replace('North','South')",
-        });
-        const remoteChanged = await computer.currentPage('selection', step);
-        assert.equal(remoteChanged.currentSelections?.incomplete, undefined);
-        assert.ok(
-          remoteChanged.currentSelections?.values.some(
-            (item) => item.name === 'Branch' && item.value === 'South',
-          ),
-        );
-        assert.notEqual(
-          remoteChanged.currentSelections?.binding,
-          frameChanged.currentSelections?.binding,
-        );
-        assert.equal(remoteChanged.target, before.target);
-        await computer.act('selection', {
-          action: 'evaluate',
-          script: "document.querySelector('#numeric-period').setAttribute('aria-valuenow','10')",
-        });
-        const numericChanged = await computer.currentPage('selection', step);
-        assert.deepEqual(
-          numericChanged.currentSelections?.values,
-          remoteChanged.currentSelections?.values,
-        );
-        assert.notEqual(
-          numericChanged.currentSelections?.binding,
-          remoteChanged.currentSelections?.binding,
-        );
-        await assert.rejects(
-          computer.act('selection', {
-            ...step,
-            expectTarget: remoteChanged.target,
-            expectSelections: remoteChanged.currentSelections?.binding,
-          }),
-          (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
-        );
-        await computer.act('selection', {
-          action: 'evaluate',
-          script: "document.querySelector('#threshold').value='20'",
-        });
-        const rangeChanged = await computer.currentPage('selection', step);
-        assert.equal(rangeChanged.target, numericChanged.target);
-        assert.notEqual(
-          rangeChanged.currentSelections?.binding,
-          numericChanged.currentSelections?.binding,
-        );
-        await assert.rejects(
-          computer.act('selection', {
-            ...step,
-            expectTarget: numericChanged.target,
-            expectSelections: numericChanged.currentSelections?.binding,
-          }),
-          (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
-        );
-        changeFormDuringCapture = true;
-        await assert.rejects(
-          computer.act('selection', {
-            ...step,
-            expectTarget: rangeChanged.target,
-            expectSelections: rangeChanged.currentSelections?.binding,
-          }),
-          (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
-        );
-        assert.equal(changeFormDuringCapture, false);
-        const final = await computer.act('selection', {
-          action: 'evaluate',
-          script: 'window.syntheticReports',
-          readOnly: true,
-        });
-        assert.deepEqual(JSON.parse(final.text.slice(final.text.indexOf('\n') + 1)), ['November']);
-        const thresholds = await computer.act('selection', {
-          action: 'evaluate',
-          script: 'window.syntheticThresholds',
-          readOnly: true,
-        });
-        assert.deepEqual(JSON.parse(thresholds.text.slice(thresholds.text.indexOf('\n') + 1)), [
-          '10',
-        ]);
-      }
-      await computer.act('selection', { action: 'click', selector: '#dialog' });
-      const modalAt = Date.now();
-      const modal = await computer.currentPage('selection', { action: 'accept_dialog' });
-      assert.ok(
-        Date.now() - modalAt < 1500,
-        'An open dialog must not wait for a blocked accessibility read.',
-      );
-      assert.equal(modal.currentSelections?.binding, undefined);
-      assert.match(modal.currentSelections?.incomplete ?? '', /JavaScript dialog is open/);
-      await computer.act('selection', {
-        action: 'accept_dialog',
-        expectOrigin: modal.origin,
-        expectUrl: modal.url,
-        expectTarget: modal.target,
-      });
-      const accepted = await computer.act('selection', {
-        action: 'evaluate',
-        script: 'window.syntheticDialogAccepted',
-        readOnly: true,
-      });
-      assert.equal(JSON.parse(accepted.text.slice(accepted.text.indexOf('\n') + 1)), true);
-      const step = { action: 'click', selector: '#report' } as const;
-      const saved = await computer.currentPage('selection', step);
-      const restarted = createAgentBrowserComputer({
-        dataRoot: directory,
-        browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
-        privateNetwork: true,
-        headless: true,
-      });
-      try {
-        const restored = await restarted.currentPage('selection', step);
-        assert.deepEqual(restored.currentSelections?.values, saved.currentSelections?.values);
-        assert.notEqual(restored.currentSelections?.binding, saved.currentSelections?.binding);
-        await assert.rejects(
-          restarted.act('selection', {
-            ...step,
-            expectSelections: saved.currentSelections?.binding,
-          }),
-          (error) => error instanceof BrowserActionError && error.code === 'browser_target_changed',
-        );
-      } finally {
-        await restarted.dispose();
-      }
-    } finally {
-      await computer.dispose();
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      await rm(directory, { recursive: true, force: true });
-    }
-  },
-);
-
-test('chat retires reply targets without losing drafts or duplicating ambiguous sends', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('chat retires reply targets without losing drafts or duplicating ambiguous sends', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root"></div>', {
@@ -8042,7 +8205,6 @@ test('chat retires reply targets without losing drafts or duplicating ambiguous 
         if (path === '/api/apps') return Response.json([]);
         if (path === '/api/trust') return Response.json({});
         if (path === '/api/speech') return Response.json({ transcription: true });
-        if (path === '/api/onboarding/introduction') return Response.json({ messageId: null });
         assert.equal(path, '/api/messages');
         const message = JSON.parse(options.body);
         requests.push(message);
@@ -8173,14 +8335,14 @@ test('chat retires reply targets without losing drafts or duplicating ambiguous 
         dom.window.close();
       }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
   });
-  assert.equal(result.exitCode, 0, result.stdout + result.stderr);
-});
 
-test('chat reloads older history after hidden confirmations exceed the ID window', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('chat reloads older history after hidden confirmations exceed the ID window', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root"></div>', {
@@ -8235,7 +8397,6 @@ test('chat reloads older history after hidden confirmations exceed the ID window
         if (path === '/api/apps') return Response.json([]);
         if (path === '/api/trust') return Response.json({});
         if (path === '/api/speech') return Response.json({ transcription: true });
-        if (path === '/api/onboarding/introduction') return Response.json({ messageId: null });
         if (path === '/api/messages/around/' + older.id) {
           aroundChecks++;
           if (!retired && state.hiddenMessageCount === 152 && aroundChecks === 2)
@@ -8372,14 +8533,14 @@ test('chat reloads older history after hidden confirmations exceed the ID window
         dom.window.close();
       }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
   });
-  assert.equal(result.exitCode, 0, result.stdout + result.stderr);
-});
 
-test('chat removes a cached older reply quote when its target becomes hidden', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('chat removes a cached older reply quote when its target becomes hidden', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root"></div>', {
@@ -8424,7 +8585,6 @@ test('chat removes a cached older reply quote when its target becomes hidden', a
         if (path === '/api/apps') return Response.json([]);
         if (path === '/api/trust') return Response.json({});
         if (path === '/api/speech') return Response.json({ transcription: true });
-        if (path === '/api/onboarding/introduction') return Response.json({ messageId: null });
         if (path === '/api/messages/around/' + olderReply.id)
           return Response.json([target, olderReply]);
         if (String(path).startsWith('/api/messages?'))
@@ -8464,14 +8624,14 @@ test('chat removes a cached older reply quote when its target becomes hidden', a
         dom.window.close();
       }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
   });
-  assert.equal(result.exitCode, 0, result.stdout + result.stderr);
-});
 
-test('chat resumes history after a failed focus check and cancels pending focus on Return', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('chat resumes history after a failed focus check and cancels pending focus on Return', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root"></div>', {
@@ -8530,7 +8690,6 @@ test('chat resumes history after a failed focus check and cancels pending focus 
         if (path === '/api/apps') return Response.json([]);
         if (path === '/api/trust') return Response.json({});
         if (path === '/api/speech') return Response.json({ transcription: true });
-        if (path === '/api/onboarding/introduction') return Response.json({ messageId: null });
         if (path === '/api/messages/around/' + focusTarget.id) {
           focusChecks++;
           if (focusChecks === 1) return Response.json([focusTarget]);
@@ -8610,7 +8769,6 @@ test('chat resumes history after a failed focus check and cancels pending focus 
           if (path === '/api/apps') return Response.json([]);
           if (path === '/api/trust') return Response.json({});
           if (path === '/api/speech') return Response.json({ transcription: true });
-          if (path === '/api/onboarding/introduction') return Response.json({ messageId: null });
           if (path === '/api/messages/around/' + pendingTarget.id)
             return new Promise(resolve => { releaseFocus = resolve; });
           if (String(path).startsWith('/api/messages?')) {
@@ -8637,14 +8795,14 @@ test('chat resumes history after a failed focus check and cancels pending focus 
         dom.window.close();
       }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
   });
-  assert.equal(result.exitCode, 0, result.stdout + result.stderr);
-});
 
-test('chat state reads make progress during refresh events and reject late replies after reset', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('chat state reads make progress during refresh events and reject late replies after reset', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root"></div>', {
@@ -8692,7 +8850,7 @@ test('chat state reads make progress during refresh events and reject late repli
         if (path === '/api/session') return Response.json({
           user: { id: ownerId, name: 'Synthetic', email: null, avatarUrl: null },
           settings: { theme: 'system', onboardingCompleted: true, usageData: false, traces: false },
-          capabilities: { developer: false, traces: false },
+          capabilities: { developer: false, turnTraces: false, traces: false },
         });
         if (path === '/api/state') return new Promise((resolve, reject) => {
           reads.push({ resolve, signal: options.signal });
@@ -8702,7 +8860,6 @@ test('chat state reads make progress during refresh events and reject late repli
         if (path === '/api/apps') return Response.json([]);
         if (path === '/api/trust') return Response.json({});
         if (path === '/api/speech') return Response.json({ transcription: true });
-        if (path === '/api/onboarding/introduction') return Response.json({ messageId: null });
         throw new Error('Unexpected request: ' + path);
       };
       const { createElement, act, StrictMode } = await import('react');
@@ -8824,14 +8981,14 @@ test('chat state reads make progress during refresh events and reject late repli
         dom.window.close();
       }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
   });
-  assert.equal(result.exitCode, 0, result.stdout + result.stderr);
-});
 
-test('chat shows pending sends and active work before a model step', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('chat shows pending sends and active work before a model step', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root"></div>', {
@@ -8856,7 +9013,6 @@ test('chat shows pending sends and active work before a model step', async () =>
         if (path === '/api/apps') return Response.json([]);
         if (path === '/api/trust') return Response.json({});
         if (path === '/api/speech') return Response.json({ transcription: true });
-        if (path === '/api/onboarding/introduction') return Response.json({ messageId: null });
         if (path === '/api/thread/stop') {
           stops++;
           return Response.json({});
@@ -8996,14 +9152,14 @@ test('chat shows pending sends and active work before a model step', async () =>
         dom.window.close();
       }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
   });
-  assert.equal(result.exitCode, 0, result.stdout + result.stderr);
-});
 
-test('analytics follow visible Settings sections, Apps tabs and the Scheduled page', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('analytics follow visible Settings sections, Apps tabs and the Scheduled page', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root"></div>', {
@@ -9138,14 +9294,14 @@ test('analytics follow visible Settings sections, Apps tabs and the Scheduled pa
         dom.window.close();
       }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
   });
-  assert.equal(result.exitCode, 0, result.stdout + result.stderr);
-});
 
-test('a verified app connection opens chat only on request and keeps private details out of analytics', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('a verified app connection opens chat only on request and keeps private details out of analytics', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: 'https://nod.fixture.invalid/apps', pretendToBeVisual: true });
@@ -9252,14 +9408,114 @@ test('a verified app connection opens chat only on request and keeps private det
         await settle(() => document.body.textContent.includes(failure));
       } finally { await act(async () => root.unmount()); dom.window.close(); }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
   });
-  assert.equal(result.exitCode, 0, result.stdout + result.stderr);
-});
 
-test('Quiet hours follow the clock preference and preserve canonical values', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('the first idea cards offer only unconnected catalog apps that email the owner and finish their sign-in', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
+      import assert from 'node:assert/strict';
+      import { JSDOM } from 'jsdom';
+      const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: 'https://nod.fixture.invalid', pretendToBeVisual: true });
+      Object.assign(globalThis, { window: dom.window, document: dom.window.document, localStorage: dom.window.localStorage,
+        IS_REACT_ACT_ENVIRONMENT: true, getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+        requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window), cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window) });
+      for (const name of ['Node', 'NodeFilter', 'Element', 'HTMLElement', 'HTMLInputElement', 'HTMLButtonElement', 'MutationObserver', 'Event', 'KeyboardEvent', 'CustomEvent', 'DOMParser', 'DocumentFragment']) globalThis[name] = dom.window[name];
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
+      window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      HTMLElement.prototype.scrollTo = () => {};
+      HTMLElement.prototype.scrollIntoView = () => {};
+      globalThis.BroadcastChannel = class { close() {} };
+      window.open = () => ({ closed: false, location: { href: '' }, close() { this.closed = true; } });
+      const { createElement, act } = await import('react');
+      const { createRoot } = await import('react-dom/client');
+      const { Chat } = await import('./src/web/pages/chat.tsx');
+      const { setRequestAccount } = await import('./src/web/lib/api.ts');
+      const { setupLinkHash } = await import('./src/web/lib/connection-url.ts');
+      const { configureAnalytics, setAnalyticsClient } = await import('./src/web/lib/analytics.ts');
+      const url = 'https://example.test/sign-in';
+      const hash = await setupLinkHash(url);
+      const attempt = 'A'.repeat(43);
+      const app = slug => ({ slug, name: slug, status: 'disconnected', triggersEnabled: false, direct: true });
+      const linked = slug => ({ ...app(slug), status: 'connected', connectionId: 'synthetic-' + slug });
+      let connected = false, releaseApps, releaseStatus, holdStatus = false, statusReads = 0;
+      const expired = { ...linked('trello'), reconnectRequired: true };
+      const requests = [], captured = [], sent = [];
+      globalThis.fetch = async (path, options = {}) => {
+        requests.push([path, options.method ?? 'GET']);
+        if (path === '/api/apps') {
+          const list = connected ? [linked('linear'), expired, linked('slack')] : [linked('linear'), expired];
+          if (!releaseApps) return new Promise(resolve => { releaseApps = () => resolve(Response.json(list)); });
+          return Response.json(list);
+        }
+        if (path === '/api/apps/catalog') return Response.json(['slack', 'linear', 'trello', 'notion', 'asana'].map(app));
+        if (path === '/api/apps/slack/connect') return Response.json({ url, attempt });
+        if (path === '/api/apps/setup-status') {
+          statusReads++;
+          const body = () => Response.json({ completed: connected ? [hash] : [], apps: [{ hash, slug: 'slack', name: 'slack', available: true }] });
+          return holdStatus ? new Promise(resolve => { releaseStatus = () => resolve(body()); }) : body();
+        }
+        if (path === '/api/trust') return Response.json({});
+        if (path === '/api/speech') return Response.json({ transcription: false });
+        if (path === '/api/onboarding/introduction') return Response.json({ messageId: null });
+        throw new Error('Unexpected fixture request: ' + path);
+      };
+      setRequestAccount('synthetic-owner');
+      setAnalyticsClient({ init(_key, options) { this.options = options; }, capture(event, properties = {}) {
+        sent.push({ event, properties });
+        const value = this.options.before_send({ event, properties }); if (value) captured.push(value); return value;
+      }, _send_request() {}, set_config(options) { this.options = { ...this.options, ...options }; }, reset() {} });
+      configureAnalytics({ enabled: true, distinctId: 'synthetic-installation', environment: 'development' }, 'web');
+      const state = {
+        threadId: 'synthetic-thread', turns: [], activity: [], tasks: [], verificationRequests: [], configuration: { llmReady: true },
+        messages: [{ id: 'synthetic-suggestions', role: 'assistant', text: 'Synthetic ideas', attachments: [], turnId: null, createdAt: '2026-10-26T12:00:00Z',
+          suggestions: { intro: 'Synthetic ideas', tasks: [{ id: 'synthetic-task', title: 'Synthetic task', source: 'web', kind: 'now', origin: 'learned' }],
+            apps: ['github', 'linear', 'slack', 'trello', 'notion', 'asana'] } }],
+      };
+      const root = createRoot(document.getElementById('root'));
+      const settle = async check => {
+        for (let i = 0; i < 100 && !check(); i++) await act(async () => new Promise(resolve => setTimeout(resolve, 10)));
+        assert.ok(check(), 'Expected the offer to settle');
+      };
+      const offer = () => document.querySelector('.task-follow-up');
+      const buttons = () => [...offer().querySelectorAll('button.sender-app')].map(button => button.getAttribute('aria-label'));
+      const events = event => captured.filter(item => item.event === event).map(item => item.properties.entry);
+      try {
+        await act(async () => root.render(createElement(Chat, { ownerId: 'synthetic-owner', state, streams: {}, refresh: async () => {} })));
+        await settle(() => releaseApps && requests.some(([path]) => path === '/api/apps/catalog'));
+        await act(async () => new Promise(resolve => setTimeout(resolve, 50)));
+        assert.deepEqual(buttons(), []);
+        assert.doesNotMatch(offer().textContent, /Linear|Slack|GitHub/);
+        await act(async () => releaseApps());
+        await settle(() => buttons().length);
+        assert.deepEqual(buttons(), ['Connect Slack', 'Connect Trello', 'Connect Notion']);
+        assert.doesNotMatch(offer().textContent, /Linear|GitHub|Asana/);
+        await act(async () => offer().querySelector('button').click());
+        await settle(() => statusReads > 0);
+        assert.ok(requests.some(([path, method]) => path === '/api/apps/slack/connect' && method === 'POST'));
+        assert.deepEqual(events('app_connect_clicked'), ['suggestions']);
+        connected = true;
+        holdStatus = true;
+        await act(async () => window.dispatchEvent(new Event('focus')));
+        await settle(() => releaseStatus && !/Slack/.test(offer().textContent));
+        assert.deepEqual(buttons(), ['Connect Trello', 'Connect Notion', 'Connect Asana']);
+        assert.deepEqual(events('app_connection_completed'), []);
+        await act(async () => releaseStatus());
+        await settle(() => events('app_connection_completed').length);
+        assert.deepEqual(events('app_connection_completed'), ['suggestions']);
+        assert.doesNotMatch(JSON.stringify([sent, captured]), new RegExp('example[.]test|' + attempt));
+      } finally { configureAnalytics(undefined); await act(async () => root.unmount()); dom.window.close(); }
+    `,
+    });
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  });
+
+  test('Quiet hours follow the clock preference and preserve canonical values', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root"></div>', {
@@ -9389,14 +9645,14 @@ test('Quiet hours follow the clock preference and preserve canonical values', as
         dom.window.close();
       }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
   });
-  assert.equal(result.exitCode, 0, result.stderr || result.stdout);
-});
 
-test('Settings saves only reviewed draft revisions and retains failed edits', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('Settings saves only reviewed draft revisions and retains failed edits', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root"></div>', {
@@ -9584,14 +9840,14 @@ test('Settings saves only reviewed draft revisions and retains failed edits', as
         dom.window.close();
       }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
   });
-  assert.equal(result.exitCode, 0, result.stderr || result.stdout);
-});
 
-test('SearchPicker selects empty-string options with keyboard navigation and filtering', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('SearchPicker selects empty-string options with keyboard navigation and filtering', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root"></div>', {
@@ -9679,14 +9935,14 @@ test('SearchPicker selects empty-string options with keyboard navigation and fil
         dom.window.close();
       }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
   });
-  assert.equal(result.exitCode, 0, result.stderr || result.stdout);
-});
 
-test('shared controls retain reachable tabs, visible-label typeahead and disabled explanations', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('shared controls retain reachable tabs, visible-label typeahead and disabled explanations', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('<!doctype html><div id="root"></div>', {
@@ -9780,14 +10036,14 @@ test('shared controls retain reachable tabs, visible-label typeahead and disable
         dom.window.close();
       }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
   });
-  assert.equal(result.exitCode, 0, result.stderr || result.stdout);
-});
 
-test('navigation guards restore raw app history entries before leaving unsaved settings', async () => {
-  const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
-    timeoutMs: 20_000,
-    input: String.raw`
+  test('navigation guards restore raw app history entries before leaving unsaved settings', async () => {
+    const result = await runProcess(process.execPath, ['--import', 'tsx', '--input-type=module'], {
+      timeoutMs: 60_000,
+      input: String.raw`
       import assert from 'node:assert/strict';
       import { JSDOM } from 'jsdom';
       const dom = new JSDOM('', { url: 'https://nod.fixture.invalid/apps' });
@@ -9832,6 +10088,7 @@ test('navigation guards restore raw app history entries before leaving unsaved s
         dom.window.close();
       }
     `,
+    });
+    assert.equal(result.exitCode, 0, result.stderr || result.stdout);
   });
-  assert.equal(result.exitCode, 0, result.stderr || result.stdout);
 });

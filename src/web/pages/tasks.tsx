@@ -36,6 +36,7 @@ import { captureAnalytics } from '../lib/analytics';
 import { formatDateTime, useDateFormat } from '../lib/date-format';
 import { post, errorMessage } from '../lib/api';
 import { ScheduleRow } from './schedule';
+import { ScheduleIdeas } from '../components/schedule-ideas';
 import { LiveLine } from '../components/live-line';
 import { WorkModel } from '../components/model-choices';
 
@@ -55,7 +56,7 @@ const showMessage = (messageId: string) =>
 
 function TaskActivity({ id }: { id: string }) {
   const data = usePageData<TaskDetail>(`/api/tasks/${id}`);
-  if (data.error) return <Notice>Could not load activity.</Notice>;
+  if (data.error) return <Notice>Could not load activity. {data.error}</Notice>;
   const rows: Array<TaskDetail['events'][number] & { count: number }> = [];
   for (const event of data.data?.events ?? []) {
     const last = rows.at(-1);
@@ -138,40 +139,9 @@ function TaskCommands({ id }: { id: string }) {
   );
 }
 
-export function TaskCard({
-  task,
-  live,
-  onScheduled,
-  onReply,
-}: {
-  task: Task;
-  live?: Activity;
-  onScheduled?(): void;
-  onReply?(): void;
-}) {
+export function TaskCard({ task, live }: { task: Task; live?: Activity }) {
   const headingId = useId();
   const [expanded, setExpanded] = useState(false);
-  const card = useRef<HTMLElement>(null);
-  const inChat = Boolean(onReply);
-  useEffect(() => {
-    if (!inChat) return;
-    const open = (event: Event) => {
-      const element = card.current;
-      if (
-        (event as CustomEvent<{ taskId?: unknown }>).detail?.taskId !== task.id ||
-        !element?.getClientRects().length
-      )
-        return;
-      event.preventDefault();
-      setExpanded(true);
-      element.focus({ preventScroll: true });
-      element.classList.remove('task-preview-pulse');
-      void element.offsetWidth;
-      element.classList.add('task-preview-pulse');
-    };
-    window.addEventListener('nod:open-task', open);
-    return () => window.removeEventListener('nod:open-task', open);
-  }, [inChat, task.id]);
   const [showActivity, setShowActivity] = useState(false);
   const [showCommands, setShowCommands] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -192,24 +162,12 @@ export function TaskCard({
   const handoffMessage = task.browserHandoff ? task.questionMessageId : null;
   const startMessage = task.questionMessageId ?? task.messageId;
   const line =
-    !onReply && expanded && task.status === 'needs_you'
+    expanded && task.status === 'needs_you'
       ? task.now || 'Waiting for your answer'
       : taskHeadline(task);
   const showLive = live && (task.status === 'working' || task.status === 'queued') ? live : null;
   return (
-    <article
-      ref={card}
-      className="task-preview"
-      data-status={task.status}
-      data-task-id={task.id}
-      onAnimationEnd={(event) => {
-        if (event.animationName === 'task-preview-pulse')
-          event.currentTarget.classList.remove('task-preview-pulse');
-      }}
-      aria-labelledby={headingId}
-      tabIndex={-1}
-      data-message-id={onReply ? task.messageId : undefined}
-    >
+    <article className="task-preview" data-status={task.status} aria-labelledby={headingId}>
       <h2 className="task-preview-heading">
         <button
           type="button"
@@ -269,7 +227,7 @@ export function TaskCard({
                 await pageDataCache.refresh('/api/tasks', true);
               }}
             />
-            {!onReply && task.status === 'needs_you' && task.question && (
+            {task.status === 'needs_you' && task.question && (
               <div className="task-preview-question">
                 <MessageText text={task.question} />
               </div>
@@ -351,17 +309,6 @@ export function TaskCard({
                   <Globe2 size={16} aria-hidden="true" />
                   Open browser
                 </Button>
-              ) : onReply ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    captureAnalytics('task_action', { action: 'reply' });
-                    onReply();
-                  }}
-                >
-                  Reply
-                </Button>
               ) : (
                 startMessage && (
                   <Button
@@ -424,7 +371,7 @@ export function TaskCard({
             {error && <Notice>{error}</Notice>}
             {showActivity && <TaskActivity id={task.id} />}
             {showCommands && <TaskCommands id={task.id} />}
-            {task.status === 'done' && <ScheduleTask taskId={task.id} onCreated={onScheduled} />}
+            {task.status === 'done' && <ScheduleTask taskId={task.id} />}
           </div>
         </div>
       </div>
@@ -434,16 +381,18 @@ export function TaskCard({
 
 function LoadError({
   what,
+  error,
   refreshing,
   retry,
 }: {
   what: string;
+  error: string;
   refreshing: boolean;
   retry(): Promise<unknown>;
 }) {
   return (
     <Notice>
-      Could not load {what}.{' '}
+      Could not load {what}. {error}{' '}
       <Button variant="ghost" size="sm" disabled={refreshing} onClick={() => void retry()}>
         {refreshing ? 'Retrying…' : 'Try again'}
       </Button>
@@ -469,6 +418,7 @@ export function Scheduled({
   const schedules = usePageData<Schedule[]>('/api/schedules');
   const tasks = usePageData<Task[]>('/api/tasks');
   const open = (tasks.data ?? []).filter((task) => !closed(task));
+  const finished = (tasks.data ?? []).filter(closed);
   const upcoming = (schedules.data ?? [])
     .filter((schedule) => schedule.enabled && schedule.nextRun)
     .sort((a, b) => a.nextRun!.localeCompare(b.nextRun!) || a.id.localeCompare(b.id));
@@ -495,10 +445,20 @@ export function Scheduled({
         </div>
       </header>
       {schedules.error && (
-        <LoadError what="schedules" refreshing={schedules.refreshing} retry={schedules.refresh} />
+        <LoadError
+          what="schedules"
+          error={schedules.error}
+          refreshing={schedules.refreshing}
+          retry={schedules.refresh}
+        />
       )}
       {tasks.error && (
-        <LoadError what="tasks" refreshing={tasks.refreshing} retry={tasks.refresh} />
+        <LoadError
+          what="tasks"
+          error={tasks.error}
+          refreshing={tasks.refreshing}
+          retry={tasks.refresh}
+        />
       )}
       {open.length > 0 && (
         <div className="saved-plan-list open-task-list">
@@ -511,18 +471,32 @@ export function Scheduled({
           ))}
         </div>
       )}
+      {finished.length > 0 && (
+        <details className="schedule-inactive">
+          <summary>
+            Finished <span>{finished.length}</span>
+            <ChevronDown size={16} aria-hidden="true" />
+          </summary>
+          <div className="saved-plan-list">
+            {finished.map((task) => (
+              <TaskCard key={task.id} task={task} />
+            ))}
+          </div>
+        </details>
+      )}
       {!schedules.data ? (
         schedules.loading && <Pending label="Loading schedules…" />
       ) : (
         <>
           {upcoming.length ? (
-            <div className="saved-plan-list">
+            <div className="schedule-list">
               {upcoming.map((schedule) => (
                 <ScheduleRow
                   key={schedule.id}
                   schedule={schedule}
                   activity={activity}
                   onAsk={onAsk}
+                  defaultOpen={upcoming.length === 1}
                 />
               ))}
             </div>
@@ -548,18 +522,20 @@ export function Scheduled({
                 Inactive <span>{inactive.length}</span>
                 <ChevronDown size={16} aria-hidden="true" />
               </summary>
-              <div className="saved-plan-list">
+              <div className="schedule-list">
                 {inactive.map((schedule) => (
                   <ScheduleRow
                     key={schedule.id}
                     schedule={schedule}
                     activity={activity}
                     onAsk={onAsk}
+                    defaultOpen={!upcoming.length && inactive.length === 1}
                   />
                 ))}
               </div>
             </details>
           )}
+          <ScheduleIdeas first={empty} onAsk={onAsk} />
         </>
       )}
     </div>

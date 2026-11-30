@@ -19,6 +19,7 @@ import { Agent, Dispatcher1Wrapper } from 'undici';
 import { z } from 'zod';
 import { createRemoteJWKSet, customFetch, jwtVerify } from 'jose';
 import { logFailure } from '../../ports/failure-log.ts';
+import { nodFetch, nodIdentity } from '../attribution.ts';
 import {
   ModelAuthError,
   ModelCatalogError,
@@ -51,7 +52,7 @@ import { piUsageMetrics } from './usage.ts';
 import { audioUsage, nativeAudioRequest, readsNativeAudio } from './audio.ts';
 import { completeAssistantMessage } from './checkpoint.ts';
 import { modelContext } from './context.ts';
-import { modelServiceError } from '../model-error.ts';
+import { ModelServiceError, modelServiceError } from '../model-error.ts';
 import {
   antLingModel,
   nativeAudioModel,
@@ -59,6 +60,7 @@ import {
   assistantModelId,
   assistantModels,
   cloudflareCredential,
+  discoveryCause,
   nativeCatalog,
 } from './model-catalog.ts';
 
@@ -74,10 +76,21 @@ function supportedModel(model: Model<Api>): Model<Api> {
     return { ...model, compat: { ...model.compat, supportsStrictMode: false } };
   if (model.provider === 'openrouter' && model.id === 'openrouter/free')
     return { ...model, thinkingLevelMap: { ...model.thinkingLevelMap, off: null } };
+  if (model.provider === 'compatible' && model.thinkingLevelMap?.high === 'true')
+    return { ...model, thinkingLevelMap: { ...model.thinkingLevelMap, high: 'high' } };
   return model;
 }
 
 const resource = 'https://api.openai.com/v1';
+
+const routers = {
+  openrouter: {
+    baseUrl: 'https://openrouter.ai/api/v1',
+    perMillion: 1_000_000,
+    compat: { thinkingFormat: 'openrouter' },
+  },
+  hostinger: { baseUrl: 'https://router.hostinger.com/v1', perMillion: 10_000, compat: {} },
+} as const;
 const issuer = 'https://auth.openai.com';
 
 const registration = 'dynamic_agent_client';
@@ -135,6 +148,16 @@ function modelListRestricted(message = '') {
 }
 
 const levels = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+function effortMap(offered: readonly unknown[]) {
+  return Object.fromEntries(
+    ['off', ...levels].map((level) => {
+      const value = level === 'off' ? 'none' : level;
+      return [level, offered.includes(value) ? value : null];
+    }),
+  );
+}
+
 let endpointConnections: Dispatcher1Wrapper | undefined;
 const keyless = 'nod-no-key';
 const ollamaShowSchema = z.object({
@@ -153,31 +176,19 @@ function ollamaModel(show: z.infer<typeof ollamaShowSchema>) {
   )?.[1] as number | undefined;
   const configured = Number(/^num_ctx\s+(\d+)$/m.exec(show.parameters)?.[1]) || undefined;
   const contextWindow = Math.min(trained ?? Infinity, configured ?? Infinity);
-  const values = show.thinking?.values;
-  const named = levels.filter((level) => values?.includes(level));
+  const values = show.thinking?.values.map((value) => (value === false ? 'none' : value));
   const thinkingLevelMap =
     show.capabilities?.includes('thinking') === false || !values
       ? undefined
-      : named.length
-        ? {
-            off: values.includes(false) || values.includes('none') ? 'none' : null,
-            ...Object.fromEntries(
-              levels.map((level) => [level, named.includes(level) ? level : null]),
-            ),
-          }
+      : levels.some((level) => values.includes(level))
+        ? effortMap(values)
         : values.includes(true)
-          ? {
-              off: values.includes(false) ? 'none' : null,
-              ...Object.fromEntries(
-                levels.map((level) => [level, level === 'high' ? 'true' : null]),
-              ),
-            }
+          ? effortMap([...values, 'high'])
           : undefined;
   return {
     usable: show.capabilities?.includes('tools'),
     images: show.capabilities?.includes('vision'),
     contextWindow: Number.isFinite(contextWindow) ? contextWindow : undefined,
-    reasoning: !!thinkingLevelMap,
     thinkingLevelMap,
   };
 }
@@ -203,13 +214,12 @@ function lmStudioModel(model: z.infer<typeof lmStudioModelSchema>) {
       ['llm', 'vlm'].includes(model.type) && model.capabilities.trained_for_tool_use !== false,
     images: model.capabilities.vision || model.type === 'vlm',
     contextWindow: model.loaded_instances[0]?.config.context_length ?? model.max_context_length,
-    reasoning: false,
     thinkingLevelMap: undefined,
   };
 }
 
 export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): ModelBackend {
-  const request = options.fetch ?? fetch;
+  const request = options.fetch ?? nodFetch;
   let catalogRuntime: Promise<ModelRuntime> | undefined;
   const runtime = () =>
     (catalogRuntime ??= ModelRuntime.create({
@@ -272,11 +282,7 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
     const headers: Record<string, string> = credential.key
       ? { Authorization: `Bearer ${credential.key}` }
       : {};
-    const secrets = [credential.url, credential.key ?? ''].flatMap((value) => [
-      value,
-      encodeURIComponent(value),
-      JSON.stringify(value).slice(1, -1),
-    ]);
+    const secrets = [credential.url, credential.key ?? ''];
     const failures: ModelCatalogFailure[] = [];
     let found: { url: string; data: unknown[] } | undefined;
     for (const url of credential.url.endsWith('/v1')
@@ -286,6 +292,8 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
         headers,
         redirect: 'error',
         signal: AbortSignal.timeout(15000),
+      }).catch((error: unknown) => {
+        throw new Error(`Model discovery failed: ${discoveryCause(error, secrets)}.`);
       });
       const path = url === credential.url ? '/models' : '/v1/models';
       if (!response.ok) {
@@ -315,6 +323,10 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
         context_length: size,
         context_window: size,
         max_model_len: size,
+        reasoning: z
+          .object({ supported_efforts: z.array(z.string()) })
+          .optional()
+          .catch(undefined),
       }),
     );
     const root = found.url.replace(/\/v1$/, '');
@@ -366,6 +378,12 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
               ? ollamaModel(shown.data)
               : undefined;
           if (known?.usable === false) return [];
+          const offered = entry.reasoning?.supported_efforts ?? [];
+          const thinkingLevelMap = known
+            ? known.thinkingLevelMap
+            : levels.some((level) => offered.includes(level))
+              ? effortMap(offered)
+              : undefined;
           const reportedContext =
             known?.contextWindow ??
             entry.context_length ??
@@ -392,8 +410,8 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
                 supportsDeveloperRole: false,
                 maxTokensField: 'max_tokens',
               },
-              reasoning: known?.reasoning ?? false,
-              thinkingLevelMap: known?.thinkingLevelMap,
+              reasoning: !!thinkingLevelMap,
+              thinkingLevelMap,
               input: known?.images ? ['text', 'image'] : ['text'],
               contextWindow,
               maxTokens: Math.min(32_768, Math.floor(contextWindow / 2)),
@@ -406,15 +424,15 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
     }
     return models;
   }
-  async function cloudResponse(url: string, init: RequestInit, rejected: string) {
+  async function cloudResponse(url: string, init: RequestInit, service: string, key: string) {
     const response = await request(url, {
       ...init,
       redirect: 'error',
       signal: AbortSignal.timeout(15000),
     });
     if ([400, 401, 403, 404].includes(response.status)) {
-      await response.body?.cancel();
-      throw new ModelAuthError(rejected);
+      const error = await modelServiceError(response, `${service} model discovery`, [key]);
+      throw new ModelAuthError(error.message);
     }
     return response;
   }
@@ -427,7 +445,8 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
         await cloudResponse(
           `${root}${path}`,
           { headers: { Authorization: `Bearer ${credential.key}` } },
-          'Amazon Bedrock didn’t accept this key in that Region. Check both, and that the key can list models.',
+          'Amazon Bedrock',
+          credential.key,
         ),
       );
     const available = new Set(
@@ -467,11 +486,15 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
         signal: AbortSignal.timeout(15000),
       },
     );
-    await response.body?.cancel();
-    if ([400, 401, 403].includes(response.status))
-      throw new ModelAuthError('Google Vertex AI didn’t accept this API key.');
+    if ([400, 401, 403].includes(response.status)) {
+      const error = await modelServiceError(response, 'Google Vertex AI model discovery', [
+        credential.key,
+      ]);
+      throw new ModelAuthError(error.message);
+    }
     if (!response.ok && response.status !== 404)
-      throw new Error('The model service is temporarily unavailable. Try again.');
+      throw await modelServiceError(response, 'Google Vertex AI model discovery', [credential.key]);
+    await response.body?.cancel();
     return local.map(definition);
   }
   async function azureCatalog(local: readonly Model<Api>[], credential: ModelCredential) {
@@ -482,7 +505,8 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
       await cloudResponse(
         `${credential.url}/models`,
         { headers: { 'api-key': credential.key } },
-        'This Azure OpenAI endpoint didn’t accept the key. Check the endpoint and the key.',
+        'Azure OpenAI',
+        credential.key,
       ),
     );
     return [definition({ ...model, baseUrl: credential.url })];
@@ -707,12 +731,14 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
           },
         );
         if (!response.ok) {
-          await response.body?.cancel();
+          const error = await modelServiceError(response, 'Anthropic workspace discovery', [
+            credential.key,
+          ]);
           if ([400, 401, 403, 404].includes(response.status))
             throw new ModelAuthError(
-              'Nod couldn’t discover a workspace for this key. Enter its Workspace ID from the Claude Console.',
+              `${error.message} Enter its Workspace ID from the Claude Console.`,
             );
-          throw new Error(`Anthropic workspace discovery failed (${response.status}).`);
+          throw error;
         }
         workspaces = z
           .object({
@@ -733,8 +759,13 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
           })
           .parse(await response.json());
       } catch (cause) {
-        if (cause instanceof ModelAuthError) throw cause;
-        throw new Error('The model list couldn’t be loaded. Try again.', { cause });
+        if (cause instanceof ModelAuthError || cause instanceof ModelServiceError) throw cause;
+        throw new Error(
+          `Anthropic workspace discovery failed: ${discoveryCause(cause, [credential.key])}.`,
+          {
+            cause,
+          },
+        );
       }
       if (!workspaces.data.length)
         throw new ModelAuthError(
@@ -768,6 +799,10 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
       let local = assistantModels(
         provider === 'ant-ling' ? [antLingModel] : (await runtime()).getModels(provider),
       );
+      if (provider === 'openai') {
+        const own = openAIModels(credential?.type === 'api_key' ? credential.region : undefined);
+        local = [...local.filter((m) => !own.some(({ id }) => id === m.id)), ...own];
+      }
       if (provider === 'openai' && method === 'api_key') {
         const baseUrl = openAIBaseUrl(
           credential?.type === 'api_key' ? credential.region : undefined,
@@ -778,18 +813,19 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
       if (provider === 'amazon-bedrock') return bedrockCatalog(local, credential);
       if (provider === 'google-vertex') return vertexCatalog(local, credential);
       if (provider === 'azure') return azureCatalog(local, credential);
-      if (provider !== 'openai' && provider !== 'anthropic' && provider !== 'openrouter')
+      const router =
+        provider === 'openrouter' || provider === 'hostinger' ? routers[provider] : undefined;
+      if (provider !== 'openai' && provider !== 'anthropic' && !router)
         return (await nativeCatalog(provider, local, credential, request)).map(definition);
       if (credential.type !== 'api_key' && credential.type !== 'oauth')
         throw new Error('This model connection is unavailable.');
       if (method === 'subscription') chatgptCredential(credential);
       const key = credential.type === 'api_key' ? credential.key : credential.access;
-      const url =
-        provider === 'openrouter'
-          ? 'https://openrouter.ai/api/v1/models'
-          : provider === 'anthropic'
-            ? 'https://api.anthropic.com/v1/models?limit=1000'
-            : `${method === 'api_key' && credential.type === 'api_key' ? openAIBaseUrl(credential.region) : resource}/models`;
+      const url = router
+        ? `${router.baseUrl}/models`
+        : provider === 'anthropic'
+          ? 'https://api.anthropic.com/v1/models?limit=1000'
+          : `${method === 'api_key' && credential.type === 'api_key' ? openAIBaseUrl(credential.region) : resource}/models`;
       const headers: Record<string, string> =
         provider === 'anthropic'
           ? {
@@ -860,7 +896,7 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
       const data = await jsonResponse(response, `${modelProviderNames[provider]} model discovery`, [
         key,
       ]);
-      if (provider !== 'openrouter') {
+      if (!router) {
         const list = entries(
           method === 'subscription' ? data.models : data.data,
           z.object({
@@ -872,12 +908,6 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
         const ids = new Set(
           list.filter((m) => !m.visibility || m.visibility === 'list').map((m) => m.slug ?? m.id),
         );
-        if (provider === 'openai')
-          local.push(
-            ...openAIModels(credential.type === 'api_key' ? credential.region : undefined).filter(
-              (model) => !local.some(({ id }) => id === model.id),
-            ),
-          );
         return local.filter((m) => ids.has(m.id)).map(definition);
       }
       const list = entries(
@@ -886,7 +916,9 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
           id: z.string(),
           name: z.string(),
           context_length: z.number().positive(),
+          max_output_tokens: z.number().positive().nullable().optional(),
           supported_parameters: z.array(z.string()),
+          supported_endpoints: z.array(z.string()).optional(),
           architecture: z.object({
             input_modalities: z.array(z.string()),
             output_modalities: z.array(z.string()),
@@ -911,7 +943,8 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
             m.architecture.output_modalities.includes('text') &&
             m.architecture.output_modalities.every((modality) => modality === 'text') &&
             assistantModelId(m.id) &&
-            !m.id.includes(':batch'),
+            !m.id.includes(':batch') &&
+            (!m.supported_endpoints || m.supported_endpoints.includes('/v1/chat/completions')),
         )
         .map((m) => {
           const known = local.find((model) => model.id === m.id);
@@ -919,16 +952,7 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
             m.supported_parameters.includes('reasoning') ||
             m.supported_parameters.includes('reasoning_effort');
           const map = m.reasoning?.supported_efforts
-            ? Object.fromEntries(
-                ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((level) => [
-                  level,
-                  m.reasoning!.supported_efforts!.includes(level === 'off' ? 'none' : level)
-                    ? level === 'off'
-                      ? 'none'
-                      : level
-                    : null,
-                ]),
-              )
+            ? effortMap(m.reasoning.supported_efforts)
             : known?.thinkingLevelMap;
           return definition({
             ...known,
@@ -936,25 +960,26 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
             name: m.name,
             api: known?.api ?? 'openai-completions',
             provider,
-            baseUrl: known?.baseUrl ?? 'https://openrouter.ai/api/v1',
-            compat: known?.compat ?? { thinkingFormat: 'openrouter' },
+            baseUrl: known?.baseUrl ?? router.baseUrl,
+            compat: known?.compat ?? router.compat,
             reasoning,
             input: m.architecture.input_modalities.includes('image') ? ['text', 'image'] : ['text'],
             contextWindow: m.context_length,
             maxTokens:
               m.top_provider?.max_completion_tokens ??
+              m.max_output_tokens ??
               known?.maxTokens ??
               Math.min(32_768, Math.floor(m.context_length / 2)),
             cost: {
-              input: m.pricing.prompt * 1000000,
-              output: m.pricing.completion * 1000000,
+              input: m.pricing.prompt * router.perMillion,
+              output: m.pricing.completion * router.perMillion,
               cacheRead:
                 m.pricing.input_cache_read !== undefined
-                  ? m.pricing.input_cache_read * 1000000
+                  ? m.pricing.input_cache_read * router.perMillion
                   : (known?.cost.cacheRead ?? 0),
               cacheWrite:
                 m.pricing.input_cache_write !== undefined
-                  ? m.pricing.input_cache_write * 1000000
+                  ? m.pricing.input_cache_write * router.perMillion
                   : (known?.cost.cacheWrite ?? 0),
             },
             thinkingLevelMap: map,
@@ -1248,9 +1273,11 @@ export async function createPiModelRuntime(
     const output = Math.min(options?.maxTokens ?? target.maxTokens, target.maxTokens);
     const upstream = stream(target, replay, {
       ...options,
+      identity: nodIdentity,
       signal: options?.signal ? AbortSignal.any([options.signal, silence.signal]) : silence.signal,
       maxTokens: output,
       maxRetries: 0,
+      ...(access.provider === 'compatible' ? { timeoutMs: localModelSilenceMs } : {}),
       onResponse: async (response, model) => {
         phase = 'response';
         status = response.status;
@@ -1287,7 +1314,7 @@ export async function createPiModelRuntime(
               if (headers.get('authorization') === `Bearer ${keyless}`)
                 headers.delete('authorization');
               phase = 'request';
-              const response = await (options?.fetch ?? fetch)(input, {
+              const response = await (options?.fetch ?? nodFetch)(input, {
                 ...init,
                 ...(guardedFetch ? { headers, redirect: 'error' } : {}),
                 ...(access.provider === 'compatible'
@@ -1320,10 +1347,6 @@ export async function createPiModelRuntime(
         completeRequest = await access.prepareRequest?.(target.id, automatic || cacheWarm);
         const changed = await options?.onPayload?.(payload, target);
         const body = (changed ?? payload) as Record<string, unknown>;
-        if (access.provider === 'compatible' && target.thinkingLevelMap?.high === 'true') {
-          body.think = body.reasoning_effort !== 'none' || target.thinkingLevelMap.off === null;
-          delete body.reasoning_effort;
-        }
         if (access.provider === 'openrouter')
           body.provider = { require_parameters: true, allow_fallbacks: false };
         if (

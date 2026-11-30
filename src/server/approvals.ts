@@ -26,7 +26,7 @@ import type { TrustBasis } from './trust-basis.ts';
 import {
   ownerChatRevision,
   validateInstructionChange,
-  validateOwnerInstructions,
+  validateSavedInstructions,
   type InstructionChange,
   type OwnerInstructions,
 } from './owner-instructions.ts';
@@ -46,7 +46,6 @@ export interface ApprovalWork {
   kind: 'schedule' | 'task';
   title: string;
   ownerRequest?: string;
-  waitsForAnswer?: true;
 }
 
 export interface ApprovalDescription {
@@ -60,7 +59,9 @@ export interface ApprovalDescription {
 
 export interface ApprovalPresentation {
   question: string;
+  cardQuestion?: string;
   action: string;
+  decline?: string;
 }
 
 export interface ApprovalRepeat {
@@ -89,13 +90,23 @@ export type ChatConfirmationResult =
   | { waiting: { id: string; session_id: string; background: boolean } }
   | undefined;
 
-function chatConfirmationSql(match: string) {
+const deliveredSql = (message: string, owner: string, channel: string) =>
+  `EXISTS (SELECT 1 FROM channel_outbox o JOIN channel_inbox ci ON ci.source_id=o.source_id
+    WHERE o.message_id=${message} AND o.state='sent' AND ci.owner_id=${owner} AND ci.channel=${channel})`;
+
+async function channelsReady() {
+  return Boolean((await pool.query("SELECT to_regclass('channel_outbox') AS name")).rows[0]?.name);
+}
+
+function chatConfirmationSql(match: string, delivered = false) {
   return `SELECT a.*,u.source AS turn_source,u.status AS turn_status,u.background AS turn_background,u.session_id AS turn_session_id,u.prompt AS turn_prompt,to_jsonb(u)->>'task_id' AS turn_task_id
   FROM approvals a JOIN turns u ON u.id=a.turn_id
   WHERE ${match}
     AND a.owner_id=$2 AND u.owner_id=$2 AND a.thread_id=$3 AND u.thread_id=$3
     AND (u.channel=$4 OR a.confirmation_message_id=COALESCE((SELECT m.reply_to_message_id FROM messages m
-      WHERE m.id=$5::uuid AND m.owner_id=$2 AND m.thread_id=$3 AND m.role='assistant' AND m.turn_id IS NULL AND m.hidden_at IS NULL),$5::uuid))
+      WHERE m.id=$5::uuid AND m.owner_id=$2 AND m.thread_id=$3 AND m.role='assistant' AND m.turn_id IS NULL AND m.hidden_at IS NULL),$5::uuid)${
+        delivered ? ` OR ${deliveredSql('a.confirmation_message_id', '$2', '$4')}` : ''
+      })
     AND EXISTS (SELECT 1 FROM messages c WHERE c.id=a.confirmation_message_id AND c.owner_id=a.owner_id AND c.hidden_at IS NULL)
     AND (to_jsonb(u)->>'task_id' IS NULL OR NOT EXISTS (
       SELECT 1 FROM turns n WHERE n.owner_id=u.owner_id AND n.session_id=u.session_id AND n.id<>u.id
@@ -107,6 +118,7 @@ type TurnRow = {
   thread_id: string;
   task_id: string | null;
   source: string;
+  source_id: string | null;
   parent_turn_id: string | null;
   message_id: string | null;
   prompt: string;
@@ -159,7 +171,7 @@ function confirmedOutcome(
 async function turnRow(client: PoolClient, turnId: string) {
   return (
     await client.query<TurnRow>(
-      "SELECT id,thread_id,to_jsonb(turns)->>'task_id' AS task_id,source,parent_turn_id,message_id,prompt,background,channel FROM turns WHERE id=$1 AND owner_id=$2",
+      "SELECT id,thread_id,to_jsonb(turns)->>'task_id' AS task_id,source,to_jsonb(turns)->>'source_id' AS source_id,parent_turn_id,message_id,prompt,background,channel FROM turns WHERE id=$1 AND owner_id=$2",
       [turnId, ownerId],
     )
   ).rows[0];
@@ -213,7 +225,6 @@ async function workOf(
       kind: 'schedule',
       title: schedule.title,
       ...(ownerRequest ? { ownerRequest } : {}),
-      ...(schedule.kind === 'recurring' ? { waitsForAnswer: true as const } : {}),
     };
   }
   if (!taskId) return undefined;
@@ -236,6 +247,7 @@ async function workOf(
 
 export async function turnOrigin(turnId: string) {
   const client = await pool.connect();
+  let failed = false;
   try {
     const current = await turnRow(client, turnId);
     const chain = current && (await turnChain(client, current));
@@ -260,9 +272,12 @@ export async function turnOrigin(turnId: string) {
             ]),
           ]
         : [];
+    const scheduledResume =
+      current.source === 'resume' && String(current.source_id ?? '').startsWith('task-check:');
     return {
       taskId: current.task_id,
       source: origin.source,
+      scheduledResume,
       messageIds: said,
       channel: current.channel,
       scheduleInstruction: run?.authority ?? undefined,
@@ -273,9 +288,37 @@ export async function turnOrigin(turnId: string) {
           }
         : {}),
     };
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
-    client.release();
+    client.release(failed);
   }
+}
+
+export function confirmationChangedEvent(
+  status: 'asked' | 'approved' | 'declined' | 'executed' | 'expired' | 'uncertain',
+  action: string,
+  source: string,
+) {
+  if (!['user', 'schedule', 'event', 'resume', 'task'].includes(source)) return null;
+  return {
+    event: 'confirmation_changed' as const,
+    properties: {
+      status,
+      action_kind:
+        action === 'NOD_browser'
+          ? ('browser' as const)
+          : action === 'NOD_vault_allow'
+            ? ('sign_in' as const)
+            : action.startsWith('NOD_memory_')
+              ? ('memory' as const)
+              : action.startsWith('NOD_')
+                ? ('settings' as const)
+                : ('app' as const),
+      source: source as TurnSource,
+    },
+  };
 }
 
 export async function createApprovals(
@@ -317,24 +360,8 @@ export async function createApprovals(
     action: string,
     source: string,
   ) => {
-    if (!['user', 'schedule', 'event', 'resume', 'task'].includes(source)) return;
-    analytics?.({
-      event: 'confirmation_changed',
-      properties: {
-        status,
-        action_kind:
-          action === 'NOD_browser'
-            ? 'browser'
-            : action === 'NOD_vault_allow'
-              ? 'sign_in'
-              : action.startsWith('NOD_memory_')
-                ? 'memory'
-                : action.startsWith('NOD_')
-                  ? 'settings'
-                  : 'app',
-        source: source as TurnSource,
-      },
-    });
+    const event = confirmationChangedEvent(status, action, source);
+    if (event) analytics?.(event);
   };
   await pool.query(`${locksTable};
     UPDATE approvals SET status='uncertain' WHERE status='executing';
@@ -351,10 +378,9 @@ export async function createApprovals(
       prepareConfirmation?: () => Promise<Record<string, unknown>>;
       signal?: AbortSignal;
       sourceMessageId?: string | null;
-      admit?: (asks: boolean) => Promise<void>;
+      admit?: (asks: boolean, read?: boolean) => Promise<void>;
       validate?: (client: PoolClient) => Promise<void>;
       expectedRevision?: number;
-      expectedChatRevision?: string;
       basis?: TrustBasis;
       instructionChange?: InstructionChange;
     } = {},
@@ -393,20 +419,23 @@ export async function createApprovals(
       if (!chain || !origin) throw new Error('This action needs a direct request from the user.');
       let steering: { id: string; text: string } | undefined;
       if (options.sourceMessageId && options.sourceMessageId !== current.message_id) {
-        if (!current.background)
-          steering = (
-            await client.query<{ id: string; text: string }>(
-              "SELECT id,text FROM messages WHERE id=$1 AND owner_id=$2 AND thread_id=$3 AND turn_id=$4 AND role='user'",
-              [options.sourceMessageId, ownerId, turn.threadId, turn.turnId],
-            )
-          ).rows[0];
+        steering = (
+          await client.query<{ id: string; text: string }>(
+            `SELECT m.id,m.text FROM messages m WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.turn_id=$4
+             AND m.role='user' AND m.hidden_at IS NULL AND NOT ${withdrawnSql('m')}`,
+            [options.sourceMessageId, ownerId, turn.threadId, turn.turnId],
+          )
+        ).rows[0];
         if (!steering) throw new Error('This action needs a direct request from the user.');
       }
-      const background = !steering && ['event', 'schedule'].includes(origin.source);
+      const scheduledResume =
+        current.source === 'resume' && String(current.source_id ?? '').startsWith('task-check:');
+      const background =
+        !steering && (['event', 'schedule'].includes(origin.source) || scheduledResume);
       let authorMessageId: string | null;
       const schedule =
         origin.source === 'schedule' ? await scheduleAuthority(client, origin.id) : undefined;
-      if (schedule?.authority) await validateOwnerInstructions(client, ownerId, schedule.authority);
+      if (schedule?.authority) validateSavedInstructions(schedule.authority);
       if (steering) {
         authorMessageId = steering.id;
       } else if (origin.source === 'event') {
@@ -652,6 +681,8 @@ export async function createApprovals(
     };
     let question: string | undefined;
     let title: string | undefined;
+    let decline: string | undefined;
+    let cardQuestion: string | undefined;
     {
       let existing = await withTurnLock(turn.turnId, (client) => inspect(client, true));
       if ('repeat' in existing && existing.repeat && classifyRepeat) {
@@ -722,10 +753,7 @@ export async function createApprovals(
         const presentation = await describe(
           {
             turn: { ...turn },
-            ...((replacesInstruction && instructionChange) ||
-            (details && JSON.parse(details).completeMessageReview === true)
-              ? { channel: existing.channel }
-              : {}),
+            ...(replacesInstruction && instructionChange ? { channel: existing.channel } : {}),
             action,
             args: JSON.parse(encoded),
             ...(details || (replacesInstruction && instructionChange)
@@ -744,6 +772,8 @@ export async function createApprovals(
         );
         question = typeof presentation === 'string' ? presentation : presentation.question;
         title = typeof presentation === 'string' ? undefined : presentation.action;
+        decline = typeof presentation === 'string' ? undefined : presentation.decline;
+        cardQuestion = typeof presentation === 'string' ? undefined : presentation.cardQuestion;
         options.signal?.throwIfAborted();
         if (typeof question !== 'string' || !question.trim())
           throw new Error('The confirmation formatter did not produce a valid question.');
@@ -752,20 +782,10 @@ export async function createApprovals(
       }
     }
     if (!question) {
-      await options.admit?.(false);
+      await options.admit?.(false, options.basis?.kind === 'read');
       options.signal?.throwIfAborted();
     }
     const saveProposal = async (client: PoolClient) => {
-      if (
-        options.expectedChatRevision !== undefined &&
-        (await ownerChatRevision(client, ownerId, turn.threadId)) !== options.expectedChatRevision
-      )
-        throw Object.assign(
-          conflict(
-            'The chat changed while this action was being checked. This action did not run. Please ask again.',
-          ),
-          { notRun: true },
-        );
       if (instructionChange) await validateInstructionChange(client, ownerId, instructionChange);
       const inspected = await inspect(client);
       if ('cached' in inspected) {
@@ -780,7 +800,18 @@ export async function createApprovals(
         throw conflict('This repeated action needs a new confirmation. This action did not run.');
       await options.validate?.(client);
       options.signal?.throwIfAborted();
-      if (!question) return { cached: false as const, authorMessageId: inspected.authorMessageId };
+      if (!question) {
+        const closed = await client.query(
+          `UPDATE approvals a SET status='expired' FROM turns u
+           WHERE u.id=a.turn_id AND u.owner_id=a.owner_id AND u.session_id=(SELECT session_id FROM turns WHERE id=$5)
+             AND a.owner_id=$1 AND a.thread_id=$2 AND a.action=$3 AND a.args=$4::jsonb AND a.status='pending'
+           RETURNING a.id`,
+          [ownerId, turn.threadId, action, snapshot, turn.turnId],
+        );
+        for (const _ of closed.rows)
+          afterCommit(client, () => changed('expired', action, inspected.source));
+        return { cached: false as const, authorMessageId: inspected.authorMessageId };
+      }
       const messageId = randomUUID();
       await client.query(
         "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text) VALUES($1,$2,$3,$4,'assistant',$5)",
@@ -788,7 +819,7 @@ export async function createApprovals(
       );
       const approval = (
         await client.query(
-          "INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,source_message_id,confirmation_message_id,expected_revision,details,title,instruction_change) VALUES($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10::jsonb,$11,$12::jsonb) RETURNING *",
+          "INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status,source_message_id,confirmation_message_id,expected_revision,details,title,instruction_change,decline,card_question) VALUES($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10::jsonb,$11,$12::jsonb,$13,$14) RETURNING *",
           [
             randomUUID(),
             ownerId,
@@ -802,24 +833,23 @@ export async function createApprovals(
             details ?? null,
             title ?? null,
             instructionChange ? JSON.stringify(instructionChange) : null,
+            decline ?? null,
+            cardQuestion?.trim() || null,
           ],
         )
       ).rows[0];
       options.signal?.throwIfAborted();
       return { cached: false as const, approval, question, source: inspected.source };
     };
-    const proposal =
-      options.expectedChatRevision !== undefined || options.validate !== undefined
-        ? await transaction(
-            async (client) => {
-              if ((await lockThread(client)).id !== turn.threadId)
-                throw conflict('This conversation is no longer active.');
-              return withTurnLock(turn.turnId, saveProposal, client);
-            },
-            pool,
-            options.signal,
-          )
-        : await withTurnLock(turn.turnId, saveProposal);
+    const proposal = await transaction(
+      async (client) => {
+        if ((await lockThread(client)).id !== turn.threadId)
+          throw conflict('This conversation is no longer active.');
+        return withTurnLock(turn.turnId, saveProposal, client);
+      },
+      pool,
+      options.signal,
+    );
     if (proposal.cached) return proposal.result;
     if ('question' in proposal) {
       if ('source' in proposal && proposal.source) changed('asked', action, proposal.source);
@@ -840,11 +870,13 @@ export async function createApprovals(
   }
 
   async function confirmationFor(input: ChatConfirmationInput) {
+    const delivered = await channelsReady();
     const target =
       input.replyToMessageId ??
       (
         await pool.query(
-          `SELECT m.id FROM messages m JOIN turns u ON u.id=m.turn_id WHERE m.owner_id=$1 AND u.owner_id=$1 AND m.thread_id=$2 AND u.channel=$3 AND m.role='assistant' AND m.hidden_at IS NULL
+          `SELECT m.id FROM messages m JOIN turns u ON u.id=m.turn_id WHERE m.owner_id=$1 AND u.owner_id=$1 AND m.thread_id=$2 AND m.role='assistant' AND m.hidden_at IS NULL
+           AND (u.channel=$3${delivered ? ` OR ${deliveredSql('m.id', '$1', '$3')}` : ''})
            AND NOT EXISTS (SELECT 1 FROM messages s WHERE s.id=$4 AND s.owner_id=$1 AND s.thread_id=$2 AND date_trunc('milliseconds',s.created_at)<date_trunc('milliseconds',m.created_at))
            AND NOT EXISTS (SELECT 1 FROM messages n WHERE n.owner_id=$1 AND n.thread_id=$2 AND n.role='assistant' AND n.turn_id IS NULL AND n.delivered_channel=$3 AND n.hidden_at IS NULL
              AND (n.created_at,n.id)>(m.created_at,m.id)
@@ -856,8 +888,11 @@ export async function createApprovals(
     if (!target) return undefined;
     return (
       await pool.query(
-        chatConfirmationSql(`a.confirmation_message_id=COALESCE((SELECT m.reply_to_message_id FROM messages m
-         WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.role='assistant' AND m.turn_id IS NULL AND m.hidden_at IS NULL),$1)`),
+        chatConfirmationSql(
+          `a.confirmation_message_id=COALESCE((SELECT m.reply_to_message_id FROM messages m
+         WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.role='assistant' AND m.turn_id IS NULL AND m.hidden_at IS NULL),$1)`,
+          delivered,
+        ),
         [target, ownerId, input.threadId, input.channel, input.replyToMessageId ?? null],
       )
     ).rows[0];
@@ -885,7 +920,10 @@ export async function createApprovals(
     if (!input.answer) return undefined;
     const approval = (
       await client.query(
-        `${chatConfirmationSql(input.clicked ? 'a.id=$1 AND a.confirmation_message_id=$5' : 'a.id=$1')} FOR UPDATE OF a`,
+        `${chatConfirmationSql(
+          input.clicked ? 'a.id=$1 AND a.confirmation_message_id=$5' : 'a.id=$1',
+          await channelsReady(),
+        )} FOR UPDATE OF a`,
         [
           input.answer.approvalId,
           ownerId,
@@ -899,52 +937,16 @@ export async function createApprovals(
     const { approved } = input.answer;
     const active = ['running', 'waiting'].includes(approval.turn_status);
     if (input.clicked && (approved === undefined || !active)) return undefined;
-    if (approved === undefined) {
-      await client.query("UPDATE approvals SET status='expired' WHERE id=$1 AND owner_id=$2", [
-        approval.id,
-        ownerId,
-      ]);
-      afterCommit(client, () => changed('expired', approval.action, approval.turn_source));
-      if (active && approval.turn_background && input.replyToMessageId)
-        return {
-          waiting: {
-            id: approval.turn_id as string,
-            session_id: approval.turn_session_id as string,
-            background: true,
-          },
-        };
-      const cancelled = await client.query(
-        "UPDATE turns SET status='cancelled',finished_at=now() WHERE id=$1 AND owner_id=$2 AND status='waiting' RETURNING id",
-        [approval.turn_id, ownerId],
-      );
-      if (cancelled.rowCount && approval.turn_background && approval.turn_task_id) {
-        const task = (
-          await client.query<{ id: string }>(
-            "SELECT id FROM tasks WHERE id=$1 AND owner_id=$2 AND turn_id=$3 AND state='open' FOR UPDATE",
-            [approval.turn_task_id, ownerId, approval.turn_id],
-          )
-        ).rows[0];
-        if (task) {
-          const messageId = randomUUID();
-          await client.query(
-            `INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,created_at)
-             VALUES($1,$2,$3,$4,'assistant',$5,clock_timestamp())`,
-            [
-              messageId,
-              ownerId,
-              input.threadId,
-              approval.turn_id,
-              'The proposed action did not run. This task is still open, but its current work stopped. Reply here to continue the remaining work.',
-            ],
-          );
-          await client.query(
-            'UPDATE tasks SET continuation_message_id=$3,updated_at=now() WHERE id=$1 AND owner_id=$2',
-            [task.id, ownerId, messageId],
-          );
-        }
-      }
-      return undefined;
-    }
+    if (approved === undefined)
+      return active && approval.turn_background && input.replyToMessageId
+        ? {
+            waiting: {
+              id: approval.turn_id as string,
+              session_id: approval.turn_session_id as string,
+              background: true,
+            },
+          }
+        : undefined;
     if (!active) return undefined;
     const prompt = approved
       ? 'The user confirmed the exact saved action. The trusted worker must execute that snapshot once before continuing. Do not substitute an action or execute it yourself.'
@@ -1250,9 +1252,26 @@ export async function createApprovals(
     return Boolean(result.rowCount);
   }
 
+  async function closeSessionQuestions(client: PoolClient, sessionId: string, turnId: string) {
+    const expired = await client.query<{ action: string; source: string }>(
+      `UPDATE approvals a SET status='expired' FROM turns u
+       WHERE u.id=a.turn_id AND u.owner_id=a.owner_id AND a.owner_id=$1 AND a.status='pending'
+         AND u.session_id=$2 AND u.id<>$3 AND u.status IN ('waiting','cancelled')
+       RETURNING a.action,u.source`,
+      [ownerId, sessionId, turnId],
+    );
+    await client.query(
+      "UPDATE turns SET status='cancelled',finished_at=now() WHERE owner_id=$1 AND session_id=$2 AND id<>$3 AND status='waiting'",
+      [ownerId, sessionId, turnId],
+    );
+    afterCommit(client, () => {
+      for (const row of expired.rows) changed('expired', row.action, row.source);
+    });
+  }
+
   return {
     request,
-    chat: { answer: answerChat, accept: acceptChat },
+    chat: { answer: answerChat, accept: acceptChat, close: closeSessionQuestions },
     executeConfirmed,
     stoppedOutcomes,
     retireScheduleConfirmations,

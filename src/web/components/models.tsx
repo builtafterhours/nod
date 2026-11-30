@@ -22,7 +22,9 @@ import type {
   ModelWorkspace,
   WorkUsage,
 } from '../../shared/models';
+import { describeModelFailure } from '../../shared/model-quota';
 import { modelKeyError } from '../../shared/model-keys';
+import { ModelFailureInline } from './model-failure';
 import { appPages } from '../../shared/app-links';
 import {
   modelProviderInfo,
@@ -63,11 +65,15 @@ import {
   SearchField,
 } from './ui';
 
+const listsPrices = (provider: ModelProvider) =>
+  provider === 'openrouter' || provider === 'hostinger';
+
 const modelProviderLogos: Partial<Record<ModelProvider, string>> = {
   openai: 'models/openai',
   anthropic: 'models/anthropic',
   google: 'models/google',
   openrouter: 'models/openrouter',
+  hostinger: 'models/hostinger',
   'amazon-bedrock': 'models/amazon-bedrock',
   'google-vertex': 'models/google-vertex',
   azure: 'models/azure',
@@ -727,11 +733,19 @@ export function ModelSettings({ onDirtyChange }: { onDirtyChange?(dirty: boolean
                                   ? ' · Models not loaded'
                                   : ''}
                           </span>
-                          {connection.issue?.reason && (
-                            <span className="model-connection-meta reconnect">
-                              {connection.issue.reason}
-                            </span>
-                          )}
+                          {connection.issue?.reason &&
+                            (() => {
+                              const failure = describeModelFailure(connection.issue.reason);
+                              return failure ? (
+                                <div className="model-connection-meta reconnect">
+                                  <ModelFailureInline failure={failure} />
+                                </div>
+                              ) : (
+                                <span className="model-connection-meta reconnect">
+                                  {connection.issue.reason}
+                                </span>
+                              );
+                            })()}
                           {data.selection?.connectionId === connection.id && (
                             <span className="model-connection-meta model-connection-selected">
                               Current model:{' '}
@@ -1450,7 +1464,7 @@ export function ModelPicker({
                 {group.map(({ item, key, recommended }) => {
                   const price = pricedUsage
                     ? workPrice(usage, item)
-                    : target || source.provider === 'openrouter'
+                    : target || listsPrices(source.provider)
                       ? tokenPrice(item.pricing)
                       : null;
                   return (
@@ -1558,8 +1572,8 @@ export function ModelPicker({
                 ? ' · Prices show the last 30 days of this work on each model.'
                 : target
                   ? ' · Prices in USD per million tokens.'
-                  : connections.some((source) => source.provider === 'openrouter')
-                    ? ' · OpenRouter prices in USD; rates can vary.'
+                  : connections.some((source) => listsPrices(source.provider))
+                    ? ' · Router prices in USD; rates can vary.'
                     : ''}
             </span>
             {manageConnections && (

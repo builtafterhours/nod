@@ -374,7 +374,7 @@ export function AccountSettings({
                       onTabChange?.(label);
                     }}
                   >
-                    <Icon solid={section === key} aria-hidden="true" />
+                    <Icon size={20} aria-hidden="true" />
                     <span>{label}</span>
                     {changed.some((draft) => draft.id.toLowerCase().startsWith(key)) && (
                       <span className="settings-dirty-dot" aria-label="Unsaved changes" />
@@ -426,6 +426,19 @@ export function AccountSettings({
                             aria-label="Notifications"
                             onCheckedChange={(notifications) =>
                               void native.save({ notifications }).catch(() => {})
+                            }
+                          />
+                        </div>
+                        <div className="account-preference-row">
+                          <span>Play a sound</span>
+                          <Switch
+                            checked={native.settings?.notificationSound ?? false}
+                            disabled={
+                              native.busy || !native.settings || !native.settings.notifications
+                            }
+                            aria-label="Play a sound"
+                            onCheckedChange={(notificationSound) =>
+                              void native.save({ notificationSound }).catch(() => {})
                             }
                           />
                         </div>

@@ -42,7 +42,7 @@ The library combines task guides in [`src/runtime/skills`](https://github.com/n8
 | `learning-and-study`      | `sales-and-crm`         | `research`               |
 | `personal-finance`        | `software-and-websites` | `writing-and-content`    |
 | `privacy-and-accounts`    | `n8n`                   | `visual-replies`         |
-| `shopping`                |                         |                          |
+| `shopping`                | `nod`                   |                          |
 | `subscriptions-and-bills` |                         |                          |
 | `travel`                  |                         |                          |
 
@@ -53,8 +53,8 @@ Eight guides have a reference for one specific case: recurring meetings, data im
 The `skills` tool has these actions:
 
 - `{action: "list"}` returns the names and descriptions of built-in guides. Learned skills are listed in the owner context.
-- `{action: "read", name}` loads a guide's `SKILL.md` or a learned skill. Add `file: "references/<name>.md"` to load one reference of a guide.
-- `{action: "save", name, description, body}` and `{action: "patch", name, old, new}` write a learned skill. See [Learned skills](/how-it-works/memory/#learned-skills).
+- `{action: "read", name}` loads a guide's `SKILL.md` (along with any active owner overlays for that guide) or a learned skill. Add `file: "references/<name>.md"` to load one reference of a guide.
+- `{action: "save", name, description, body, overlayFor?}` and `{action: "patch", name, old, new}` write a learned skill or an overlay for a built-in guide without modifying the shipped default. Learned skills keep version history for rollback and auto-demote as stale after repeated turn failures. See [Learned skills](/how-it-works/memory/#learned-skills).
 
 The system prompt tells the model to pick a guide by the task's purpose, the user's constraints and the required result. A compound task can load more than one guide. After compaction, the model can read a guide again.
 
@@ -63,7 +63,7 @@ The system prompt tells the model to pick a guide by the task's purpose, the use
 For an app-specific guide, use `src/apps/<app-id>/skills/<name>/SKILL.md`. See [Build an app for Nod](/contribute/apps/). General task guides use the path below.
 
 1. Create `src/runtime/skills/<name>/SKILL.md`, using a lowercase name with hyphens.
-2. Add front matter with `name`, which must match the folder, and `description`, which says when the model must use the guide.
+2. Add front matter with `name`, which must match the folder, and `description`, which says when the model must use the guide. Optional `tools` names Nod tools that load when the model reads the guide, such as `flights` for `travel`. The catalog in the prompt shows them beside the guide name.
 3. In the body, write the task decisions, the failure cases and the evidence needed to check the result.
 4. For a long procedure that applies only in one case, add `references/<name>.md`. Link it from the guide and state the condition.
 

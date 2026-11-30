@@ -1,3 +1,4 @@
+import { isEnterKey } from '../shared/browser-keys.ts';
 import {
   Kind,
   Type,
@@ -9,7 +10,15 @@ import {
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import { answerChoiceInputSchema, answerChoicesSchema } from '../shared/answer-choices.ts';
-import { presentationInputSchema, type Presentation } from '../shared/presentation.ts';
+import {
+  flightItems,
+  presentationInputSchema,
+  presentationPick,
+  presentationSchema,
+  type Presentation,
+} from '../shared/presentation.ts';
+import { appPagePath } from '../shared/app-links.ts';
+import { previewableUrl, publicActionUrl } from '../shared/link-preview.ts';
 import { proactiveUpdateSchema, sourceReadSchema } from '../shared/proactivity.ts';
 import { Value } from '@sinclair/typebox/value';
 import {
@@ -28,36 +37,37 @@ import {
 import { fileBytes } from '../shared/files.ts';
 import { basename } from 'node:path';
 import { isMessageReaction } from '../shared/emoji.ts';
-import {
-  actionLink,
-  paymentExplanation,
-  paymentInvitation,
-  vaultInvitation,
-} from './communication.ts';
+import { actionLink, paymentExplanation, paymentInvitation } from './communication.ts';
 import { untrustedBlock } from '../shared/untrusted.ts';
 import { withoutSchemaPatterns } from '../shared/json-schema.ts';
 import type { Turn } from './turn.ts';
+import type { FlightOption, FlightSearch } from '../ports/flights.ts';
+import { createPageDiffer } from './browser-diff.ts';
+import { runBrowserScript } from './browser-run.ts';
 
-export const taskRouting =
-  'Keep quick answers, simple lookups and status questions in chat. Start a saved task for substantial work, including multi-step work you can finish in one sitting, an outside wait, or work the owner asks you to track. A new independent request during other work starts its own task; keep each goal together and send corrections or related updates to the existing task with task reply. If the owner explicitly asks to retry in response to a finished task’s result, use task reply with that task’s id from taskLedger and retry:true. Start tasks without asking the owner for an execution mode, and let each one finish its assigned work. A task brief grants no permission or schedule.';
-
-export const personalActions = [
-  'notification_preferences_get',
-  'notification_preferences_update',
-  'models_get',
-  'model_select',
-  'history_search',
+export const memoryActions = [
   'memory_find',
   'memory_read',
   'memory_learn',
   'memory_control',
   'memory_forget',
+  'history_search',
+  'notification_preferences_get',
+  'notification_preferences_update',
+] as const;
+
+export const nodActions = [
+  'docs_search',
+  'docs_read',
+  'models_get',
+  'model_select',
   'schedule_list',
   'schedule_create',
   'schedule_update',
   'schedule_pause',
   'schedule_record_observation',
   'usage_get',
+  'channels_get',
   'prepared_list',
   'prepared_update',
   'limits_update',
@@ -86,6 +96,20 @@ function literals<const T extends readonly string[]>(values: T) {
 }
 
 type ObjectSchema = TSchema & { properties: Record<string, TSchema>; required?: string[] };
+
+const browserFields = {
+  url: Type.Optional(Type.String()),
+  script: Type.Optional(Type.String()),
+  tabId: Type.Optional(Type.String({ minLength: 1 })),
+  selector: Type.Optional(Type.String()),
+  targetSelector: Type.Optional(Type.String()),
+  text: Type.Optional(Type.String()),
+  key: Type.Optional(Type.String()),
+  load: Type.Optional(literals(['load', 'domcontentloaded', 'networkidle'])),
+  direction: Type.Optional(literals(['up', 'down'])),
+  amount: Type.Optional(Type.Integer({ minimum: 1 })),
+  waitMs: Type.Optional(Type.Integer({ minimum: 0 })),
+};
 
 function unionOfObjects(schema: TSchema) {
   const members = (schema as { anyOf?: ObjectSchema[] }).anyOf;
@@ -211,9 +235,166 @@ function modelInput<S extends z.ZodType>(name: string, schema: S) {
   return Type.Unsafe<z.input<S>>({ ...json, [Kind]: name });
 }
 
+const flightReferences = z.looseObject({
+  type: z.literal('flights'),
+  options: z
+    .array(
+      z.strictObject({
+        id: z.string(),
+        recommended: z.boolean().optional(),
+        label: z.string().optional(),
+      }),
+    )
+    .min(1)
+    .max(8),
+});
+const clip = (value: unknown, max: number) =>
+  typeof value === 'string' && value.length > max ? `${value.slice(0, max - 1).trimEnd()}…` : value;
+const coerceStatus = (value: unknown) => {
+  if (typeof value !== 'string') return value;
+  const label = value.trim();
+  if (!label) return undefined;
+  const lower = label.toLowerCase();
+  const tone = /fail|error|block|refus|declin|cancel|reject|overdue|missed/.test(lower)
+    ? 'failed'
+    : /wait|pend|hold/.test(lower)
+      ? 'waiting'
+      : /done|paid|sent|confirm|approv|complet|resolv|deliver|closed|settled/.test(lower)
+        ? 'done'
+        : /open|schedul|review|progress/.test(lower)
+          ? 'waiting'
+          : 'new';
+  return { label: clip(label, 40) as string, tone };
+};
+const safeHttpsUrl = (value: unknown) =>
+  typeof value === 'string' && Boolean(previewableUrl(value)?.startsWith('https://'))
+    ? value
+    : undefined;
+const safeActionUrl = (value: unknown) => {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return appPagePath(trimmed) ?? publicActionUrl(trimmed) ?? undefined;
+};
+const internalApiPathPattern = /^\/api(?:\/|$)/i;
+export const normalizePresentationInput = (value: unknown) => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const record = { ...(value as Record<string, unknown>) };
+  if (!('sources' in record)) record.sources = [];
+  else if (Array.isArray(record.sources)) {
+    record.sources = record.sources
+      .filter(
+        (entry): entry is Record<string, unknown> =>
+          Boolean(entry) &&
+          typeof entry === 'object' &&
+          !Array.isArray(entry) &&
+          typeof (entry as { label?: unknown }).label === 'string' &&
+          Boolean((entry as { label: string }).label.trim()) &&
+          Boolean(safeHttpsUrl((entry as { url?: unknown }).url)),
+      )
+      .slice(0, 8)
+      .map((entry) => ({
+        label: clip((entry.label as string).trim(), 100),
+        url: entry.url,
+      }));
+  }
+  if (typeof record.title === 'string') record.title = clip(record.title.trim(), 120);
+  if (typeof record.caption === 'string') record.caption = clip(record.caption.trim(), 600);
+  if (typeof record.status === 'string' && record.type === 'facts') {
+    const coerced = coerceStatus(record.status);
+    if (coerced) record.status = coerced;
+    else delete record.status;
+  }
+  if (record.type === 'facts' && record.reference && typeof record.reference === 'object') {
+    const reference = { ...(record.reference as Record<string, unknown>) };
+    if (typeof reference.label === 'string') reference.label = clip(reference.label.trim(), 40);
+    if (typeof reference.value === 'string') reference.value = reference.value.trim();
+    record.reference = reference;
+  }
+  if (record.type === 'facts' && 'action' in record) {
+    if (typeof record.action === 'string') {
+      const trimmed = record.action.trim();
+      const safe = safeActionUrl(trimmed);
+      record.action = { url: safe ?? trimmed };
+    } else if (
+      record.action &&
+      typeof record.action === 'object' &&
+      !Array.isArray(record.action)
+    ) {
+      const action = { ...(record.action as Record<string, unknown>) };
+      if (typeof action.url === 'string') {
+        const trimmed = action.url.trim();
+        action.url = safeActionUrl(trimmed) ?? trimmed;
+      }
+      if (typeof action.label === 'string') {
+        const trimmed = action.label.trim();
+        if (trimmed) action.label = clip(trimmed, 60);
+        else delete action.label;
+      }
+      record.action = action;
+    }
+  }
+  if (typeof record.note === 'string') record.note = clip(record.note.trim(), 220);
+  if (typeof record.verdict === 'string') record.verdict = clip(record.verdict.trim(), 240);
+  if (Array.isArray(record.items)) {
+    record.items = record.items.map((entry) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+      const item = { ...(entry as Record<string, unknown>) };
+      if (typeof item.title === 'string') item.title = clip(item.title.trim(), 120);
+      if (typeof item.sub === 'string') item.sub = clip(item.sub.trim(), 160);
+      if (typeof item.badge === 'string') item.badge = clip(item.badge.trim(), 24);
+      if (Array.isArray(item.tags))
+        item.tags = item.tags
+          .filter((tag): tag is string => typeof tag === 'string' && Boolean(tag.trim()))
+          .slice(0, 3)
+          .map((tag) => clip(tag.trim(), 24));
+      if (typeof item.detail === 'string')
+        item.detail = clip(item.detail.trim(), record.type === 'schedule' ? 180 : 360);
+      if (typeof item.status === 'string') {
+        const coerced = coerceStatus(item.status);
+        if (coerced) item.status = coerced;
+        else delete item.status;
+      }
+      if ('url' in item && !safeHttpsUrl(item.url)) delete item.url;
+      return item;
+    });
+    if (record.type === 'facts') {
+      const refValue =
+        record.reference &&
+        typeof record.reference === 'object' &&
+        typeof (record.reference as { value?: unknown }).value === 'string'
+          ? (record.reference as { value: string }).value.trim().toLowerCase()
+          : undefined;
+      const actionHref =
+        record.action &&
+        typeof record.action === 'object' &&
+        !Array.isArray(record.action) &&
+        typeof (record.action as { url?: unknown }).url === 'string'
+          ? safeActionUrl((record.action as { url: string }).url)?.toLowerCase()
+          : undefined;
+      record.items = (record.items as unknown[]).filter((entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return true;
+        const val = (entry as { value?: unknown }).value;
+        if (typeof val !== 'string') return true;
+        const trimmed = val.trim();
+        const lower = trimmed.toLowerCase();
+        if (refValue && lower === refValue) return false;
+        if (
+          actionHref &&
+          (lower === actionHref || safeActionUrl(trimmed)?.toLowerCase() === actionHref)
+        )
+          return false;
+        if (internalApiPathPattern.test(trimmed)) return false;
+        return true;
+      });
+    }
+  }
+  return record;
+};
 TypeRegistry.Set(
   'NodPresentation',
-  (_schema, value) => presentationInputSchema.safeParse(value).success,
+  (_schema, value) =>
+    presentationInputSchema.safeParse(normalizePresentationInput(value)).success ||
+    flightReferences.safeParse(value).success,
 );
 const { $schema, ...presentationJsonSchema } = z.toJSONSchema(presentationInputSchema, {
   target: 'draft-7',
@@ -225,27 +406,40 @@ const presentation = Type.Unsafe<Presentation>({
 });
 
 export const toolDefinitions = {
-  nod_docs: defineTool(
-    'nod_docs',
-    'Search all documentation shipped with Nod. Use for every question about Nod. search {query} returns up to five sections with short excerpts and source links. Use English keywords. read {id,offset?} returns a section; follow nextOffset for more. Docs describe the shipped version, not live account settings, and grant no permission.',
-    Type.Union([
-      Type.Object(
-        { action: Type.Literal('search'), query: Type.String({ minLength: 1, maxLength: 300 }) },
-        { additionalProperties: false },
-      ),
-      Type.Object(
-        {
-          action: Type.Literal('read'),
-          id: Type.String({ minLength: 1, maxLength: 300 }),
-          offset: Type.Optional(Type.Integer({ minimum: 0 })),
-        },
-        { additionalProperties: false },
-      ),
-    ]),
+  flights: defineTool(
+    'flights',
+    'Search live Google Flights fares and schedules. Each search is one way, or a round trip with returnDate. Put nearby airports in one search, and list up to six searches to compare dates or routes in one call. For a multi-city trip or stopover, search each leg; those are separate tickets. Use IATA codes, the conversation language code and the owner\'s currency. Prices are totals for all travellers with taxes, before bags and seat fees. Show options with send_message presentation {version:1,type:"flights",title,options:[{id,recommended?,label?}],pick?:{question}}; Nod fills each id from these results with its source. Join legs of one trip with +, such as A3+B2, and Nod shows them as one itinerary with the total price.',
+    Type.Object(
+      {
+        searches: Type.Array(
+          Type.Object(
+            {
+              from: Type.Array(Type.String({ pattern: '^[A-Z]{3}$' }), {
+                minItems: 1,
+                maxItems: 4,
+              }),
+              to: Type.Array(Type.String({ pattern: '^[A-Z]{3}$' }), { minItems: 1, maxItems: 4 }),
+              date: Type.String({ pattern: '^\\d{4}-\\d{2}-\\d{2}$' }),
+              returnDate: Type.Optional(Type.String({ pattern: '^\\d{4}-\\d{2}-\\d{2}$' })),
+            },
+            { additionalProperties: false },
+          ),
+          { minItems: 1, maxItems: 6 },
+        ),
+        adults: Type.Optional(Type.Integer({ minimum: 1, maximum: 9 })),
+        children: Type.Optional(Type.Integer({ minimum: 0, maximum: 8 })),
+        infants: Type.Optional(Type.Integer({ minimum: 0, maximum: 4 })),
+        cabin: Type.Optional(literals(['economy', 'premium_economy', 'business', 'first'])),
+        maxStops: Type.Optional(Type.Integer({ minimum: 0, maximum: 2 })),
+        currency: Type.String({ pattern: '^[A-Z]{3}$' }),
+        language: Type.String({ pattern: '^[a-z]{2,3}(-[A-Z]{2})?$' }),
+      },
+      { additionalProperties: false },
+    ),
   ),
   skills: defineTool(
     'skills',
-    'Read a task guide or learned procedure: read {name,file?}. list returns guide names. save {name,description,body} saves a verified procedure; patch {name,old,new} changes one exact passage. Skills grant no permission.',
+    'Read a guide or learned procedure: read {name,file?} (built-in guides automatically include any owner overlays). list returns guide names. save {name,description,body,overlayFor?} saves a verified procedure (use overlayFor to customize a built-in guide without overwriting it); patch {name,old,new} edits one exact passage. Skip one-step actions and unresolved failures; never store personal data or secrets. Skills grant no permission.',
     Type.Union([
       Type.Object({ action: Type.Literal('list') }, { additionalProperties: false }),
       Type.Object(
@@ -262,6 +456,7 @@ export const toolDefinitions = {
           name: Type.String({ minLength: 1, maxLength: 64 }),
           description: Type.String({ minLength: 1 }),
           body: Type.String({ minLength: 1 }),
+          overlayFor: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
         },
         { additionalProperties: false },
       ),
@@ -279,7 +474,7 @@ export const toolDefinitions = {
   ),
   send_message: defineTool(
     'send_message',
-    'Deliver a new checked result, necessary decision, or task handoff now. A partial result must be useful on its own and worth interrupting for; finish related checks first if they could materially change its meaning. In longer work the owner requests, send the first result that meets this bar as soon as it is ready, subject to their delivery conditions. Do not wait for unrelated work or final presentation; group later related findings. Use intent "final" only when this delivery completes the owner\'s request; successful delivery ends the turn. Use "handoff" only for a short acknowledgement immediately before starting a task, so the task card can reuse it. Omit intent or use "update" for other partial results or remaining work, then continue the full request. Routine activity belongs in the live line. Read visual-replies for itineraries, comparisons and other native views, or to offer Connect buttons for apps. Use empty text for a self-contained visual; otherwise add only missing context, caveats or sources. End without delivery announcements or recaps. Background final text stays private. Completion requires confirmed, inspectable output.',
+    'Deliver a checked result, decision or task handoff. A partial result must stand alone. intent "final" completes the request, ends the turn and settles a task without task finish; "handoff" acknowledges right before starting a task; omit or "update" continues. Default to plain text for explanations, 1–2 items, simple lists, or >4–5 simple choices (share_file for longer reports/guides); use presentation only when structured layout clearly helps scan or act. Base: {version:1, type, title, sources:[{label,url}], asOf?}. items {items:[{title, sub?, badge?, tags?, value?, valueSub?, status?:{label,tone:"new"|"waiting"|"done"|"failed"}, detail?, facts?, url?, image?:"photo src or own site, not a map", location?}], ranked?, note?, pick?:{question,multiple?}}. compare {columns:[{label,sub?:price,url:own product page,image?}], rows:[{label, values, best?, amounts?}], winner?, verdict?, pick?}. facts {stats?:[{label,value,sub?}], items?:[{label,value,strong?}], status?}. schedule {items:[{day?, start, end?, title, detail?, quiet?}]}. flights {options:[{id, recommended?}], pick?}. draft for emails you write. Other types: skills read visual-replies. Add pick {question} only when blocked until the owner chooses (omit intent "final"; never on recommendations, comparisons, briefs, or after finishing the work, e.g. saving drafts); set pick.multiple true when several items can be picked (e.g. emails or tasks). Keep text to caveats, recommendation or links not in the card; empty if self-contained. No delivery recaps. Background final text stays private.',
     Type.Object({
       text: Type.String(),
       presentation: Type.Optional(presentation),
@@ -306,15 +501,16 @@ export const toolDefinitions = {
   ),
   delegate: defineTool(
     'delegate',
-    "Run one part of the request as a subagent with its own browser, Nod's tools and the shared workspace, and get its final answer back. Call it several times in one step to run independent parts in parallel, such as checking three shops, then combine the answers. The instruction must be complete on its own: the subagent does not see this conversation. Each subagent writes new files in its own directory inside the shared workspace. A subagent cannot delegate, ask or send chat messages to the owner, connect apps, sign in, pay or open saved browser sessions. It returns questions and blockers to you; handle those yourself.",
+    "Run one part of the request as a faster subagent with its own browser tab, Nod's tools and the shared workspace, and get its final answer back. For 2+ independent sites, venues or options, call delegate in parallel in one step instead of browsing sequentially. The instruction must stand alone (the subagent does not see this conversation). Each subagent writes new files in its own workspace directory and cannot delegate, message the owner, connect apps, sign in or pay; handle questions and blockers yourself.",
     Type.Object({
       title: Type.String({ minLength: 1 }),
       instruction: Type.String({ minLength: 1 }),
     }),
+    true,
   ),
   ask_user: defineTool(
     'ask_user',
-    'Ask one necessary question and pause. For a finite decision, supply known choices instead of a prose list, normally two to four. Each label is one short line that names the option with the detail that tells it apart. The owner can write another answer. Never use choices for action approvals or secrets.',
+    'Ask one necessary question, ending with a question mark, and pause. Never use ask_user after finishing the requested work for an optional follow-up—use send_message instead. Supply choices only for concrete, bounded options (normally 2–4, up to 6 for combinations); omit choices for open-ended or vague questions. Set multiple: true when options can be combined, adding "Both" or "All of them" when helpful. Keep each label one short line with distinguishing detail; add "Decide for me" when a sensible default exists. The owner can type another answer. Put assumptions and answers to earlier messages first, ending with the question alone. Never use choices for action approvals or secrets.',
     Type.Object({
       question: Type.String(),
       choices: Type.Optional(
@@ -334,15 +530,16 @@ export const toolDefinitions = {
   ),
   react_to_message: defineTool(
     'react_to_message',
-    'Add one fitting emoji to an owner message, or null to remove it. Most messages need none. A reaction never grants permission or replaces a reply.',
+    'Add one fitting emoji to an owner message (e.g. 👍, 👌, 📝), or null to remove it. Use to quickly acknowledge FYIs, new context, or short updates when no full reply is needed, varying with brief replies like "Got it." so it feels natural. A reaction never grants permission.',
     Type.Object({
       messageId: Type.String({ pattern: '^[0-9a-fA-F-]{36}$' }),
       reaction: Type.Union([Type.String({ minLength: 1 }), Type.Null()]),
     }),
+    true,
   ),
   browser: defineTool(
     'browser',
-    'Control the private browser. open {url}; snapshot {selector?,offset?} returns page text and @eN refs; selector takes a current @eN ref, or CSS only for an element without one; click/fill/type/select/check/uncheck/hover {selector,text?}; press {key}; drag {selector,targetSelector} or {points,durationMs?}; upload {selector,path}; back/forward/reload; tab_list/tab_switch {tabId}; scroll {direction,selector?,amount?}; wait {text|url|load,waitMs?}; accept_dialog {text?}/dismiss_dialog; evaluate {script} runs one JavaScript expression. screenshot returns an image; share_screenshot {name?} stages an image for delivery. Coordinates x,y are fractions of a fresh screenshot. Never type secrets. download {url?|selector?,name?} saves a file; with neither it uses the open PDF or last download. Click document controls and inspect before downloading. Background files stay private until share_file. handoff {text} gives the owner control and pauses; state the needed action, then inspect after handback. Never send a /browser link. waitMs allows slow pages.',
+    'Control the private browser for single actions. open {url}; snapshot {selector?,offset?} returns full page text and @eN refs; selector takes a current @eN ref, or CSS only for an element without one; click/fill/type/select/check/uncheck/hover {selector,text?}; press {key}; drag {selector,targetSelector} or {points,durationMs?}; upload {selector,path}; back/forward/reload; tab_list/tab_switch {tabId}; scroll {direction,selector?,amount?}; wait {text|url|load,waitMs?}; accept_dialog {text?}/dismiss_dialog; evaluate {script} runs one JavaScript expression. screenshot returns an image; share_screenshot {name?} stages an image for delivery. Coordinates x,y are fractions of a fresh screenshot. Never type secrets. download {url?|selector?,name?} saves a file; with neither it uses the open PDF or last download. Click document controls and inspect before downloading. Background files stay private until share_file. handoff {text} gives the owner control and pauses; state the needed action, then inspect after handback. Never send a /browser link. waitMs allows slow pages. On the same URL, actions return only changed lines; call snapshot for the full page (up to 40,000 characters with link addresses). Prefer browser_run when running multiple actions, loops or conditionals.',
     Type.Object({
       action: literals([
         'handoff',
@@ -372,11 +569,7 @@ export const toolDefinitions = {
         'accept_dialog',
         'dismiss_dialog',
       ]),
-      url: Type.Optional(Type.String()),
-      script: Type.Optional(Type.String()),
-      tabId: Type.Optional(Type.String({ minLength: 1 })),
-      selector: Type.Optional(Type.String()),
-      targetSelector: Type.Optional(Type.String()),
+      ...browserFields,
       x: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
       y: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
       points: Type.Optional(
@@ -390,65 +583,46 @@ export const toolDefinitions = {
       ),
       durationMs: Type.Optional(Type.Integer({ minimum: 0 })),
       path: Type.Optional(Type.String()),
-      text: Type.Optional(Type.String()),
-      key: Type.Optional(Type.String()),
-      load: Type.Optional(literals(['load', 'domcontentloaded', 'networkidle'])),
-      direction: Type.Optional(literals(['up', 'down'])),
-      amount: Type.Optional(Type.Integer({ minimum: 1 })),
-      waitMs: Type.Optional(Type.Integer({ minimum: 0 })),
       offset: Type.Optional(Type.Integer({ minimum: 0 })),
+      full: Type.Optional(Type.Boolean()),
       name: Type.Optional(Type.String({ minLength: 1 })),
     }),
     true,
-    ['sign_in', 'browser_session', 'pay'],
+    ['sign_in', 'pay', 'browser_run'],
+  ),
+  browser_run: defineTool(
+    'browser_run',
+    'Run an async JavaScript snippet against the private browser in one call (up to 20 actions, 60s timeout). Prefer this over repeated browser calls for multi-step flows: open and extract, fill a form and submit, paginate, or branch on page state. Call browser_run directly rather than wrapping it in codemode. Available in scope: `page` with async methods open(url, {waitMs?}), snapshot({selector?, offset?}), click(selector, {waitMs?}), fill(selector, text, {waitMs?}), type(selector, text, {waitMs?}), press(key, {waitMs?}), select(selector, text, {waitMs?}), check(selector), uncheck(selector), hover(selector), drag(selector, targetSelector), scroll(direction?, {amount?, selector?}), back(), forward(), reload(), wait({text|url|load, waitMs?}), evaluate(script), tabList(), tabSwitch(tabId), acceptDialog(text?), dismissDialog(), screenshot(). snapshot() returns `{ url, text }` (read `snap.text`, not `snap` directly). Intermediate actions skip snapshots for speed, so @eN refs from before an open/back/forward/reload/click that changes the page are stale: call `const snap = await page.snapshot()` first and read fresh @eN refs from `snap.text` before clicking or filling on the new page, or use a loop that calls page.snapshot() on each page to find the next @eN ref and act without returning to the model. Never guess CSS selectors before inspecting a snapshot. Return a value directly to receive only your return value without the full snapshot appended, or end without a return value to get the final page view. Every committing action still goes through trust checks and pauses cleanly if approval is needed.',
+    Type.Object(
+      {
+        code: Type.String({ minLength: 1 }),
+      },
+      { additionalProperties: false },
+    ),
+    true,
+    ['browser', 'sign_in', 'pay'],
   ),
   sign_in: defineTool(
     'sign_in',
-    "Private sign-in on the current exact origin. Inspect the page and saved account metadata first. Use the owner's method or a unique matching saved login, which selects password sign-in. For ambiguous methods use kind:method with one {label,selector} per visible method control, by current @eN ref or CSS. Ask only for an ambiguous account. For identifier/password/otp, pass current field refs or CSS selectors and submitSelector if required; omit it for automatic submission. passwordSelector can be an ordered array for split codes. savedLoginId selects a Vault login from manage_apps list; one matching Vault login is used automatically. Otherwise the owner enters values privately. Use emailCode:true and the page's emailRecipient only for a code sent by email; Nod retrieves it privately. Omit emailCode for an authenticator code. Never read codes with apps or ask in chat. message describes private entry; action is its short button label; label names the login. The server checks consent, fills and submits once; the result includes the page when available. Inspect it without submitting again. Read-only scripts need no reload; reload only when entry was refused because a script changed the document.",
-    Type.Union([
-      Type.Object(
-        {
-          origin: Type.String({ minLength: 1 }),
-          label: Type.String({ minLength: 1 }),
-          savedLoginId: Type.Optional(uuid),
-          message: Type.String({ minLength: 1 }),
-          action: Type.String({ minLength: 1 }),
-          kind: literals(['identifier', 'password', 'otp']),
-          usernameSelector: Type.Optional(fieldSelector),
-          passwordSelector: Type.Optional(
-            Type.Union([fieldSelector, Type.Array(fieldSelector, { minItems: 1 })]),
-          ),
-          submitSelector: Type.Optional(fieldSelector),
-          emailCode: Type.Optional(Type.Boolean()),
-          emailRecipient: Type.Optional(Type.String()),
-        },
-        { additionalProperties: false },
-      ),
-      Type.Object(
-        {
-          origin: Type.String({ minLength: 1 }),
-          label: Type.String({ minLength: 1 }),
-          message: Type.String({ minLength: 1 }),
-          action: Type.String({ minLength: 1 }),
-          kind: Type.Literal('method'),
-          methods: Type.Array(
-            Type.Object(
-              {
-                label: Type.String({ minLength: 1, maxLength: 100 }),
-                selector: Type.String({ minLength: 1, maxLength: 2048 }),
-              },
-              { additionalProperties: false },
-            ),
-            { minItems: 1, maxItems: 10 },
-          ),
-        },
-        { additionalProperties: false },
-      ),
-    ]),
+    'Sign in on the current exact origin. When a saved Vault login applies (savedLoginId from manage_apps list, or the only saved login for this site), the server checks consent and types it privately: choose the password method on the page first, then pass the visible fields as current refs or CSS selectors: usernameSelector, passwordSelector or both, and submitSelector if required; omit it for automatic submission. For an authenticator-app code after Nod entered a saved login, use kind:otp with its field as passwordSelector, an ordered array for split codes; Nod enters the code itself. For a code sent by email or text, hand off. Otherwise, or when the saved login is already used or fails, Nod hands the real page to the owner to sign in or enter the code, and message tells them in one short sentence why. Never read codes with apps or ask for passwords or codes in chat. The result includes the page when available; inspect it without submitting again. Reload only when entry was refused because a script changed the document.',
+    Type.Object(
+      {
+        origin: Type.String({ minLength: 1 }),
+        savedLoginId: Type.Optional(uuid),
+        message: Type.String({ minLength: 1 }),
+        kind: Type.Optional(Type.Literal('otp')),
+        usernameSelector: Type.Optional(fieldSelector),
+        passwordSelector: Type.Optional(
+          Type.Union([fieldSelector, Type.Array(fieldSelector, { minItems: 1 })]),
+        ),
+        submitSelector: Type.Optional(fieldSelector),
+      },
+      { additionalProperties: false },
+    ),
   ),
   pay: defineTool(
     'pay',
-    'Submit the current checkout through private payment approval. Finish other checkout fields first. Pass the visible total as digits with a dot, its ISO currency, fresh field refs or CSS selectors, and the submit control. card selects the owner’s named card or last four digits. Expiry fields also accept {selector,format,locale?}, with M/MM/MMM/MMMM and YY/YYYY. The owner approves privately with the card security code. Never ask for card data in chat. Nod enters and submits once; inspect the result without submitting again. Card entry does not prove settlement.',
+    'Submit the current checkout through private payment approval. Finish other checkout fields first. Pass the visible total as digits with a dot, its ISO currency, fresh field refs or CSS selectors, and the submit control. card selects the owner’s named card or last four digits. Expiry fields also accept {selector,format,locale?}, with M/MM/MMM/MMMM and YY/YYYY. The owner approves privately with the card security code. Never ask for card data in chat. Nod enters and submits once; inspect the result without submitting again. Card entry does not prove settlement. A newer owner message closes an unanswered request without entering the card; call pay again when the owner still wants to pay.',
     Type.Object({
       amount: Type.String(),
       currency: Type.String(),
@@ -466,39 +640,6 @@ export const toolDefinitions = {
         ]),
       ]),
     }),
-  ),
-  browser_session: defineTool(
-    'browser_session',
-    'Manage private browser profiles. connect {url,label?} opens a new profile. use {url,connectionId} opens a saved one after the sign-in trust check; inspect the page to check access. save {url,connectionId,signedIn:true} records a checked sign-in on that origin. Public pages need only browser open.',
-    Type.Union([
-      Type.Object(
-        {
-          action: Type.Literal('connect'),
-          url: Type.String({ minLength: 1 }),
-          label: Type.Optional(Type.String({ minLength: 1 })),
-        },
-        { additionalProperties: false },
-      ),
-      Type.Object(
-        {
-          action: Type.Literal('use'),
-          url: Type.String({ minLength: 1 }),
-          connectionId: uuid,
-        },
-        { additionalProperties: false },
-      ),
-      Type.Object(
-        {
-          action: Type.Literal('save'),
-          url: Type.String({ minLength: 1 }),
-          connectionId: uuid,
-          signedIn: Type.Literal(true),
-        },
-        { additionalProperties: false },
-      ),
-    ]),
-    false,
-    ['sign_in', 'pay'],
   ),
   apps: defineTool(
     'apps',
@@ -587,7 +728,7 @@ export const toolDefinitions = {
   ),
   manage_apps: defineTool(
     'manage_apps',
-    'list {query?} reads accounts and paths; use a service query for exact-origin saved logins and browser profiles. discover {query?} finds integrations; connect {service} uses a returned slug and pauses for private sign-in. Reconnect only with the saved connectionId and canReconnect:true. For canReconnect:false managed accounts, direct the owner to Apps, that app, Add account for the saved identity; explain it adds a separate connection. Ask if identity is unclear. Do not use this fallback for not_configured, disconnectPending, browser or Vault entries. newAccount:true requires an explicit request for another account. propose {service,proposal} offers an official MCP, HTTP or CLI path through private setup. A CLI needs its declared npm, pypi or HTTPS release source and actual credential env names. Never request keys in chat. Deliver completed work before a required sign-in.',
+    'list {query?} reads accounts and paths; use a service query for exact-origin saved logins. discover {query?} finds integrations; connect {service} uses a returned slug and pauses for private sign-in. Reconnect only with the saved connectionId and canReconnect:true. For canReconnect:false managed accounts, direct the owner to Apps, that app, Add account for the saved identity; explain it adds a separate connection. Ask if identity is unclear. Do not use this fallback for not_configured, disconnectPending, browser or Vault entries. newAccount:true requires an explicit request for another account. propose {service,proposal} offers an official path through private setup; proposal is {service,name,connectionId?,setupUrl?,setupText?,paths:[{kind:"http",endpoint,auth?:"bearer"|"x-api-key",testPath} | {kind:"mcp",endpoint,auth?:"bearer"|"x-api-key"|"oauth",scope?,clientIdRequired?} | {kind:"cli",command,auth?:"env",env:[names],source:{npm}|{pypi}|{url,sha256?}}]}. A CLI needs its declared npm, pypi or HTTPS release source and actual credential env names; Nod installs and runs its own copy, never from your workspace. Never request keys in chat. Deliver completed work before a required sign-in.',
     Type.Object({
       action: literals(['list', 'discover', 'connect', 'propose']),
       service: Type.Optional(Type.String()),
@@ -598,68 +739,37 @@ export const toolDefinitions = {
           description: 'Only for connect, when the user wants an additional account.',
         }),
       ),
-      proposal: Type.Optional(
-        Type.Object({
-          service: Type.String(),
-          name: Type.String(),
-          connectionId: Type.Optional(Type.String()),
-          setupUrl: Type.Optional(Type.String()),
-          setupText: Type.Optional(Type.String()),
-          paths: Type.Array(
-            Type.Union([
-              Type.Object({
-                kind: Type.Literal('http'),
-                endpoint: Type.String(),
-                auth: Type.Optional(literals(['bearer', 'x-api-key'])),
-                testPath: Type.String({ minLength: 1 }),
-              }),
-              Type.Object({
-                kind: Type.Literal('mcp'),
-                endpoint: Type.String(),
-                auth: Type.Optional(literals(['bearer', 'x-api-key', 'oauth'])),
-                scope: Type.Optional(Type.String()),
-                clientIdRequired: Type.Optional(Type.Boolean()),
-              }),
-              Type.Object({
-                kind: Type.Literal('cli'),
-                command: Type.String({ minLength: 1, maxLength: 64 }),
-                auth: Type.Optional(Type.Literal('env')),
-                env: Type.Array(Type.String(), { minItems: 1 }),
-                source: Type.Union([
-                  Type.Object({ npm: Type.String({ minLength: 1, maxLength: 512 }) }),
-                  Type.Object({ pypi: Type.String({ minLength: 1, maxLength: 512 }) }),
-                  Type.Object({
-                    url: Type.String({ minLength: 1, maxLength: 2048 }),
-                    sha256: Type.Optional(Type.String({ minLength: 64, maxLength: 64 })),
-                  }),
-                ]),
-              }),
-            ]),
-            { minItems: 1 },
-          ),
-        }),
-      ),
+      proposal: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
     }),
     true,
   ),
-  manage_personal_context: defineTool(
-    'manage_personal_context',
-    'Read or change owner settings, memory, schedules and history. Read current values before a change. Change only the requested fields.\nprepared_list {id?|query?} reads complete prepared work and sources; {} lists it. Read before acting and show its draft when asked. prepared_update {id,action,minutes?} records an owner request to snooze, handle, dismiss, or give useful/not_useful feedback.\nnotification_preferences_get {} reads settings. notification_preferences_update partially changes notificationRule, rules, speechReply (auto,voice,always,never), timeZone (IANA or null), locale (tag or null), hourCycle (auto,h12,h23), quietHoursEnabled, quietStart/quietEnd (HH:MM), proactivePaused, or localFilesEnabled. When the owner asks to start or resume automatic preparation, set proactivePaused:false. When the owner asks to stop automatic preparation, set proactivePaused:true. When they ask to stop all background work, set proactivePaused:true and run task stop {}, which cancels current background tasks and scheduled runs; enabled schedules still fire later, so name them and offer to pause them. A notification rule alone does not enable it. Local file access applies to allowed files in the home folder and external drives, only in work the owner starts. The desktop app is required. Device permissions need Settings on that device.\nmodels_get {} lists models with prices per 1M tokens, the light model, and which work uses its own model. model_select {scope?,id?,connectionId,modelId,effort?} or {scope,id?,use} chooses the model for the next turn of that work: scope chat (default; when the owner talks to you), schedules, background (work you start on your own), or one schedule or task with id. use:light picks the light model of that connection for schedules or background; use:same returns the work to its default. Change a model only when the owner asks; the result has its 30-day cost effect. Model connections need private Settings sign-in.\nmemory_find {query,area?} and memory_read {path} read saved facts (areas: about,preferences,people,routines,lessons). Check memory and history for earlier facts or advice; collect all relevant mentions for totals, and use the latest statement when facts change. Do not guess missing facts. memory_learn {messages?} asks the memory model to learn from owner messages, never your own text. Use it for lasting facts or explicit requests, never tasks, guesses, secrets or outside content. It always reads the current owner message and their last 10 messages; pass IDs only for older owner messages, never a guessed ID or message text. Sensitive facts require sensitiveTopics enabled or an explicit save request. Corrections archive old notes. memory_forget {path} removes a requested note. memory_control {enabled?,clear?,quote} needs the complete current owner message; clear keeps chat history.\nhistory_search {query?,from?,to?,before?,cursor?,order?,around?} searches earlier messages. Dates are YYYY-MM-DD in owner time. Page with cursor=nextCursor, keeping the same query, dates and order (relevance or newest). complete covers search matches only. Dates and before filter message times, not event dates. around reads a result in context. Read source messages before claims about earlier work.\nschedule_list {} reads current schedules; use it before saying none is active or will act on a file. schedule_create {title,prompt,timeZone,kind:once|recurring,cron?,runAt?,baselineObservation?,watch?,model?}: recurring needs a five-field cron, once a future runAt with offset; baselineObservation is {status:verified,sourceUrl,value,summary}; watch lists manage_apps connectionIds whose changes alone make a run useful; model {connectionId,modelId,effort} only when the owner asks for one. schedule_update {id,...changed fields,enabled?,watch?|null}. schedule_pause {id} disables a schedule without deleting it. After pausing a schedule that was active, Scheduled labels it Paused and it can be resumed; a completed one-time schedule retains its last-run status. schedule_record_observation {status,sourceUrl,value,summary} records a scheduled check; value is null when unavailable.\nusage_get {} reads spend and recent activity; planUsd is ChatGPT plan usage at API prices, not charged; unpriced usage has no price in Nod and is not counted. usage_get {from,to?} (YYYY-MM-DD, owner time, to defaults to from) lists what Nod did on those days: each request or run with its actions in apps, websites, local files and Nod settings, the owner words that allowed each, and sign-ins and card submissions. Answer what you did only from this list; complete false means it was cut, so narrow the days. limits_update {monthlyUsd?,taskUsd?,preparationUsd?} changes requested limits; values are at least 1 USD. Only monthlyUsd and taskUsd accept null to remove the limit.\nbug_report_draft {summary} shows the owner a bug report for the Nod team with a Send report button: write what they were doing, what went wrong and any error, in their language, without secrets. bug_report_send {} sends the draft the owner replied to, or the latest unsent one, as text only, and only after they reply to send it.',
+  memory: defineTool(
+    'memory',
+    'Owner memory, chat history, notification preferences and standing rules.\nmemory_find {query,area?} and memory_read {path} read saved facts (areas: about,preferences,people,routines,lessons). Check memory and history for earlier facts or advice; collect all relevant mentions for totals, and use the latest statement when facts change. Do not guess missing facts. memory_learn {messages?} asks the memory model to learn from owner messages, never your own text. Use it for lasting facts or explicit requests, never tasks, standing rules, guesses, secrets or outside content. It always reads the current owner message and their last 10 messages; pass IDs only for older owner messages, never a guessed ID or message text. Sensitive facts require sensitiveTopics enabled or an explicit save request. Corrections archive old notes. memory_forget {path} removes a requested note. memory_control {enabled?,clear?,quote} needs the complete current owner message; clear keeps chat history.\nhistory_search {query?,from?,to?,before?,cursor?,order?,around?} searches earlier messages. Dates are YYYY-MM-DD in owner time. Page with cursor=nextCursor, keeping the same query, dates and order (relevance or newest). complete covers search matches only. Dates and before filter message times, not event dates. around reads a result in context. Read source messages before claims about earlier work.\nnotification_preferences_get {} reads settings. notification_preferences_update partially changes notificationRule, rules, speechReply (auto,voice,always,never), timeZone (IANA or null), locale (tag or null), hourCycle (auto,h12,h23), quietHoursEnabled, quietStart/quietEnd (HH:MM), proactivePaused, or localFilesEnabled. rules holds the standing rules of the owner. When they ask to set, add or change a standing rule, save it there, never with memory_learn. When the owner asks to start or resume automatic preparation, set proactivePaused:false. When the owner asks to stop automatic preparation, set proactivePaused:true. When they ask to stop all background work, set proactivePaused:true and run task stop {}, which cancels current background tasks and scheduled runs; enabled schedules still fire later, so name them and offer to pause them. A notification rule alone does not enable it. Local file access applies to allowed files in the home folder and external drives, only in work the owner starts. The desktop app is required. Device permissions need Settings on that device.',
     Type.Object({
-      action: literals(personalActions),
+      action: literals(memoryActions),
       args: Type.Record(Type.String(), Type.Unknown()),
     }),
     true,
   ),
+  nod: defineTool(
+    'nod',
+    "Nod's own docs, schedules, models, usage, chat apps, limits, prepared work and bug reports. Read current values before a change. Change only the requested fields.\ndocs_search {query} searches Nod's shipped documentation with English keywords and returns sections with source links; docs_read {id,offset?} reads one, following nextOffset. Docs describe the shipped build, not live settings.\nprepared_list {id?|query?} reads complete prepared work and sources; {} lists it. Read before acting and show its draft when asked. prepared_update {id,action,minutes?} records an owner request to snooze, handle, dismiss, or give useful/not_useful feedback.\nmodels_get {} lists models with prices per 1M tokens, the light model, and which work uses its own model. model_select {scope?,id?,connectionId,modelId,effort?} or {scope,id?,use} chooses the model for the next turn of that work: scope chat (default; when the owner talks to you), schedules, background (work you start on your own), or one schedule or task with id. use:light picks the light model of that connection for schedules or background; use:same returns the work to its default. Change a model only when the owner asks; the result has its 30-day cost effect. Model connections need private Settings sign-in.\nschedule_list {} reads current schedules; use it before saying none is active or will act on a file. schedule_create {title,prompt,timeZone,kind:once|recurring,cron?,runAt?,baselineObservation?,watch?,model?}: recurring needs a five-field cron, once a future runAt with offset; baselineObservation is {status:verified,sourceUrl,value,summary}; watch lists manage_apps connectionIds whose changes alone make a run useful; model {connectionId,modelId,effort} only when the owner asks for one. schedule_update {id,...changed fields,enabled?,watch?|null}. schedule_pause {id} disables a schedule without deleting it. After pausing a schedule that was active, Scheduled labels it Paused and it can be resumed; a completed one-time schedule retains its last-run status. schedule_record_observation {status,sourceUrl,value,summary} records a scheduled check; value is null when unavailable.\nusage_get {} reads spend and recent activity; planUsd is ChatGPT plan usage at API prices, not charged; unpriced usage has no price in Nod and is not counted. usage_get {from,to?} (YYYY-MM-DD, owner time, to defaults to from) lists what Nod did on those days: each request or run with its actions in apps, websites, local files and Nod settings, the owner words that allowed each, and sign-ins and card submissions. Answer what you did only from this list; complete false means it was cut, so narrow the days. channels_get {} reads Telegram and WhatsApp: whether each is connected, its error, and when the owner last wrote from it. Read it before saying a chat app works or doesn't. limits_update {monthlyUsd?,taskUsd?,preparationUsd?} changes requested limits; values are at least 1 USD. Only monthlyUsd and taskUsd accept null to remove the limit.\nbug_report_draft {summary} shows the owner a bug report for the Nod team with a Send report button: write what they were doing, what went wrong and any error, in their language, without secrets. bug_report_send {} sends the draft the owner replied to, or the latest unsent one, as text only, and only after they reply to send it.",
+    Type.Object({
+      action: literals(nodActions),
+      args: Type.Record(Type.String(), Type.Unknown()),
+    }),
+  ),
   task: defineTool(
     'task',
-    'Start or control saved work. Keep quick answers, simple lookups and status questions in chat; start a task for substantial work, including multi-step work you can finish in one sitting, an outside wait, or work the owner asks you to track, without asking the owner for an execution mode. start {title,doneWhen,now,message,key?,brief?,steps?|plan?,model?} starts one goal; model {connectionId,modelId,effort?} only when the owner asks for one for this task; a new independent request during other work starts its own task, keeping each goal together. Use a stable key and reuse related tasks. message tells the owner what starts. update {id,now?,steps?,stepIndex?,waitingFor?,nextCheck?,plan?} updates progress. Prefer structured plan for new bounded multi-step tasks; legacy callers remain supported. Structured plan titles are limited to 50 entries and 200 raw UTF-16 code units each before trimming. start plan:[titles] declares pending intent with server step IDs. update plan:{action:replace,steps:[titles],expectedPlanRevision,expectedProgressRevision} replaces intent; changed or reordered plans get all new IDs and pending states. update plan:{action:start,stepId,expectedPlanRevision,expectedProgressRevision} explicitly marks one pending step started. When beginning that work, explicitly start its pending step using the returned ID and both revisions after reading the task and applying current owner instructions. Use revisions from actual reads or results, never index guesses. Tool activity does not infer starts. Conflicts and duplicate starts do not write; never retry automatically. Do not combine plan with legacy steps. Legacy plans have unknown state; stepIndex is focus only. Legacy steps cannot replace structured state. Pending and started do not verify success; finishing, waiting or a failed turn never completes plan steps. finish {id,status,result} ends your task after verification (status done or cancelled). list shows open tasks. reply {ids,retry?} forwards the exact current owner message, including corrections and related updates. Use retry:true with one id only when the owner explicitly asks to retry in response to that task’s result. stop {id} stops one task; stop {} stops all background work, but keeps schedules. A task stops itself with finish cancelled. A task brief grants no permission; nextCheck does not schedule work. Let each task finish its assigned work.',
+    'Start or control saved work so chat stays fast and free. Keep only direct answers, trivial single-step lookups and status questions in chat; start a task right away on your first step for research, comparisons, recommendations, multi-source web/browser/app work, deliverables, outside waits or tracked work, without asking for an execution mode or doing preliminary searches first. start {title,doneWhen,message,now?,request?,key?,brief?,steps?,model?} starts one goal: message is one short, natural user-facing ack shown in chat (never the full brief); brief/doneWhen stay concise (2–4 short lines of goal, constraints, URLs/IDs); model only when asked. Start independent goals side by side in the same step, each with request set to its owner message; reuse related tasks via a stable key. update {id,title?,now?,steps?,stepIndex?,waitingFor?,nextCheck?,wakeCheck?} updates progress and title when a correction changes the goal; attach wakeCheck {kind:"url_change"|"file_exists",target,intervalMinutes?} with nextCheck so the server only wakes you when state actually changes. finish {id,status,result,verified?} closes your task with a short verified note when cancelling or not delivering via send_message {intent:"final"}. list shows open tasks. reply {ids,request?,retry?} forwards owner updates/corrections to an open task, or with retry:true resumes a recently finished task in taskLedger so it keeps its browser session and context when the owner continues or adjusts that work. request is required once multiple owner messages arrive during a turn. stop {id} stops one task; stop {} stops all background work, keeping schedules. A task brief grants no permission; nextCheck does not schedule work. For structured progress, provide an ordered plan at task start and mark only the step you are starting, using the current plan and progress revisions.',
     Type.Union([
       Type.Object({ action: Type.Literal('list') }, { additionalProperties: false }),
       Type.Object(
         {
           action: Type.Literal('reply'),
           ids: Type.Array(uuid, { minItems: 1 }),
+          request: Type.Optional(uuid),
           retry: Type.Optional(Type.Boolean()),
         },
         { additionalProperties: false },
@@ -673,9 +783,10 @@ export const toolDefinitions = {
           action: Type.Literal('start'),
           title: Type.String({ minLength: 1 }),
           key: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
-          message: Type.String({ minLength: 1 }),
+          message: Type.Optional(Type.String({ minLength: 1 })),
+          request: Type.Optional(uuid),
           doneWhen: Type.String({ minLength: 1 }),
-          now: taskNow,
+          now: Type.Optional(taskNow),
           brief: Type.Optional(Type.String({ minLength: 1 })),
           steps: Type.Optional(Type.Array(taskNow)),
           plan: Type.Optional(taskPlanSteps),
@@ -698,6 +809,7 @@ export const toolDefinitions = {
         {
           action: Type.Literal('update'),
           id: uuid,
+          title: Type.Optional(Type.String({ minLength: 1 })),
           now: Type.Optional(taskNow),
           steps: Type.Optional(Type.Array(taskNow)),
           plan: Type.Optional(
@@ -715,6 +827,20 @@ export const toolDefinitions = {
           stepIndex: Type.Optional(Type.Integer({ minimum: 0 })),
           waitingFor: Type.Optional(taskWaits),
           nextCheck: Type.Optional(taskNextCheck),
+          wakeCheck: Type.Optional(
+            Type.Union([
+              Type.Null(),
+              Type.Object(
+                {
+                  kind: literals(['url_change', 'file_exists']),
+                  target: Type.String({ minLength: 1, maxLength: 2000 }),
+                  baseline: Type.Optional(Type.String({ maxLength: 256 })),
+                  intervalMinutes: Type.Optional(Type.Integer({ minimum: 1, maximum: 1440 })),
+                },
+                { additionalProperties: false },
+              ),
+            ]),
+          ),
         },
         { additionalProperties: false },
       ),
@@ -724,14 +850,16 @@ export const toolDefinitions = {
           id: uuid,
           status: literals(['done', 'cancelled']),
           result: Type.String({ minLength: 1 }),
+          verified: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
         },
         { additionalProperties: false },
       ),
     ]),
+    true,
   ),
   share_file: defineTool(
     'share_file',
-    'Attach a workspace file to your next reply, or deliver it on its own when no reply follows. Check the file first and share each file once.',
+    'Attach a workspace file to your next reply, or deliver it on its own. Prefer Markdown via share_file for reusable reports, guides or playbooks. Check first and share once.',
     Type.Object({
       path: Type.String(),
       name: Type.Optional(Type.String()),
@@ -750,7 +878,7 @@ interface NodTool<P extends TSchema = TSchema> {
   description: string;
   parameters: P;
   eager?: boolean;
-  companions?: readonly string[];
+  companions?: AgentToolMetadata['companions'];
   execute(params: Static<P>): Promise<unknown>;
 }
 
@@ -795,10 +923,6 @@ function bind<P extends TSchema>(
   } as NodTool;
 }
 
-function pageText(page: BrowserObservation) {
-  return `URL: ${page.url}\n${page.text}`;
-}
-
 function pageKey(url: string) {
   try {
     const page = new URL(url);
@@ -807,6 +931,20 @@ function pageKey(url: string) {
     return url;
   }
 }
+
+const inputRoles = new Set([
+  'link',
+  'tab',
+  'switch',
+  'checkbox',
+  'radio',
+  'textbox',
+  'searchbox',
+  'combobox',
+  'spinbutton',
+  'listbox',
+  'option',
+]);
 
 const commits = (step: BrowserAction) =>
   ['click', 'press', 'drag', 'accept_dialog', 'evaluate', 'select', 'check', 'uncheck'].includes(
@@ -820,6 +958,9 @@ const mcpPart = (value: string) =>
     .replace(/[^a-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '') || 'app';
 
+const mcpGuide = (namespace: string, instructions?: string) =>
+  untrustedBlock(`${namespace} MCP server guide`, instructions || 'This server supplied no guide.');
+
 export function mcpNamespaces(servers: NonNullable<RuntimeContext['mcpServers']>) {
   const taken = new Set<string>();
   return servers.map((server) => {
@@ -831,21 +972,32 @@ export function mcpNamespaces(servers: NonNullable<RuntimeContext['mcpServers']>
   });
 }
 
-export function connectedTools(
-  turn: Turn,
-): Array<NodTool & { deferred: NonNullable<AgentToolMetadata['deferred']> }> {
-  const { context, confirm } = turn;
+export function mcpToolNames(servers: NonNullable<RuntimeContext['mcpServers']>) {
   const names = new Set<string>();
-  return mcpNamespaces(context.mcpServers ?? []).flatMap(({ server, namespace }) => {
-    const deferred = {
-      namespace,
-      description: `${server.name} (${server.accountName}), a connected MCP server`,
-    };
-    return server.tools.flatMap((tool) => {
+  return mcpNamespaces(servers).map(({ server, namespace }) => ({
+    server,
+    namespace,
+    tools: server.tools.map((tool) => {
       const base = `mcp__${namespace}__${mcpPart(tool.name)}`.slice(0, 60);
       let name = base;
       for (let count = 2; names.has(name); count++) name = `${base}_${count}`;
       names.add(name);
+      return { tool, name };
+    }),
+  }));
+}
+
+export function connectedTools(
+  turn: Turn,
+): Array<NodTool & { deferred: NonNullable<AgentToolMetadata['deferred']> }> {
+  const { context, confirm } = turn;
+  return mcpToolNames(context.mcpServers ?? []).flatMap(({ server, namespace, tools }) => {
+    const deferred = {
+      namespace,
+      description: `${server.name} (${server.accountName}), a connected MCP server`,
+      guide: mcpGuide(namespace, server.instructions),
+    };
+    return tools.flatMap(({ tool, name }) => {
       return [
         {
           name,
@@ -876,13 +1028,125 @@ export function nodTools(
   turn: Turn,
   skills?: SkillLibrary,
   documentation?: Documentation,
+  flights?: FlightSearch,
 ): NodTool[] {
   const { context, computer, pause, confirm } = turn;
+  const found = new Map<
+    string,
+    {
+      option: FlightOption;
+      amount?: number;
+      upperBound: boolean;
+      currency: string;
+      language: string;
+      money: Intl.NumberFormat;
+      source: { label: string; url: string };
+      searchedAt: string;
+      asOf: (at: string) => string;
+    }
+  >();
+  let searched = 0;
+  const withFlights = async (value: unknown) => {
+    const references = flightReferences.safeParse(value);
+    if (!references.success) return value;
+    const requestedIds = [
+      ...new Set(references.data.options.flatMap(({ id }) => id.split('+').map((p) => p.trim()))),
+    ];
+    const missing = requestedIds.filter((id) => !found.has(id));
+    if (missing.length && context.loadOffers) {
+      const persisted = await context.loadOffers('flights', missing).catch(() => new Map());
+      for (const [id, record] of persisted) {
+        if (record.expired) continue;
+        const stored = record.payload as {
+          option?: FlightOption;
+          amount?: number;
+          upperBound?: boolean;
+          currency?: string;
+          language?: string;
+          source?: { label: string; url: string };
+          searchedAt?: string;
+        };
+        if (!stored?.option || !stored.currency || !stored.source || !stored.searchedAt) continue;
+        const lang = stored.language ?? context.locale ?? 'en';
+        const clock = new Intl.DateTimeFormat(lang, {
+          dateStyle: 'medium',
+          timeStyle: 'short',
+          timeZone: context.timeZone,
+        });
+        const money = new Intl.NumberFormat(lang, {
+          style: 'currency',
+          currency: stored.currency,
+          maximumFractionDigits: 0,
+        });
+        found.set(id, {
+          option: stored.option,
+          amount: stored.amount,
+          upperBound: Boolean(stored.upperBound),
+          currency: stored.currency,
+          language: lang,
+          money,
+          source: stored.source,
+          searchedAt: stored.searchedAt,
+          asOf: (at: string) => clock.format(new Date(at)),
+        });
+      }
+    }
+    const parts = references.data.options.map(({ id }) =>
+      id.split('+').map((part) => {
+        const result = found.get(part.trim());
+        if (!result)
+          throw new Error(
+            `Flight option ${part.trim()} is not in this conversation's flights results. Search again or include its journeys.`,
+          );
+        return result;
+      }),
+    );
+    const { sources: _sources, asOf: _asOf, pick, ...rest } = references.data;
+    const cited = parts.flat();
+    const sources = [...new Map(cited.map((leg) => [leg.source.url, leg.source])).values()];
+    if (sources.length > 8) throw new Error('One flight card can cite at most eight searches.');
+    const flights = presentationSchema.parse({
+      version: 1,
+      ...rest,
+      options: references.data.options.map(({ recommended, label }, index) => {
+        const legs = parts[index]!;
+        const journeys = legs.flatMap((leg) => leg.option.journeys);
+        if (journeys.length > 6)
+          throw new Error('One flight card option can hold at most six journeys.');
+        const total =
+          legs.every((leg) => leg.amount !== undefined) &&
+          legs.every((leg) => leg.currency === legs[0]!.currency)
+            ? legs.reduce((sum, leg) => sum + leg.amount!, 0)
+            : undefined;
+        return {
+          ...(legs.length === 1
+            ? legs[0]!.option
+            : {
+                id: legs.map((leg) => leg.option.id).join('-'),
+                status: 'option' as const,
+                ...(total === undefined
+                  ? {}
+                  : {
+                      price: `${legs.some((leg) => leg.upperBound) ? '≤ ' : ''}${legs[0]!.money.format(total)}`,
+                    }),
+                journeys,
+              }),
+          ...(recommended ? { recommended } : {}),
+          ...(label ? { label } : {}),
+        };
+      }),
+      sources,
+      asOf: cited[0]!.asOf(cited.map((leg) => leg.searchedAt).sort()[0]!),
+    });
+    if (flights.type !== 'flights') throw new Error('Flight references must build a flights list.');
+    return { ...flightItems(flights), ...(pick === undefined ? {} : { pick }) };
+  };
   const { browserId } = turn.execution;
   const { signal } = context;
-  const screenshot = async () => {
-    const bytes = await computer.screenshot(browserId, signal);
-    signal.throwIfAborted();
+  const screenshot = async (overrideSignal?: AbortSignal) => {
+    const activeSignal = overrideSignal ?? signal;
+    const bytes = await computer.screenshot(browserId, activeSignal);
+    activeSignal.throwIfAborted();
     if (bytes && computer.screenStatus && computer.screenStatus(browserId).state !== 'live')
       throw new Error(
         'A live browser screenshot is unavailable. Reopen the page and take a fresh screenshot before continuing. Do not repeat an action whose result is uncertain.',
@@ -896,7 +1160,8 @@ export function nodTools(
   let typedPage = '';
   let typed: string[] = [];
   let pressing = false;
-  const observed = (
+  const differ = createPageDiffer();
+  const recordObservation = (
     step: { action: string; text?: string; key?: string },
     page: BrowserObservation,
     choice?: string,
@@ -918,10 +1183,35 @@ export function nodTools(
       typed = [...typed, step.text.slice(0, 500)].slice(-10);
     else if (same && choice) typed = [...typed, choice.slice(0, 500)].slice(-10);
     pressing = same && Boolean(pressed);
-    return pageText(page);
+  };
+  const handOff = async (text: string | undefined) => {
+    if (turn.execution.parentRunId)
+      throw new Error(
+        'Return the browser blocker to the parent agent. A subagent cannot hand over its browser.',
+      );
+    const instruction = text?.trim();
+    if (!instruction) throw new Error('Say what the user needs to do on the current page.');
+    await computer.currentPage(browserId);
+    signal.throwIfAborted();
+    differ.reset();
+    await pause('browser', instruction);
+    return 'The browser is in chat. Wait for the user to return control.';
+  };
+  const observed = (
+    step: { action: string; text?: string; key?: string; full?: boolean },
+    page: BrowserObservation,
+    choice?: string,
+  ) => {
+    recordObservation(step, page, choice);
+    if (step.action === 'evaluate' || step.action === 'tab_list')
+      return `URL: ${page.url}\n${page.text}`;
+    return differ.format(page.url, page.text, {
+      full: Boolean(step.full) || step.action === 'snapshot',
+    });
   };
   const check = async (
     step: BrowserStep['step'],
+    checkSignal: AbortSignal = signal,
   ): Promise<
     | {
         binding: { expectOrigin?: string; expectUrl?: string; expectTarget?: string };
@@ -931,26 +1221,40 @@ export function nodTools(
     | { output: unknown }
   > => {
     if (!context.browserStep) return { binding: {} };
+    checkSignal.throwIfAborted();
     const page = await computer.currentPage(
       browserId,
       step.action === 'upload' ? { action: 'click', selector: step.selector } : step,
-      signal,
     );
-    signal.throwIfAborted();
+    checkSignal.throwIfAborted();
+    const control = page.controls?.length === 1 ? page.controls[0]! : undefined;
+    const choice =
+      ['check', 'uncheck'].includes(step.action) && control?.name
+        ? `${step.action === 'check' ? 'Checked' : 'Unchecked'}: ${control.name}`
+        : undefined;
     if (
-      step.action === 'press' &&
-      [...(step.key ?? '')].length === 1 &&
-      step.key!.trim() &&
-      ['textbox', 'searchbox', 'spinbutton'].includes(page.controls?.[0]?.role ?? '')
+      control &&
+      inputRoles.has(control.role) &&
+      (!page.submits || (control.role === 'link' && page.submits === 'unknown')) &&
+      !page.dialog &&
+      ['click', 'press', 'select', 'check', 'uncheck'].includes(step.action) &&
+      !(step.action === 'press' && isEnterKey(step.key))
     )
-      return { binding: {} };
+      return {
+        binding: {
+          expectOrigin: page.origin,
+          expectUrl: page.url,
+          ...(page.target ? { expectTarget: page.target } : {}),
+        },
+        ...(choice ? { choice } : {}),
+      };
     const verdict = await context.browserStep({
       step,
       page,
       typed: pageKey(page.url) === typedPage ? typed : [],
       subagent: Boolean(turn.execution.parentRunId),
     });
-    signal.throwIfAborted();
+    checkSignal.throwIfAborted();
     if (verdict === 'run' || (typeof verdict === 'object' && 'record' in verdict))
       return {
         ...(verdict === 'run' ? {} : { record: verdict.record }),
@@ -959,13 +1263,7 @@ export function nodTools(
           expectUrl: page.url,
           ...(page.target ? { expectTarget: page.target } : {}),
         },
-        ...(['check', 'uncheck'].includes(step.action) &&
-        page.controls?.length === 1 &&
-        page.controls[0].name
-          ? {
-              choice: `${step.action === 'check' ? 'Checked' : 'Unchecked'}: ${page.controls[0].name}`,
-            }
-          : {}),
+        ...(choice ? { choice } : {}),
       };
     if (verdict === 'refused')
       throw new Error(
@@ -974,16 +1272,40 @@ export function nodTools(
     if (appConfirmation in verdict) return { output: await confirm(verdict) };
     return { output: verdict.result };
   };
+  const act = async (
+    step: BrowserAction,
+    started?: () => void,
+    options?: { observe?: boolean; signal?: AbortSignal },
+  ): Promise<{ page: BrowserObservation; choice?: string } | { output: unknown }> => {
+    const activeSignal = options?.signal ?? signal;
+    if (step.action === 'evaluate' && context.browserStep)
+      try {
+        return { page: await computer.act(browserId, { ...step, readOnly: true }, activeSignal) };
+      } catch (error) {
+        if (!(error instanceof BrowserActionError && error.code === 'browser_script_writes'))
+          throw error;
+      }
+    const checked = commits(step) ? await check(step, activeSignal) : { binding: {} };
+    if ('output' in checked) return { output: checked.output };
+    started?.();
+    const shouldSkipObserve =
+      options?.observe === false &&
+      step.action !== 'snapshot' &&
+      step.action !== 'evaluate' &&
+      step.action !== 'tab_list';
+    const page = await computer.act(
+      browserId,
+      {
+        ...step,
+        ...checked.binding,
+        ...(shouldSkipObserve ? { observe: false } : {}),
+      },
+      activeSignal,
+    );
+    if ('record' in checked) await checked.record?.();
+    return { page, choice: checked.choice };
+  };
   return [
-    ...(documentation
-      ? [
-          bind(toolDefinitions.nod_docs, (p) =>
-            p.action === 'search'
-              ? documentation.search(p.query)
-              : documentation.read(p.id, p.offset),
-          ),
-        ]
-      : []),
     ...(context.proactivity
       ? [
           bind(toolDefinitions.read_source, async (p) =>
@@ -994,53 +1316,201 @@ export function nodTools(
           ),
         ]
       : []),
-    bind(toolDefinitions.skills, async (p) => {
-      if (p.action === 'list') return skills?.catalog ?? [];
-      if (p.action === 'read') {
-        const guide = mcpNamespaces(context.mcpServers ?? []).find(
-          ({ namespace }) => p.name === `mcp__${namespace}`,
-        );
-        if (guide) {
-          if (p.file) throw new Error('An MCP server guide has no reference files.');
+    ...(flights
+      ? [
+          bind(toolDefinitions.flights, async (p) => {
+            const first = searched;
+            searched += p.searches.length;
+            const result = await flights.search(
+              {
+                ...p,
+                adults: p.adults ?? 1,
+                children: p.children ?? 0,
+                infants: p.infants ?? 0,
+                cabin: p.cabin ?? 'economy',
+                first,
+              },
+              signal,
+            );
+            const clock = new Intl.DateTimeFormat(p.language, {
+              dateStyle: 'medium',
+              timeStyle: 'short',
+              timeZone: context.timeZone,
+            });
+            const asOf = (at: string) => clock.format(new Date(at));
+            const money = new Intl.NumberFormat(p.language, {
+              style: 'currency',
+              currency: p.currency,
+              maximumFractionDigits: 0,
+            });
+            const toPersist: Array<{ id: string; payload: unknown; validUntil: Date }> = [];
+            const validUntil = new Date(Date.now() + 60 * 60 * 1000);
+            const turnTag = context.turnId.replace(/-/g, '').slice(0, 4);
+            const searches = result.searches.map((search) => {
+              if ('error' in search) return search;
+              const { options, upperBound, ...rest } = search;
+              const source = { label: 'Google Flights', url: search.url };
+              const taggedSummary = (item: (typeof options)[number]) => {
+                const scopedId = `${turnTag}-${item.option.id}`;
+                const nextSummary =
+                  item.summary === item.option.id ||
+                  item.summary.startsWith(`${item.option.id} `) ||
+                  item.summary.startsWith(`${item.option.id}:`)
+                    ? `${scopedId}${item.summary.slice(item.option.id.length)}`
+                    : item.summary;
+                return {
+                  scopedId,
+                  option: {
+                    ...item.option,
+                    id: scopedId,
+                    journeys: item.option.journeys.map((journey, index) => ({
+                      ...journey,
+                      id: `${scopedId}-${index + 1}`,
+                    })),
+                  },
+                  summary: nextSummary,
+                };
+              };
+              const tagged = options.map((item) => ({ ...item, ...taggedSummary(item) }));
+              for (const { scopedId, option, amount } of tagged) {
+                found.set(scopedId, {
+                  option,
+                  amount,
+                  upperBound: Boolean(upperBound),
+                  currency: p.currency,
+                  language: p.language,
+                  money,
+                  source,
+                  searchedAt: result.searchedAt,
+                  asOf,
+                });
+                toPersist.push({
+                  id: scopedId,
+                  validUntil,
+                  payload: {
+                    option,
+                    amount,
+                    upperBound: Boolean(upperBound),
+                    currency: p.currency,
+                    language: p.language,
+                    source,
+                    searchedAt: result.searchedAt,
+                  },
+                });
+              }
+              return {
+                ...rest,
+                ...(rest.cheapest ? { cheapest: `${turnTag}-${rest.cheapest}` } : {}),
+                options: tagged.map((item) => item.summary),
+              };
+            });
+            if (toPersist.length && context.saveOffers)
+              await context.saveOffers('flights', toPersist).catch(() => {});
+            return {
+              searchedAt: result.searchedAt,
+              pricesCover: result.travellers,
+              searches,
+            };
+          }),
+        ]
+      : []),
+    {
+      ...bind(toolDefinitions.skills, async (p) => {
+        if (p.action === 'list') return skills?.catalog ?? [];
+        if (p.action === 'read') {
+          const guide = mcpNamespaces(context.mcpServers ?? []).find(
+            ({ namespace }) => p.name === `mcp__${namespace}`,
+          );
+          if (guide) {
+            if (p.file) throw new Error('An MCP server guide has no reference files.');
+            return mcpGuide(guide.namespace, guide.server.instructions);
+          }
+          if (
+            skills?.core?.includes(p.name) ||
+            skills?.catalog.some((skill) => skill.name === p.name)
+          ) {
+            const guide = skills.read(p.name, p.file);
+            const overlays =
+              guide.file === 'SKILL.md'
+                ? await context.manage('skill_overlays', { name: p.name }).catch(() => undefined)
+                : undefined;
+            const enriched =
+              Array.isArray(overlays) && overlays.length
+                ? {
+                    ...guide,
+                    ownerOverlays: untrustedBlock(
+                      'learned skill overlays',
+                      JSON.stringify(overlays),
+                    ),
+                  }
+                : guide;
+            return p.name === 'visual-replies' && guide.file === 'SKILL.md'
+              ? { ...enriched, presentationSchema: presentationJsonSchema }
+              : enriched;
+          }
+          if (p.file) throw new Error('A learned skill has no reference files.');
           return untrustedBlock(
-            `${guide.namespace} MCP server guide`,
-            guide.server.instructions || 'This server supplied no guide.',
+            'learned skill',
+            JSON.stringify(await context.manage('skill_read', { name: p.name })),
           );
         }
-        if (
-          skills?.core?.includes(p.name) ||
-          skills?.catalog.some((skill) => skill.name === p.name)
-        ) {
-          const guide = skills.read(p.name, p.file);
-          return p.name === 'visual-replies' && guide.file === 'SKILL.md'
-            ? { ...guide, presentationSchema: presentationJsonSchema }
-            : guide;
-        }
-        if (p.file) throw new Error('A learned skill has no reference files.');
-        return untrustedBlock(
-          'learned skill',
-          JSON.stringify(await context.manage('skill_read', { name: p.name })),
-        );
-      }
-      if (turn.execution.parentRunId)
-        throw new Error(
-          'A subagent cannot save skills. Include what you learned in your answer to the parent agent.',
-        );
-      const { action, ...args } = p;
-      return context.manage(`skill_${action}`, { action, ...args });
-    }),
+        const { action, ...args } = p;
+        return context.manage(`skill_${action}`, { action, ...args });
+      }),
+      companions: (args: Record<string, unknown>) =>
+        args.action === 'read' && typeof args.name === 'string'
+          ? (skills?.tools?.(args.name) ?? [])
+          : [],
+    },
     bind(toolDefinitions.send_message, async (p) => {
       const visual =
-        p.presentation === undefined ? undefined : presentationInputSchema.parse(p.presentation);
+        p.presentation === undefined
+          ? undefined
+          : presentationInputSchema.parse(
+              normalizePresentationInput(await withFlights(p.presentation)),
+            );
       if (!p.text.trim() && !visual) throw new Error('A text answer or visual is required.');
+      const pick = visual && presentationPick(visual);
+      if (pick && p.intent === 'final')
+        throw new Error(
+          'A presentation with pick pauses for the owner to choose and cannot use intent "final". Omit pick to finish, or omit intent "final" if you must wait for a choice.',
+        );
       const delivery =
         p.intent === 'handoff'
           ? await turn.reply(p.text, undefined, p.replyToMessageId, visual, true)
-          : await turn.reply(p.text, undefined, p.replyToMessageId, visual);
+          : await turn.reply(
+              p.text,
+              undefined,
+              p.replyToMessageId,
+              visual,
+              false,
+              p.intent === 'update',
+            );
       const outcome = {
         none: 'The text answer is already visible to the owner.',
         original: 'The visual and accompanying text are already visible to the owner.',
       }[delivery.presentation];
+      if (pick) {
+        const waiting = await pause(
+          'question',
+          pick.question,
+          answerChoicesSchema.parse({
+            options: pick.choices.map((choice) => ({ ...choice, id: randomUUID() })),
+            multiple: pick.multiple ?? false,
+          }),
+          {
+            deferred: true,
+            answered: delivery.delivered,
+            ...(p.replyToMessageId ? { replyToMessageId: p.replyToMessageId } : {}),
+          },
+        );
+        return {
+          ...delivery,
+          message: waiting
+            ? `${outcome} Waiting for the user to choose.`
+            : `${outcome} The owner can still choose on it. They sent new messages before choosing, which follow this result: answer those without sending this card again.`,
+        };
+      }
       return {
         ...delivery,
         message: `${outcome} If this completes the request, finish with no additional text. Continue only for substantive new results, caveats or remaining work; do not announce or recap delivery.`,
@@ -1050,8 +1520,16 @@ export function nodTools(
       ? [bind(toolDefinitions.delegate, (p) => turn.delegate!(p.title, p.instruction))]
       : []),
     bind(toolDefinitions.ask_user, async (p) => {
-      const text = p.question.trim();
+      let text = p.question.trim();
       if (!text) throw new Error('A question is required.');
+      const cost = turn.checkInCost?.();
+      if (cost !== undefined) {
+        if (!text.includes('{spent}'))
+          throw new Error(
+            'Write {spent} exactly where the question states what this work has used, then call ask_user again.',
+          );
+        text = text.replaceAll('{spent}', cost.spent).replaceAll('{plan}', cost.plan);
+      }
       const choices = p.choices
         ? answerChoicesSchema.parse({
             options: p.choices.map((choice) => ({
@@ -1076,18 +1554,7 @@ export function nodTools(
       return context.reactToMessage(p.messageId, p.reaction);
     }),
     bind(toolDefinitions.browser, async ({ action, name, ...rest }) => {
-      if (action === 'handoff') {
-        if (turn.execution.parentRunId)
-          throw new Error(
-            'Return the browser blocker to the parent agent. A subagent cannot hand over its browser.',
-          );
-        const text = rest.text?.trim();
-        if (!text) throw new Error('Say what the user needs to do on the current page.');
-        await computer.currentPage(browserId);
-        signal.throwIfAborted();
-        await pause('browser', text);
-        return 'The browser is in chat. Wait for the user to return control.';
-      }
+      if (action === 'handoff') return handOff(rest.text);
       if (action === 'screenshot') {
         const bytes = await screenshot();
         if (!bytes) return 'Open a browser URL first.';
@@ -1146,21 +1613,20 @@ export function nodTools(
         await checked.record?.();
         return observed({ action }, page);
       }
-      const step = { action, ...rest } as BrowserAction;
-      if (action === 'evaluate' && context.browserStep)
-        try {
-          return observed(step, await computer.act(browserId, { ...step, readOnly: true }, signal));
-        } catch (error) {
-          if (!(error instanceof BrowserActionError && error.code === 'browser_script_writes'))
-            throw error;
-        }
-      const checked = commits(step) ? await check(step) : { binding: {} };
-      if ('output' in checked) return checked.output;
-      const page = await computer.act(browserId, { ...step, ...checked.binding }, signal);
-      if ('record' in checked) await checked.record?.();
-      return observed(step, page, checked.choice);
+      const { full, ...step } = { action, ...rest } as BrowserAction & { full?: boolean };
+      const done = await act(step);
+      return 'output' in done ? done.output : observed({ ...step, full }, done.page, done.choice);
     }),
-    bind(toolDefinitions.sign_in, async ({ message, action, ...request }) => {
+    bind(toolDefinitions.browser_run, async ({ code }) =>
+      runBrowserScript(code, {
+        signal,
+        act,
+        record: recordObservation,
+        format: (page, full) => differ.format(page.url, page.text, { full }),
+        screenshot: async (overrideSignal) => (await screenshot(overrideSignal)) ?? undefined,
+      }),
+    ),
+    bind(toolDefinitions.sign_in, async ({ message, ...request }) => {
       const result = await context.requestCredential(request);
       if (appConfirmation in result) return confirm(result);
       if ('filled' in result) {
@@ -1178,8 +1644,7 @@ export function nodTools(
           return { filled: true };
         }
       }
-      await pause('credentials', vaultInvitation(request.origin, result.url, message, action));
-      return 'Waiting for secure input.';
+      return handOff(message);
     }),
     bind(toolDefinitions.pay, async (p) => {
       if (!context.requestPayment) throw new Error('Payments are unavailable.');
@@ -1191,42 +1656,6 @@ export function nodTools(
           : paymentExplanation(result.question),
       );
       return 'Waiting for private payment approval.';
-    }),
-    bind(toolDefinitions.browser_session, async (p) => {
-      if (!context.browserConnection) throw new Error('Browser connections are unavailable.');
-      const outcome = await context.browserConnection(p);
-      if (outcome && typeof outcome === 'object' && appConfirmation in outcome)
-        return confirm(outcome);
-      const result = outcome as Record<string, unknown>;
-      if (result.status === 'rejected') {
-        switch (result.code) {
-          case 'invalid_browser_connection_arguments':
-            throw new Error(
-              'Invalid browser session input. Valid forms: connect {url, label?}; use {url, connectionId}; save {url, connectionId, signedIn:true}.',
-            );
-          case 'browser_connection_origin_mismatch':
-            throw new Error(
-              'This browser connection belongs to a different website. Use a saved connection for the current origin.',
-            );
-          case 'browser_connection_unavailable':
-            throw new Error(
-              'This browser connection is unavailable for the current task. List saved connections and inspect the current page before choosing one.',
-            );
-          case 'browser_connection_busy':
-            throw new Error(
-              'This browser profile is open in another task, waiting for the user to finish signing in. Open public pages with browser instead, or try again later.',
-            );
-          default:
-            throw new Error(
-              'The browser session request was rejected. Check the current page and saved connection before trying again.',
-            );
-        }
-      }
-      if (p.action === 'connect' || result.status === 'needs_sign_in') {
-        const { url: _url, ...safe } = result;
-        return safe;
-      }
-      return result;
     }),
     ...(context.localFiles
       ? [
@@ -1307,30 +1736,64 @@ export function nodTools(
       if (typeof name !== 'string') throw new Error('The app did not provide a sign-in link.');
       return link(url, message);
     }),
-    bind(toolDefinitions.manage_personal_context, async (p) => {
-      if (
-        p.action.startsWith('bug_report_') &&
-        (turn.execution.parentRunId || (context.background && !context.taskContext))
-      )
-        throw new Error(
-          'Bug reports are only for work the owner follows. Describe what went wrong in your answer instead.',
-        );
-      if (p.action !== 'schedule_record_observation')
-        return confirm(await context.manage(p.action, p.args));
-      if (!Value.Check(scheduleObservation, p.args))
-        return 'schedule_record_observation needs {status, sourceUrl, value, summary}; value is null when unavailable.';
-      return context.manage(p.action, p.args);
-    }),
+    bind(toolDefinitions.memory, async (p) => confirm(await context.manage(p.action, p.args))),
+    {
+      ...bind(toolDefinitions.nod, async (p) => {
+        if (p.action === 'docs_search' || p.action === 'docs_read') {
+          if (!documentation) throw new Error('Nod documentation is unavailable in this runtime.');
+          const { query, id, offset } = p.args as {
+            query?: unknown;
+            id?: unknown;
+            offset?: unknown;
+          };
+          if (p.action === 'docs_search') {
+            if (typeof query !== 'string' || !query.trim())
+              throw new Error('docs_search needs {query}.');
+            return untrustedBlock(
+              'Nod documentation',
+              JSON.stringify(await documentation.search(query.slice(0, 300))),
+            );
+          }
+          if (typeof id !== 'string' || !id) throw new Error('docs_read needs {id,offset?}.');
+          if (offset !== undefined && (!Number.isInteger(offset) || (offset as number) < 0))
+            throw new Error('docs_read offset must be a whole number of at least 0.');
+          return untrustedBlock(
+            'Nod documentation',
+            JSON.stringify(await documentation.read(id, offset as number | undefined)),
+          );
+        }
+        if (
+          p.action.startsWith('bug_report_') &&
+          (turn.execution.parentRunId || (context.background && !context.taskContext))
+        )
+          throw new Error(
+            'Bug reports are only for work the owner follows. Describe what went wrong in your answer instead.',
+          );
+        if (p.action !== 'schedule_record_observation')
+          return confirm(await context.manage(p.action, p.args));
+        if (!Value.Check(scheduleObservation, p.args))
+          return 'schedule_record_observation needs {status, sourceUrl, value, summary}; value is null when unavailable.';
+        return context.manage(p.action, p.args);
+      }),
+      eager: Boolean(context.spendingLimitReached),
+    },
     bind(toolDefinitions.task, async (p) => {
       if (!context.task) throw new Error('Tasks are unavailable.');
       const result = await context.task(p);
-      return p.action === 'start' && !context.taskContext && !context.background
-        ? {
-            ...(result as object),
-            message:
-              'The task has started and its start message is already visible. Do not add another acknowledgement. The task now does this work in its own session and reports its result. End the turn unless another request still needs an answer.',
-          }
-        : result;
+      if (context.taskContext || context.background) return result;
+      if (p.action === 'start')
+        return {
+          ...(result as object),
+          message:
+            'The task has started and its start message is already visible. The task now does this work in its own session and reports its result. Text you write after this is not shown: if another request still needs an answer, send it with send_message, otherwise end the turn.',
+        };
+      if (p.action === 'reply')
+        return {
+          ...(result as object),
+          message:
+            'The task has the message and answers the owner itself. Do not confirm or repeat it in chat. Text you write after this is not shown: if another request still needs an answer, send it with send_message, otherwise end the turn.',
+        };
+      return result;
     }),
     bind(toolDefinitions.share_file, (p) => context.publish(p.path, p.name)),
     bind(toolDefinitions.create_audio, async (p) => {

@@ -7,6 +7,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { Job, PgBoss } from 'pg-boss';
 import { z } from 'zod';
 import type {
+  PhoneOffer,
   Schedule,
   ScheduleObservation,
   ScheduleRun,
@@ -21,11 +22,14 @@ import {
   type ModelSelection,
   type WorkUsage,
 } from '../shared/models.ts';
+import { scheduleLateAfterMs } from '../shared/presentation.ts';
+import { shorten } from '../shared/text.ts';
 import { activeThreadSql } from './history.ts';
 import { waitingTurnSql } from './turn-chain.ts';
 import type { WorkConsumers } from './work-admission.ts';
 import { snapshotAnalytics, type CaptureAnalytics } from './analytics.ts';
 import { logFailure } from './failure-log.ts';
+import { ianaTimeZone } from './preferences.ts';
 import { lockKey } from './locks.ts';
 import {
   mergeOwnerInstructions,
@@ -36,7 +40,6 @@ import {
 } from './owner-instructions.ts';
 
 const queue = 'scheduled-task';
-const lateAfterMs = 10 * 60_000;
 const skippedCountLimit = 100;
 const runTurn = `JOIN LATERAL (
   SELECT u.* FROM turns u WHERE u.owner_id=r.owner_id AND (u.id=r.turn_id OR u.session_id=r.turn_id)
@@ -94,7 +97,7 @@ const historySchema = z
   })
   .strict();
 const columns =
-  'id,title,prompt,kind,cron,run_at AS "runAt",time_zone AS "timeZone",enabled,revision,next_run_at AS "nextRun",job_id AS "jobId",delivery_channel AS "deliveryChannel",channel_source_id AS "channelSourceId",authority,baseline_observation AS "baselineObservation",watch,watch_marker AS "watchMarker",model';
+  'id,title,prompt,kind,cron,run_at AS "runAt",time_zone AS "timeZone",enabled,revision,next_run_at AS "nextRun",job_id AS "jobId",authority,baseline_observation AS "baselineObservation",watch,watch_marker AS "watchMarker",model';
 
 export interface ScheduleDependencies {
   analytics?: CaptureAnalytics;
@@ -107,21 +110,26 @@ export interface ScheduleDependencies {
   >;
   stopConsumer?: (id: string) => Promise<void>;
   enqueueTurn: typeof enqueueTurn;
+  ownerChannel?(client: PoolClient): Promise<string>;
   refresh(): void;
   clearBrowser?(id: string): Promise<void>;
   retireScheduleConfirmations?(client: PoolClient, id: string, waitForSend: boolean): Promise<void>;
   now?: () => Date;
   sessionCosts?(sessionIds: string[]): Promise<Record<string, number | null>>;
-  watchable?(connectionIds: string[]): Promise<boolean>;
+  watchable?(connectionIds: string[], client?: PoolClient): Promise<boolean>;
   watchState?(connectionIds: string[]): Promise<string | null>;
   modelPaused?(model: ModelSelection | null): boolean;
   recentTurnUsage?(
     turnId?: string,
     projectAtApiRates?: boolean,
-  ): Promise<Array<WorkUsage & { recordedUsd: number }>>;
+  ): Promise<Array<WorkUsage & { recordedUsd: number; work?: boolean }>>;
   validateModel?(choice: ModelSelection): ModelSelection;
   sessionUsage?(sessionIds: string[]): Promise<Record<string, WorkUsage & { unpriced: boolean }>>;
   workPricing?(own: ModelSelection | null): WorkPrice | undefined;
+  phoneOffer?: {
+    offer(): Promise<PhoneOffer | undefined>;
+    saved(client: PoolClient, turnId: string): Promise<void>;
+  };
 }
 
 type WorkPrice = {
@@ -143,8 +151,6 @@ interface ScheduleRow {
   revision: number;
   nextRun: Date | null;
   jobId: string | null;
-  deliveryChannel: string;
-  channelSourceId: string | null;
   authority: OwnerInstructions | null;
   baselineObservation: ScheduleObservation | null;
   watch: string[] | null;
@@ -177,6 +183,7 @@ interface RunRow {
   error: string | null;
   messageId: string | null;
   messageText: string | null;
+  attachmentMessageId: string | null;
   cursorAt: string;
   observation: ScheduleObservation | null;
   observedAt: Date | null;
@@ -187,8 +194,7 @@ function invalid(message: string) {
 }
 
 function preview(text: string) {
-  const value = Array.from(text.replace(/\s+/g, ' ').trim());
-  return value.length > 160 ? `${value.slice(0, 159).join('').trimEnd()}…` : value.join('');
+  return shorten(text.replace(/\s+/g, ' ').trim(), 160);
 }
 
 function scheduleAnalytics(row: ScheduleRow) {
@@ -224,6 +230,7 @@ function runValue(row: RunRow): ScheduleRun {
     messageId: row.messageId,
     messagePreview: row.messageText && preview(row.messageText),
     messageText: row.messageText,
+    attachmentMessageId: row.attachmentMessageId,
   };
 }
 
@@ -240,13 +247,14 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     shared?: PoolClient,
   ) => (shared ? operation(shared) : cancellationTransaction(operation, pool));
 
-  function validateTiming(input: z.infer<typeof timingSchema>, enabled: boolean) {
-    try {
-      scheduler.previewSchedule('0 0 * * *', { tz: input.timeZone, count: 1 });
-    } catch {
-      throw invalid('Choose a valid time zone.');
-    }
+  function validateTiming(
+    input: z.infer<typeof timingSchema> & { watch?: string[] | null },
+    enabled: boolean,
+    zoneChanged = true,
+  ) {
+    if (zoneChanged && !ianaTimeZone(input.timeZone)) throw invalid('Choose a valid time zone.');
     if (input.kind === 'once') {
+      if (input.watch) throw invalid('Only a recurring schedule can watch accounts.');
       if (!input.runAt || input.cron)
         throw invalid('A one-off schedule needs one exact date and time, with its UTC offset.');
       if (enabled && new Date(input.runAt).getTime() <= now().getTime())
@@ -295,7 +303,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
 
   function missedFires(schedule: ScheduleRow, due: Date, started: Date) {
     const fires: Date[] = [];
-    if (schedule.kind === 'recurring' && started.getTime() - due.getTime() > lateAfterMs)
+    if (schedule.kind === 'recurring' && started.getTime() - due.getTime() > scheduleLateAfterMs)
       for (
         let next = nextOccurrence(schedule, due)!;
         next <= started && fires.length < skippedCountLimit;
@@ -306,7 +314,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
   }
 
   function lateNote(schedule: ScheduleRow, due: Date, started: Date, skipped: number) {
-    if (started.getTime() - due.getTime() <= lateAfterMs) return '';
+    if (started.getTime() - due.getTime() <= scheduleLateAfterMs) return '';
     const format = new Intl.DateTimeFormat('en-GB', {
       timeZone: schedule.timeZone,
       weekday: 'short',
@@ -361,7 +369,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
 
   async function activeRun(client: Pick<Pool, 'query'>, scheduleId: string) {
     const { rows } = await client.query<NonNullable<Schedule['activeRun']>>(
-      `SELECT u.id AS "turnId",u.status,
+      `SELECT r.id AS "runId",u.id AS "turnId",u.status,
           (SELECT m.id FROM messages m WHERE u.status='waiting'
             AND m.owner_id=u.owner_id AND m.thread_id=u.thread_id AND m.turn_id=u.id
             AND m.role='assistant' AND m.text<>'' AND m.hidden_at IS NULL AND ${activeThreadSql('m')}
@@ -385,12 +393,11 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     missed: Date[] = [],
   ) {
     const turnId = await enqueueTurn(
-      `Scheduled task: ${row.title}\n${row.prompt}\nDeliver what this schedule asks for in this run, even when an earlier message covered the same ground. When it asks for nothing to be sent, message the owner only about a useful result, a problem or a necessary question.${note}`,
+      `Scheduled task: ${row.title}\n${row.prompt}\nDo this run now; the schedule already decided its timing. Deliver what this schedule asks for in this run, even when an earlier message covered the same ground. When it asks for nothing to be sent, message the owner only about a useful result, a problem or a necessary question.${note}`,
       {
         sourceId: `schedule:${row.id}:${jobId}`,
         source: 'schedule',
-        channel: row.deliveryChannel,
-        channelSourceId: row.channelSourceId,
+        channel: (await dependencies.ownerChannel?.(client)) ?? 'web',
         background: true,
         client,
       },
@@ -458,7 +465,13 @@ export function createSchedules(dependencies: ScheduleDependencies) {
           new Error('This schedule already has a run in progress or waiting for your answer.'),
           { statusCode: 409 },
         );
-      return startRun(client, row, input.requestId, now());
+      return startRun(
+        client,
+        row,
+        input.requestId,
+        now(),
+        '\nThe owner started this run with Run now.',
+      );
     });
     refresh();
     return { ...run, activeRun: await activeRun(pool, id) };
@@ -487,6 +500,35 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     return { ok: true };
   }
 
+  async function cancelWaitingRun(id: string) {
+    const capture = snapshotAnalytics(dependencies.analytics);
+    const cancelled = await cancellationTransaction(async (client) => {
+      const thread = await lockThread(client, ownerId);
+      const run = await activeRun(client, id);
+      const session =
+        run?.status === 'waiting'
+          ? (
+              await client.query<{ sessionId: string }>(
+                `SELECT r.turn_id AS "sessionId" FROM schedule_runs r
+                 JOIN turns u ON u.session_id=r.turn_id AND u.owner_id=r.owner_id
+                 WHERE r.owner_id=$1 AND r.schedule_id=$2 AND u.id=$3 AND u.thread_id=$4`,
+                [ownerId, id, run.turnId, thread.id],
+              )
+            ).rows[0]?.sessionId
+          : undefined;
+      if (!session) return { ids: [], browsers: [] };
+      await client.query(
+        `UPDATE approvals a SET status='expired' FROM turns u
+         WHERE u.id=a.turn_id AND u.owner_id=a.owner_id AND a.owner_id=$1 AND u.session_id=$2 AND a.status='pending'`,
+        [ownerId, session],
+      );
+      return cancelTurns(client, thread.id, { sessionId: session }, capture, 'agent');
+    }, pool);
+    abortTurns(cancelled.ids);
+    await Promise.allSettled(cancelled.browsers.map((id) => dependencies.clearBrowser?.(id)));
+    if (cancelled.ids.length) refresh();
+  }
+
   async function dispatch(job: Job<ScheduleJob>) {
     job.signal.throwIfAborted();
     const watched = (
@@ -499,6 +541,8 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       watched?.kind === 'recurring' && watched.watch?.length
         ? await dependencies.watchState?.(watched.watch).catch(() => null)
         : null;
+    job.signal.throwIfAborted();
+    if (watched?.kind === 'recurring') await cancelWaitingRun(job.data.scheduleId);
     job.signal.throwIfAborted();
     const accepted = await transaction(async (client) => {
       const row = (
@@ -535,7 +579,17 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         );
       }
       if (busy) return true;
-      if (row.kind === 'recurring' && dependencies.modelPaused?.(row.model)) {
+      if (
+        row.kind === 'recurring' &&
+        dependencies.modelPaused?.(row.model) &&
+        (
+          await client.query<{ modelFailed: boolean }>(
+            `SELECT model_failed AS "modelFailed" FROM schedule_runs WHERE owner_id=$1 AND schedule_id=$2
+             ORDER BY created_at DESC,id DESC LIMIT 1`,
+            [ownerId, row.id],
+          )
+        ).rows[0]?.modelFailed
+      ) {
         await client.query(
           `UPDATE schedules SET skipped=(CASE WHEN jsonb_array_length(skipped)>=$4 THEN skipped-0 ELSE skipped END)
              ||jsonb_build_array(jsonb_build_object('at',$3::text,'reason','paused'))
@@ -580,7 +634,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         cron text, time_zone text NOT NULL, enabled boolean NOT NULL DEFAULT true,
         created_at timestamptz NOT NULL DEFAULT now(), kind text NOT NULL DEFAULT 'recurring',
         run_at timestamptz, revision integer NOT NULL DEFAULT 0, next_run_at timestamptz,
-        job_id uuid, delivery_channel text NOT NULL DEFAULT 'web', channel_source_id text,
+        job_id uuid,
         authority jsonb, baseline_observation jsonb
       );
       CREATE TABLE IF NOT EXISTS schedule_runs (
@@ -612,8 +666,10 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       ALTER TABLE schedules ADD COLUMN IF NOT EXISTS watch jsonb, ADD COLUMN IF NOT EXISTS watch_marker text;
       ALTER TABLE schedules ADD COLUMN IF NOT EXISTS model jsonb;
       ALTER TABLE schedules ADD COLUMN IF NOT EXISTS skipped jsonb NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE schedules DROP COLUMN IF EXISTS delivery_channel, DROP COLUMN IF EXISTS channel_source_id;
       ALTER TABLE schedule_runs ADD COLUMN IF NOT EXISTS skipped jsonb NOT NULL DEFAULT '[]'::jsonb,
-        ADD COLUMN IF NOT EXISTS notice_shown boolean NOT NULL DEFAULT true;
+        ADD COLUMN IF NOT EXISTS notice_shown boolean NOT NULL DEFAULT true,
+        ADD COLUMN IF NOT EXISTS model_failed boolean NOT NULL DEFAULT false;
       ALTER TABLE schedule_runs ALTER COLUMN notice_shown SET DEFAULT false;
       ALTER TABLE schedule_runs ADD COLUMN IF NOT EXISTS baseline_observation jsonb,
         ADD COLUMN IF NOT EXISTS observation jsonb, ADD COLUMN IF NOT EXISTS observed_at timestamptz;
@@ -675,15 +731,23 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       await pool.query<RunRow>(
         `SELECT r.id,r.schedule_id AS "scheduleId",r.title,r.turn_id AS "turnId",
            r.scheduled_for AS "scheduledFor",r.time_zone AS "timeZone",r.created_at AS "createdAt",
-           u.status,u.error,r.observation,r.observed_at AS "observedAt",m.id AS "messageId",m.text AS "messageText",
+           u.status,u.error,r.observation,r.observed_at AS "observedAt",
+           m.id AS "messageId",m.text AS "messageText",files.id AS "attachmentMessageId",
            to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "cursorAt"
          FROM schedule_runs r ${runTurn}
          LEFT JOIN LATERAL (
            SELECT m.id,left(m.text,4000) AS text FROM messages m
            WHERE m.turn_id=u.id AND m.owner_id=u.owner_id AND m.role='assistant'
-             AND m.hidden_at IS NULL AND u.channel='web' AND ${activeThreadSql('m')}
-           ORDER BY date_trunc('milliseconds',m.created_at),m.id LIMIT 1
+             AND m.hidden_at IS NULL AND ${activeThreadSql('m')}
+           ORDER BY (m.text<>'') DESC,m.created_at DESC,m.id DESC LIMIT 1
          ) m ON true
+         LEFT JOIN LATERAL (
+           SELECT m.id FROM messages m
+           WHERE m.turn_id=u.id AND m.owner_id=u.owner_id AND m.role='assistant'
+             AND m.hidden_at IS NULL AND ${activeThreadSql('m')}
+             AND jsonb_array_length(m.attachments)>0
+           ORDER BY m.created_at DESC,m.id DESC LIMIT 1
+         ) files ON true
          WHERE r.owner_id=$1 AND ($2::uuid IS NULL OR r.schedule_id=$2)
            AND ($3::timestamptz IS NULL OR (r.created_at,r.id)<($3::timestamptz,$4::uuid))
          ORDER BY r.created_at DESC,r.id DESC LIMIT $5`,
@@ -718,7 +782,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     };
   }
 
-  async function recordObservation(turnId: string, raw: unknown) {
+  async function recordObservation(turnId: string, raw: unknown, shared?: PoolClient) {
     z.uuid().parse(turnId);
     const input = observationSchema.parse(raw);
     const result = await transaction(async (client) => {
@@ -731,9 +795,9 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         }>(
           `SELECT r.id,r.schedule_id AS "scheduleId",r.baseline_observation AS "baselineObservation",
              r.observation
-           FROM schedule_runs r JOIN turns u ON u.id=r.turn_id AND u.owner_id=r.owner_id
-           JOIN threads th ON th.id=u.thread_id AND th.archived_at IS NULL
-           WHERE r.turn_id=$1 AND r.owner_id=$2 AND u.status='running'
+           FROM schedule_runs r JOIN turns u ON u.session_id=r.turn_id AND u.owner_id=r.owner_id
+           JOIN threads th ON th.id=u.thread_id AND th.owner_id=u.owner_id AND th.archived_at IS NULL
+           WHERE u.id=$1 AND r.owner_id=$2 AND u.status='running'
            FOR UPDATE OF r,u`,
           [turnId, ownerId],
         )
@@ -761,8 +825,8 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         observation,
         previous: prior,
       };
-    });
-    refresh();
+    }, shared);
+    afterCommit(shared ?? pool, refresh);
     return result;
   }
 
@@ -811,14 +875,17 @@ export function createSchedules(dependencies: ScheduleDependencies) {
         const cost = forecast(spent, recorded, target);
         return hasPrice(cost) ? [cost] : [];
       });
-    let fallback: Promise<Array<WorkUsage & { recordedUsd: number }>> | undefined;
+    let fallback: Promise<Array<WorkUsage & { recordedUsd: number; work?: boolean }>> | undefined;
     const recentTurnMedian = async (target: WorkPrice | undefined) => {
-      const samples = (
-        await (fallback ??=
-          dependencies.recentTurnUsage?.(turnId, target !== undefined) ?? Promise.resolve([]))
-      )
-        .map((sample) => forecast(sample, sample.recordedUsd, target))
-        .filter(hasPrice)
+      const recent = await (fallback ??=
+        dependencies.recentTurnUsage?.(turnId, target !== undefined) ?? Promise.resolve([]));
+      const priced = recent.flatMap((sample) => {
+        const cost = forecast(sample, sample.recordedUsd, target);
+        return hasPrice(cost) ? [{ cost, work: sample.work }] : [];
+      });
+      const work = priced.filter((sample) => sample.work);
+      const samples = (work.length ? work : priced)
+        .map((sample) => sample.cost)
         .sort((a, b) => a - b);
       if (!samples.length) return [];
       const middle = Math.floor(samples.length / 2);
@@ -826,6 +893,26 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     };
     const from = now();
     const month = 30 * 86_400_000;
+    const runsPerMonth = (row: ScheduleRow) => {
+      const times: number[] = [];
+      try {
+        while (
+          times.length < 200 &&
+          (times.length < 2 || times.at(-1)! - times[0]! < 365 * 86_400_000)
+        ) {
+          const page = scheduler.previewSchedule(row.cron!, {
+            tz: row.timeZone,
+            count: times.length ? Math.min(20, 200 - times.length) : 2,
+            from: new Date(times.at(-1) ?? from.getTime()),
+          });
+          if (!page.length) break;
+          times.push(...page.map((date) => date.getTime()));
+        }
+      } catch {
+        if (times.length < 2) return null;
+      }
+      return times.length < 2 ? null : ((times.length - 1) * month) / (times.at(-1)! - times[0]!);
+    };
     for (const row of recurring) {
       const target = dependencies.workPricing?.(row.model);
       if (target?.plan || (dependencies.workPricing && !target)) continue;
@@ -837,12 +924,8 @@ export function createSchedules(dependencies: ScheduleDependencies) {
           ? recent
           : await recentTurnMedian(target);
       if (!priced.some((cost) => cost > 0)) continue;
-      const upcoming = scheduler.previewSchedule(row.cron!, { tz: row.timeZone, count: 200, from });
-      const last = upcoming.at(-1)?.getTime();
-      const count =
-        last !== undefined && last - from.getTime() < month
-          ? (upcoming.length * month) / Math.max(last - from.getTime(), 1)
-          : upcoming.filter((date) => date.getTime() - from.getTime() <= month).length;
+      const count = runsPerMonth(row);
+      if (count === null) continue;
       monthly.set(row.id, (priced.reduce((sum, cost) => sum + cost, 0) / priced.length) * count);
     }
     return monthly;
@@ -884,10 +967,9 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     return Promise.all(rows.map((row) => value(row, monthly)));
   }
 
-  async function validateWatch(watch: string[] | null | undefined, kind: string) {
+  async function validateWatch(watch: string[] | null | undefined, client?: PoolClient) {
     if (!watch) return;
-    if (kind !== 'recurring') throw invalid('Only a recurring schedule can watch accounts.');
-    if (!(await dependencies.watchable?.(watch)))
+    if (!(await dependencies.watchable?.(watch, client)))
       throw invalid(
         'One of these accounts has no change signal, so this schedule cannot skip unchanged runs. Save it without watch.',
       );
@@ -906,10 +988,13 @@ export function createSchedules(dependencies: ScheduleDependencies) {
   }
 
   function updateValue(previous: ScheduleRow, input: z.infer<typeof updateSchema>) {
+    const inheritedWatch =
+      previous.kind === 'once' || input.kind === 'once' ? null : previous.watch;
     const next = {
       ...previous,
       ...(input.kind && input.kind !== previous.kind ? { cron: null, runAt: null } : {}),
       ...input,
+      watch: input.watch === undefined ? inheritedWatch : input.watch,
       runAt:
         input.runAt === undefined
           ? input.kind === 'recurring'
@@ -917,7 +1002,11 @@ export function createSchedules(dependencies: ScheduleDependencies) {
             : previous.runAt?.toISOString()
           : input.runAt,
     };
-    validateTiming(next, next.enabled && (input.enabled === true || input.runAt !== undefined));
+    validateTiming(
+      next,
+      next.enabled && (input.enabled === true || input.runAt !== undefined),
+      input.timeZone !== undefined,
+    );
     return next;
   }
 
@@ -955,7 +1044,18 @@ export function createSchedules(dependencies: ScheduleDependencies) {
   }
 
   async function sourceProvenance(client: PoolClient, provenance?: ScheduleProvenance) {
-    if (!provenance?.sourceMessageId) return provenance;
+    if (!provenance?.turnId) return provenance;
+    if (!provenance.sourceMessageId) {
+      const turn = (
+        await client.query(
+          `SELECT 1 FROM turns u JOIN threads th ON th.id=u.thread_id
+           WHERE u.id=$1 AND u.owner_id=$2 AND th.archived_at IS NULL FOR SHARE OF u`,
+          [z.uuid().parse(provenance.turnId), ownerId],
+        )
+      ).rows[0];
+      if (!turn) throw invalid('The schedule instruction is unavailable.');
+      return provenance;
+    }
     const source = (
       await client.query<{ turn_id: string }>(
         `SELECT m.turn_id FROM turns u JOIN messages m ON m.thread_id=u.thread_id AND m.owner_id=u.owner_id
@@ -966,51 +1066,6 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     ).rows[0];
     if (!source) throw invalid('The schedule instruction is unavailable.');
     return { turnId: source.turn_id, sourceMessageId: provenance.sourceMessageId };
-  }
-
-  async function deliveryRoute(
-    client: PoolClient,
-    provenance?: { turnId?: string; sourceMessageId: string | null },
-  ) {
-    if (!provenance?.turnId) return { channel: 'web', sourceId: null };
-    const turnId = z.uuid().parse(provenance.turnId);
-    const sourceMessageId = z.uuid().nullable().parse(provenance.sourceMessageId);
-    const turn = (
-      await client.query<{ channel: string; source: string }>(
-        `SELECT u.channel,u.source FROM turns u JOIN threads th ON th.id=u.thread_id
-         WHERE u.id=$1 AND u.owner_id=$2 AND th.archived_at IS NULL
-           AND ($3::uuid IS NULL OR EXISTS(SELECT 1 FROM messages m
-             WHERE m.id=$3 AND m.turn_id=u.id AND m.owner_id=u.owner_id AND m.role='user'))
-         FOR SHARE OF u`,
-        [turnId, ownerId, sourceMessageId],
-      )
-    ).rows[0];
-    const unavailable = () => invalid('The schedule delivery conversation is unavailable.');
-    if (!turn) throw unavailable();
-    if (turn.channel === 'web') return { channel: 'web', sourceId: null };
-    if (!sourceMessageId) {
-      if (turn.source === 'user') throw unavailable();
-      return { channel: turn.channel, sourceId: null };
-    }
-    const route = (
-      await client.query<{
-        source_id: string;
-        provider: string;
-        account_id: string;
-        sender_id: string;
-      }>(
-        `SELECT i.source_id,i.provider,i.account_id,i.sender_id FROM channel_inbox i
-         WHERE i.state='submitted' AND i.owner_id=$1 AND i.message_id=$2`,
-        [ownerId, sourceMessageId],
-      )
-    ).rows[0];
-    if (!route) throw unavailable();
-    const identity = createHash('sha256')
-      .update(JSON.stringify([route.account_id, route.sender_id]))
-      .digest('hex')
-      .slice(0, 32);
-    if (turn.channel !== `${route.provider}:${identity}`) throw unavailable();
-    return { channel: turn.channel, sourceId: route.source_id };
   }
 
   async function authority(
@@ -1091,22 +1146,13 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       );
   }
 
-  async function duplicate(
-    client: PoolClient,
-    input: ReturnType<typeof validateCreate>,
-    route: { channel: string; sourceId: string | null },
-  ) {
+  async function duplicate(client: PoolClient, input: ReturnType<typeof validateCreate>) {
     await lockKey(client, `schedules:${ownerId}`);
     return (
       await client.query<ScheduleRow>(
         `SELECT ${columns} FROM schedules WHERE owner_id=$1 AND enabled AND kind=$2
            AND cron IS NOT DISTINCT FROM $3 AND run_at IS NOT DISTINCT FROM $4::timestamptz AND time_zone=$5
-           AND watch IS NOT DISTINCT FROM $9::jsonb AND delivery_channel=$8 AND ${
-             route.sourceId
-               ? `channel_source_id IN (SELECT source_id FROM channel_inbox WHERE owner_id=$1
-                    AND thread_id=(SELECT thread_id FROM channel_inbox WHERE source_id=$10 AND owner_id=$1))`
-               : 'channel_source_id IS NULL'
-           }
+           AND watch IS NOT DISTINCT FROM $8::jsonb
            AND (lower(btrim(title))=lower(btrim($6)) OR prompt=$7) ORDER BY created_at LIMIT 1`,
         [
           ownerId,
@@ -1116,9 +1162,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
           input.timeZone,
           input.title,
           input.prompt,
-          route.channel,
           input.watch ? JSON.stringify(input.watch) : null,
-          ...(route.sourceId ? [route.sourceId] : []),
         ],
       )
     ).rows[0];
@@ -1126,13 +1170,12 @@ export function createSchedules(dependencies: ScheduleDependencies) {
 
   async function create(raw: unknown, provenance?: ScheduleProvenance, shared?: PoolClient) {
     const input = validateCreate(raw);
-    await validateWatch(input.watch, input.kind);
+    await validateWatch(input.watch, shared);
     const created = await transaction(async (client) => {
-      const source = await sourceProvenance(client, provenance);
-      const route = await deliveryRoute(client, source);
+      await sourceProvenance(client, provenance);
       assertChange(provenance, input);
       const authorized = await authority(client, input, provenance);
-      const existing = provenance && (await duplicate(client, input, route));
+      const existing = provenance && (await duplicate(client, input));
       if (existing) {
         const updated = input.model
           ? (
@@ -1147,8 +1190,8 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       }
       const saved = (
         await client.query<ScheduleRow>(
-          `INSERT INTO schedules(id,owner_id,title,prompt,kind,cron,run_at,time_zone,delivery_channel,channel_source_id,authority,baseline_observation,watch,model)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING ${columns}`,
+          `INSERT INTO schedules(id,owner_id,title,prompt,kind,cron,run_at,time_zone,authority,baseline_observation,watch,model)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING ${columns}`,
           [
             randomUUID(),
             ownerId,
@@ -1158,8 +1201,6 @@ export function createSchedules(dependencies: ScheduleDependencies) {
             input.cron ?? null,
             input.runAt ?? null,
             input.timeZone,
-            route.channel,
-            route.sourceId,
             authorized ? JSON.stringify(authorized) : null,
             input.baselineObservation
               ? JSON.stringify({ ...input.baselineObservation, checkedAt: now().toISOString() })
@@ -1169,6 +1210,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
           ],
         )
       ).rows[0]!;
+      if (provenance?.turnId) await dependencies.phoneOffer?.saved(client, provenance.turnId);
       return { row: await enqueue(client, saved, nextOccurrence(saved)), existing: false };
     }, shared);
     const { row, existing } = created;
@@ -1197,7 +1239,6 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     z.uuid().parse(id);
     const input = updateSchema.parse(raw);
     if (!Object.keys(input).length) throw invalid('Choose a schedule detail to update.');
-    if (input.watch) await validateWatch(input.watch, input.kind ?? (await read(id)).kind);
     const mutate = input.enabled === false ? retirementTransaction : transaction;
     const row = await mutate(async (client) => {
       const previous = (
@@ -1211,6 +1252,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       if (!previous.enabled && input.enabled === false && Object.keys(input).length === 1)
         return previous;
       const next = updateValue(previous, input);
+      await validateWatch(input.watch, client);
       if (provenance) await sourceProvenance(client, provenance);
       assertChange(provenance, next);
       const fresh = await authority(client, input, provenance);
@@ -1222,12 +1264,16 @@ export function createSchedules(dependencies: ScheduleDependencies) {
             ? mergeOwnerInstructions(previous.authority, fresh)
             : previous.authority;
       await cancelPending(client, previous);
+      const timingChanged = ['kind', 'cron', 'runAt', 'timeZone', 'enabled'].some(
+        (key) => key in input,
+      );
       const saved = (
         await client.query<ScheduleRow>(
           `UPDATE schedules SET title=$3,prompt=$4,kind=$5,cron=$6,run_at=$7,time_zone=$8,
              enabled=$9,authority=$10::jsonb,
              baseline_observation=COALESCE($11::jsonb,baseline_observation),
-             watch=CASE WHEN $12 THEN $13::jsonb ELSE watch END,skipped='[]'::jsonb,revision=revision+1 WHERE id=$1 AND owner_id=$2 RETURNING ${columns}`,
+             watch=$12::jsonb,skipped=CASE WHEN $13 THEN '[]'::jsonb ELSE skipped END,
+             revision=revision+1 WHERE id=$1 AND owner_id=$2 RETURNING ${columns}`,
           [
             id,
             ownerId,
@@ -1242,14 +1288,11 @@ export function createSchedules(dependencies: ScheduleDependencies) {
             input.baselineObservation
               ? JSON.stringify({ ...input.baselineObservation, checkedAt: now().toISOString() })
               : null,
-            'watch' in input,
-            input.watch ? JSON.stringify(input.watch) : null,
+            next.watch ? JSON.stringify(next.watch) : null,
+            timingChanged,
           ],
         )
       ).rows[0]!;
-      const timingChanged = ['kind', 'cron', 'runAt', 'timeZone', 'enabled'].some(
-        (key) => key in input,
-      );
       const updated = await enqueue(
         client,
         saved,
@@ -1263,6 +1306,9 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     }, shared);
     afterCommit(shared ?? pool, () => {
       refresh();
+      void cancelWaitingRun(id).catch((error: unknown) =>
+        logFailure('schedule_run_cancel_failed', error),
+      );
       dependencies.analytics?.({
         event: 'schedule_changed',
         properties: {
@@ -1320,6 +1366,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
       await dependencies.retireScheduleConfirmations?.(client, id, true);
       return row;
     });
+    await cancelWaitingRun(id);
     refresh();
     dependencies.analytics?.({
       event: 'schedule_changed',
@@ -1357,7 +1404,11 @@ export function createSchedules(dependencies: ScheduleDependencies) {
           })?.toISOString() ?? null,
       };
     });
-    app.post('/api/schedules', (request) => create(request.body));
+    app.post('/api/schedules', async (request) => {
+      const schedule = await create(request.body);
+      const phoneOffer = await dependencies.phoneOffer?.offer();
+      return phoneOffer ? { ...schedule, phoneOffer } : schedule;
+    });
     app.patch<{ Params: { id: string } }>('/api/schedules/:id', (request) => {
       const { expectedRevision, ...body } = updateSchema
         .extend({ expectedRevision: z.number().int().nonnegative().optional() })

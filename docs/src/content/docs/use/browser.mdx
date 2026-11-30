@@ -23,23 +23,25 @@ Steps on the way to what you asked for just run, such as a cookie banner, adding
 
 ## Take over the browser
 
-When Nod needs you on a page, it pauses the task and opens its live browser in chat.
+When Nod needs you on a page, such as a website's sign-in, it pauses the task and opens its live browser in chat.
 
 <Steps>
 
-1. Open Nod on the desktop or the web. The live page appears in a **Browser** panel under Nod's message, and the chat scrolls to it. The panel says **You have control** when it is ready.
+1. Open Nod on the desktop or the web. The live page appears in a panel under Nod's message, and the chat scrolls to it. The panel's title shows the page's address, such as **discord.com**, with a lock for a secure page. It says **You have control** when it is ready.
 2. Click, type and scroll on the page. Use **Back** and **Reload** if you need them, or **Enlarge browser** for a bigger view.
 3. When you're finished, select **Return to Nod**. Nod looks at the page to see what you did and carries on. Returning control does not post a message for you.
 
 </Steps>
 
-Select text in the **Browser** panel, then press `Command+C` on macOS or `Ctrl+C` on Windows or Linux to copy it to your computer's clipboard.
+If you typed a password on an HTTPS website, **Save login to Vault** appears after you return control. Select it to save the website's address with the account and password you typed, so Nod can sign in by itself next time. Nothing is saved unless you select it. See [Vault](/trust/vault/#sign-in-on-the-website).
+
+Select text in the browser panel, then press `Command+C` on macOS or `Ctrl+C` on Windows or Linux to copy it to your computer's clipboard.
 
 A task that is waiting for you in its browser shows **Open browser** on its card. If you can't find the panel, ask Nod in chat. A reply to the task closes the panel, and the task continues from what you wrote.
 
 Nod doesn't watch or act while you have the browser. If you started on Telegram or WhatsApp, open Nod to take over, because chat apps can't show the page.
 
-If the view disconnects, Nod keeps the task waiting. Select **Reconnect view** to try again. The browser stays held for up to 30 minutes. After that, Nod can close it to make room for other work, and the page can be lost. Reconnecting does not repeat your last input.
+If the view disconnects, Nod keeps the task waiting. Select **Reconnect view** to try again. The tab stays open while the task waits. Reconnecting does not repeat your last input.
 
 Pointer input follows the page’s zoom level in both the chat and enlarged views and keeps working while the next frame loads.
 
@@ -58,23 +60,26 @@ Solving a challenge is up to the model. Some challenges block automated browsers
 - **Passkeys.** Your passkeys live on your own devices, so Nod's browser can't use them. A passkey request there fails right away instead of opening a prompt you can't see. Use another sign-in method, such as a password saved in Vault.
 - **Approval on your phone.** When a site asks you to approve on another device, Nod tells you what the page says. Then it checks the page every 15 seconds, up to eight times, and continues once the page confirms. It stops if the request is denied or expires, and asks you if the result stays unclear.
 
-## A browser for each job
+## One browser, a tab for each job
 
-The chat, every scheduled or background run and every subagent have their own browser. Each opens one only when it needs it.
+Nod has one browser that remembers your sign-ins, like your own. The chat, each task, each scheduled or background run and each subagent get their own tab. Each opens one only when it needs it.
 
 ```mermaid
 flowchart LR
-  chat[Chat]:::accent --> b1[Chat browser]
-  sub[Subagents] --> b2[A browser each]
-  run[Scheduled run] --> b3[Its own browser]
-  b1 -- Hands over --> you([You]):::accent
+  subgraph browser[Nod's browser: one profile, stays signed in]
+    t1[Chat tab]
+    t2[Task tab]
+    t3[Subagent tabs]
+    t4[Scheduled run tab]
+  end
+  t1 -- Hands over --> you([You]):::accent
 ```
 
 When you ask for several independent things, such as prices from three shops, Nod can split the work between subagents that browse at the same time, then combine what they found.
 
-The chat or a background task can hand its browser to you. Each view belongs to that specific question. **Return to Nod** continues that task in its original channel. Subagents return blockers to the parent. Other browsers are deleted when their work ends.
+The chat or a background task can hand its tab to you. Each view belongs to that specific question. **Return to Nod** continues that task in its original channel. Subagents return blockers to the parent.
 
-Up to four browsers run at once. Other work waits when all four are busy. Nod never closes a browser used in the last five minutes for another job. One idle for longer can be closed, even in the middle of a task, but one waiting for you stays open for 30 minutes.
+A tab stays open while its job runs, even while it waits for you. Popups and new tabs that a website opens belong to the same job, and Nod follows them. They all close when the job ends. The browser keeps your sign-ins and carts, so a later task on the same website doesn't sign in again. Jobs that run at the same time on one website share its cart. If the browser or Nod restarts, each job's tab opens again where it was on its next step, unless its last action had an unclear result.
 
 ## Downloads
 
@@ -88,14 +93,9 @@ Nod downloads files into its workspace, up to 90 MB each, and uploads workspace 
     href="/trust/vault/"
     description="Save a login once. Nod signs in without seeing it."
   />
-  <LinkCard
-    title="Saved browser sessions"
-    href="/trust/browser-sessions/"
-    description="Reuse a signed-in browser on websites you allow."
-  />
 </CardGrid>
 
-After you sign in by hand, Nod may offer **Save login in Vault** for next time.
+When you sign in once, Nod's browser stays signed in for later tasks.
 
 ## Related resources
 

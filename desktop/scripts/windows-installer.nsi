@@ -15,6 +15,8 @@ AutoCloseWindow true
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
 !define MUI_ABORTWARNING
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckInstallDirectory
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -22,13 +24,13 @@ AutoCloseWindow true
 
 Function .onInit
   ${IfNot} ${IsNativeAMD64}
-    MessageBox MB_ICONSTOP "Nod needs Windows 11 on an x64 computer." /SD IDOK
+    MessageBox MB_ICONSTOP "Sorry, Nod requires Windows 11 on an Intel or AMD x64 computer. Windows on Arm is not supported." /SD IDOK
     SetErrorLevel 1
     Abort
   ${EndIf}
   ReadRegStr $0 HKLM "Software\Microsoft\Windows NT\CurrentVersion" "CurrentBuildNumber"
   ${If} $0 < 22000
-    MessageBox MB_ICONSTOP "Nod needs Windows 11 or later." /SD IDOK
+    MessageBox MB_ICONSTOP "Sorry, Nod requires Windows 11 or later." /SD IDOK
     SetErrorLevel 1
     Abort
   ${EndIf}
@@ -57,11 +59,8 @@ Function CheckInstallDirectory
   directory_empty:
     FindClose $0
   directory_ready:
+    SetErrorLevel 0
     ClearErrors
-FunctionEnd
-
-Function .onVerifyInstDir
-  Call CheckInstallDirectory
 FunctionEnd
 
 !macro CLOSE_NOD UN
@@ -95,6 +94,9 @@ Function ${UN}CloseNod
     StrCpy $1 1
     Goto nod_check
   nod_closed:
+  System::Call 'Kernel32::SetEnvironmentVariable(t "NOD_INSTALL_DIR", t "$INSTDIR")i'
+  nsExec::Exec `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter 'Name=''postgres.exe''' | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$env:NOD_INSTALL_DIR + '\', 'OrdinalIgnoreCase') } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
+  Pop $0
   ClearErrors
 FunctionEnd
 !macroend

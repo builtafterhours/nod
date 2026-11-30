@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import type { Presentation } from '../../shared/presentation';
+import { shorten } from '../../shared/text.ts';
 
 type ChartVisual = Extract<Presentation, { type: 'chart' }>;
 type Series = ChartVisual['series'][number];
@@ -75,6 +76,13 @@ function Reading({
       </dl>
     </div>
   );
+}
+
+function measure(visual: ChartVisual) {
+  const label = visual.yLabel?.trim();
+  const unit = visual.unit?.trim();
+  if (!label || !unit) return label || unit;
+  return label.endsWith(')') || label.endsWith(` ${unit}`) ? label : `${label} (${unit})`;
 }
 
 function CartesianChart({ visual }: { visual: ChartVisual }) {
@@ -153,10 +161,9 @@ function CartesianChart({ visual }: { visual: ChartVisual }) {
             ),
           )}
         </div>
-        {(visual.yLabel || visual.unit) && (
+        {(visual.chart === 'line' ? measure(visual) : visual.xLabel) && (
           <span className="chart-measure">
-            {visual.yLabel}
-            {visual.unit && (visual.yLabel ? ` (${visual.unit})` : visual.unit)}
+            {visual.chart === 'line' ? measure(visual) : visual.xLabel}
           </span>
         )}
       </div>
@@ -268,7 +275,8 @@ function CartesianChart({ visual }: { visual: ChartVisual }) {
                 })}
                 {labels.map(
                   (label, index) =>
-                    (index % step === 0 || index === labels.length - 1) && (
+                    (index === labels.length - 1 ||
+                      (index % step === 0 && labels.length - 1 - index >= step)) && (
                       <text
                         key={label}
                         x={x(index)}
@@ -283,7 +291,7 @@ function CartesianChart({ visual }: { visual: ChartVisual }) {
                                 : 'middle'
                         }
                       >
-                        {label.length > 14 ? `${label.slice(0, 12)}…` : label}
+                        {shorten(label, 14)}
                       </text>
                     ),
                 )}
@@ -387,7 +395,11 @@ function CartesianChart({ visual }: { visual: ChartVisual }) {
           </div>
         )}
       </div>
-      {visual.xLabel && <p className="chart-axis-label">{visual.xLabel}</p>}
+      {(visual.chart === 'line' ? visual.xLabel : measure(visual)) && (
+        <p className="chart-axis-label">
+          {visual.chart === 'line' ? visual.xLabel : measure(visual)}
+        </p>
+      )}
       <div className="sr-only">
         <table>
           <caption>{visual.title}</caption>

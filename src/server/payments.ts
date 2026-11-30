@@ -270,7 +270,7 @@ export async function createPayments(
         payment: payment(row),
       },
     );
-    return `The private payment operation did not finish. Card details or the payment may have reached ${site(row.origin)}. Check the order and payment status. Do not repeat this operation.`;
+    return `The private payment operation did not finish. Card details or the payment may have reached ${site(row.origin)}.${error.detail ? ` ${error.detail}` : ''} Check the order and payment status. Do not repeat this operation.`;
   }
 
   async function open(id: string, scope: { threadId?: string; turnId?: string }) {

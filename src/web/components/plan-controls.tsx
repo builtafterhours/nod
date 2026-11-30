@@ -1,6 +1,6 @@
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { ChevronDown, LoaderCircle, Pencil, Plus } from './icons';
-import type { Schedule } from '../../shared/contracts';
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { LoaderCircle, Pencil, Plus } from './icons';
+import type { PhoneOffer, Schedule } from '../../shared/contracts';
 import {
   Button,
   Dialog,
@@ -12,10 +12,12 @@ import {
   Notice,
   Switch,
 } from './ui';
+import { PhoneOfferCard } from './phone-offer';
 import { SearchPicker, type PickerOption } from './search-picker';
 import { TimeZonePicker } from './time-zone-picker';
 import { api, ApiError, errorMessage, requestAccountVersion } from '../lib/api';
 import { pageDataCache } from '../lib/page-data-cache';
+import { navigate } from '../lib/navigation';
 import {
   reconcileSchedule,
   scheduleMatchesPatch,
@@ -46,7 +48,13 @@ async function patchSchedule(id: string, body: Record<string, unknown>) {
   return saved;
 }
 
-type Toast = { id: number; text: string; kind?: 'info' | 'error'; undo?(): void };
+type Toast = {
+  id: number;
+  text: string;
+  kind?: 'info' | 'error';
+  undo?(): void;
+  phoneOffer?: PhoneOffer;
+};
 let toast: Toast | null = null;
 const toastListeners = new Set<() => void>();
 function showToast(value: Toast | null) {
@@ -71,7 +79,7 @@ export function PlanToast() {
     () => null,
   );
   useEffect(() => {
-    if (!value || held || !visible) return;
+    if (!value || held || !visible || value.phoneOffer) return;
     const timer = setTimeout(() => {
       if (toast?.id === value.id) showToast(null);
     }, 6000);
@@ -104,6 +112,14 @@ export function PlanToast() {
             </Button>
           )}
         </Notice>
+      )}
+      {value?.phoneOffer && (
+        <PhoneOfferCard
+          offer={value.phoneOffer}
+          path="form"
+          viewKey={String(value.id)}
+          onAnswered={() => showToast(null)}
+        />
       )}
     </div>
   );
@@ -735,21 +751,24 @@ function TaskScheduleForm({
     setError('');
     let unconfirmed = false;
     try {
-      const saved = await api<Schedule>('/api/schedules', {
-        method: 'POST',
-        body: JSON.stringify({
-          title: draft.title.trim(),
-          prompt: draft.prompt.trim(),
-          kind: 'recurring',
-          cron: scheduleExpression(frequency, time, day),
-          timeZone,
-        }),
-        signal: AbortSignal.timeout(10000),
-      });
+      const { phoneOffer, ...saved } = await api<Schedule & { phoneOffer?: PhoneOffer }>(
+        '/api/schedules',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            title: draft.title.trim(),
+            prompt: draft.prompt.trim(),
+            kind: 'recurring',
+            cron: scheduleExpression(frequency, time, day),
+            timeZone,
+          }),
+          signal: AbortSignal.timeout(10000),
+        },
+      );
       pageDataCache.update<Schedule[]>('/api/schedules', (items) => [saved, ...(items ?? [])]);
       void pageDataCache.refresh('/api/schedules', true);
       if (mounted.current) {
-        showToast({ id: Date.now(), text: `Scheduled ${saved.title}.` });
+        showToast({ id: Date.now(), text: `Scheduled ${saved.title}.`, phoneOffer });
         onCreated();
       }
     } catch (cause) {
@@ -900,7 +919,8 @@ function TaskScheduleForm({
             size="sm"
             onClick={() => {
               void pageDataCache.refresh('/api/schedules', true);
-              onCreated();
+              onClose();
+              navigate('/tasks');
             }}
           >
             View schedules
@@ -934,58 +954,6 @@ export function ScheduleTask({ taskId, onCreated }: { taskId: string; onCreated?
         Schedule task
       </Button>
     </div>
-  );
-}
-
-export function PlanDetails({
-  label,
-  summary,
-  children,
-  actions,
-  open: expanded,
-  onOpenChange,
-}: {
-  label: string;
-  summary?: ReactNode;
-  children: ReactNode;
-  actions?: ReactNode;
-  open?: boolean;
-  onOpenChange?(open: boolean): void;
-}) {
-  const [opened, setOpen] = useState(false);
-  const open = expanded ?? opened;
-  const id = useId();
-  return (
-    <>
-      {!open && summary && <p className="saved-plan-summary">{summary}</p>}
-      <div
-        className="saved-plan-details"
-        id={id}
-        data-open={open}
-        aria-hidden={!open}
-        inert={!open}
-      >
-        <div className="saved-plan-details-content">{children}</div>
-      </div>
-      <div className="saved-plan-footer">
-        <Button
-          variant="ghost"
-          size="sm"
-          className="saved-plan-more"
-          aria-expanded={open}
-          aria-controls={id}
-          aria-label={`${open ? 'Hide' : 'See'} details for ${label}`}
-          onClick={() => {
-            setOpen(!open);
-            onOpenChange?.(!open);
-          }}
-        >
-          {open ? 'Hide details' : 'See details'}
-          <ChevronDown size={16} aria-hidden="true" />
-        </Button>
-        {actions && <div className="saved-plan-actions">{actions}</div>}
-      </div>
-    </>
   );
 }
 

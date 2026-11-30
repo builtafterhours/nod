@@ -1,5 +1,9 @@
 import {
   flightJourneySummary,
+  flightItems,
+  mapFrame,
+  mapPoint,
+  mapTileSize,
   presentationImages,
   presentationInputSchema,
   presentationSchema,
@@ -9,13 +13,14 @@ import {
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
+import type { LookupOptions } from 'node:dns';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { createBrowserProxy } from '../src/providers/agent-browser/network.ts';
+import { createBrowserProxy, publicLookup } from '../src/providers/agent-browser/network.ts';
 import {
   createPublicLinkPreviewProvider,
   requestPublicPreview,
@@ -277,6 +282,90 @@ test('every redirect checks DNS again and requests use the verified address', as
   }
 });
 
+test('card pictures read only the page head, recheck the picture address and map tiles are cached', async () => {
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+    'base64',
+  );
+  const calls: Array<{ url: string; metadata: boolean }> = [];
+  const provider = createPublicLinkPreviewProvider({
+    resolver: async (host) =>
+      host === 'private.example' ? [{ address: '10.0.0.2', family: 4 }] : await addresses(),
+    request: async ({ url, metadata }) => {
+      calls.push({ url: url.href, metadata });
+      if (url.pathname.endsWith('.png'))
+        return { status: 200, headers: { 'content-type': 'image/png' }, body: png };
+      return html(
+        `<meta property="og:image" content="${url.pathname === '/private' ? 'https://private.example/a.png' : '/a.png'}">`,
+      );
+    },
+  });
+  assert.equal((await provider.image!('https://example.com/page'))?.mimeType, 'image/png');
+  assert.deepEqual(calls, [
+    { url: 'https://example.com/page', metadata: true },
+    { url: 'https://example.com/a.png', metadata: false },
+  ]);
+  calls.length = 0;
+  assert.equal(await provider.image!('https://example.com/private'), null);
+  assert.deepEqual(
+    calls.map((call) => call.url),
+    ['https://example.com/private'],
+  );
+  calls.length = 0;
+  assert.ok(await provider.mapTile!(2, -1, 1));
+  assert.ok(await provider.mapTile!(2, 3, 1));
+  assert.deepEqual(
+    calls.map((call) => call.url),
+    ['https://tile.openstreetmap.org/2/3/1.png'],
+  );
+  let hang = true;
+  let waiting = 0;
+  let reached = () => {};
+  let finishTile = () => {};
+  const bothWaiting = new Promise<void>((resolve) => (reached = resolve));
+  const stoppable = createPublicLinkPreviewProvider({
+    resolver: addresses,
+    request: ({ url, signal }) => {
+      if (!hang)
+        return Promise.resolve({
+          status: 200,
+          headers: { 'content-type': 'image/png' },
+          body: png,
+        });
+      if (++waiting === 2) reached();
+      if (url.hostname === 'tile.openstreetmap.org')
+        return new Promise((resolve, reject) => {
+          finishTile = () =>
+            resolve({
+              status: 200,
+              headers: { 'content-type': 'image/png' },
+              body: png,
+            });
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      return new Promise((_, reject) =>
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+      );
+    },
+  });
+  const stop = new AbortController();
+  const second = new AbortController();
+  const started = Date.now();
+  const stopped = stoppable.mapTile!(2, 1, 1, stop.signal);
+  const shared = stoppable.mapTile!(2, 1, 1, second.signal);
+  const picture = stoppable.image!('https://example.com/a.png', stop.signal);
+  await bothWaiting;
+  stop.abort();
+  assert.equal(await stopped, null);
+  assert.equal(await picture, null);
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(await stoppable.mapTile!(2, 1, 1, AbortSignal.abort()), null);
+  finishTile();
+  assert.ok(await shared);
+  hang = false;
+  assert.ok(await stoppable.mapTile!(2, 1, 1));
+});
+
 test('pinned HTTP transport sends no cookies or authorization and stops reading at its byte limit', async () => {
   let seenHost = '';
   const server = createServer((request, reply) => {
@@ -286,8 +375,8 @@ test('pinned HTTP transport sends no cookies or authorization and stops reading 
     assert.equal(request.headers.referer, undefined);
     assert.equal(request.headers['accept-encoding'], 'identity');
     assert.ok(!request.headers.accept?.includes('image/gif'));
-    if (request.url === '/endless') {
-      reply.writeHead(200);
+    if (request.url === '/endless' || request.url === '/picture') {
+      reply.writeHead(200, request.url === '/picture' ? { 'content-type': 'image/png' } : {});
       const send = () => {
         while (!reply.destroyed && reply.write('x'.repeat(16384)));
         if (!reply.destroyed) reply.once('drain', send);
@@ -323,6 +412,16 @@ test('pinned HTTP transport sends no cookies or authorization and stops reading 
         signal: AbortSignal.timeout(2000),
         maxBytes: 1024,
         metadata: false,
+      }),
+      /too large/,
+    );
+    await assert.rejects(
+      requestPublicPreview({
+        url: new URL(`http://unresolvable.example:${port}/picture`),
+        address: '127.0.0.1',
+        signal: AbortSignal.timeout(2000),
+        maxBytes: 1024,
+        metadata: true,
       }),
       /too large/,
     );
@@ -544,6 +643,37 @@ test('the browser proxy refuses private network destinations, including names th
   }
 });
 
+test('connection lookups refuse a name with any private answer, whichever family is requested', async () => {
+  const lookup = (answers: Array<{ address: string; family: number }>, options: LookupOptions) =>
+    new Promise<{ error: Error | null; address: unknown; family: unknown }>((resolve) =>
+      publicLookup(async () => answers)('rebind.example', options, (error, address, family) =>
+        resolve({ error, address, family }),
+      ),
+    );
+  const publicV4 = { address: '93.184.216.34', family: 4 };
+  const publicV6 = { address: '2606:4700:4700::1111', family: 6 };
+  const privateV4 = { address: '10.0.0.5', family: 4 };
+  for (const [answers, options] of [
+    [[privateV4], {}],
+    [[publicV4, privateV4], {}],
+    [[publicV4, privateV4], { all: true }],
+    [[publicV6, privateV4], { family: 6 }],
+    [[{ address: '::1', family: 6 }], {}],
+  ] as const)
+    assert.match(
+      (await lookup([...answers], options)).error?.message ?? '',
+      /Private network/,
+      JSON.stringify([answers, options]),
+    );
+  const single = await lookup([publicV4], {});
+  assert.equal(single.error, null);
+  assert.deepEqual([single.address, single.family], [publicV4.address, 4]);
+  assert.deepEqual((await lookup([publicV4, publicV6], { all: true })).address, [
+    publicV4,
+    publicV6,
+  ]);
+});
+
 test('chat presentations reject unsafe URLs, executable shapes and inconsistent references', () => {
   const common = { version: 1, title: 'Synthetic visual', sources: [] };
   const diagram = {
@@ -584,6 +714,13 @@ test('chat presentations reject unsafe URLs, executable shapes and inconsistent 
   }));
   assert.ok(presentationSchema.safeParse(diagram).success);
   assert.ok(presentationSchema.safeParse(seats).success);
+  const linked = (url: string) =>
+    presentationSchema.parse({ ...diagram, sources: [{ label: 'Email', url }] }).sources[0]!.url;
+  assert.equal(
+    linked('https://mail.google.com/mail/u/0/#all/19a3f0c27be4d115'),
+    'https://mail.google.com/mail/u/0/#all/19a3f0c27be4d115',
+  );
+  assert.equal(linked(`https://example.com/page#${'a'.repeat(64)}`), 'https://example.com/page');
   const apps = { ...common, type: 'apps', services: ['slack', 'google_drive'] };
   assert.ok(presentationSchema.safeParse(apps).success);
   assert.ok(presentationSchema.safeParse({ ...apps, services: [`a${'b'.repeat(79)}`] }).success);
@@ -709,6 +846,9 @@ test('chat presentations reject unsafe URLs, executable shapes and inconsistent 
     'token=synthetic-secret',
     'id_token=synthetic-secret',
     'code=synthetic-secret',
+    'code%3Dsynthetic-secret',
+    'token/synthetic-secret',
+    'password:synthetic-secret',
   ]) {
     const normalized = presentationSchema.parse({
       ...diagram,
@@ -922,6 +1062,16 @@ test('chat presentations reject unsafe URLs, executable shapes and inconsistent 
     }).success,
     false,
   );
+  const dateLine = [
+    { latitude: -16.5, longitude: 179.5 },
+    { latitude: -16.6, longitude: -179.5 },
+  ];
+  const frame = mapFrame(dateLine);
+  assert.ok(frame && frame.zoom >= 6 && frame.x >= 0 && frame.x < 2 ** frame.zoom);
+  for (const location of dateLine) {
+    const left = mapPoint(location, frame.zoom, frame.x).x / mapTileSize - frame.x;
+    assert.ok(left > 0 && left < frame.columns, String(left));
+  }
 });
 
 test('flight journeys preserve every leg and distinguish connections from technical stops', () => {
@@ -1079,8 +1229,66 @@ test('flight journeys preserve every leg and distinguish connections from techni
   assert.equal(presentationInputSchema.safeParse(parsed).success, false);
   for (const status of ['booked', 'option', 'unknown'] as const) {
     const classified: Presentation = { ...parsed, options: [{ ...option, status }] };
-    assert.deepEqual(presentationInputSchema.parse(classified), classified);
+    assert.deepEqual(presentationSchema.parse(classified), classified);
+    assert.equal(presentationInputSchema.safeParse(classified).success, false);
   }
+  const items = presentationInputSchema.parse(
+    flightItems({ ...parsed, options: [{ ...option, status: 'booked' }] }),
+  );
+  if (items.type !== 'items') throw new Error('Expected an items presentation.');
+  const row = items.items[0]!;
+  assert.equal(row.status?.label, 'Booked');
+  assert.equal(row.route?.from.place, 'LIS');
+  assert.equal(row.route?.to.place, 'BKK');
+  assert.deepEqual(row.route?.middle, ['LHR', 'DXB']);
+  assert.match(row.warning ?? '', /Airport change at LHR/);
+  assert.match(row.warning ?? '', /Self-transfer at LHR/);
+  const legs = JSON.stringify([row.journeys, row.facts]);
+  for (const detail of [
+    'ND123',
+    'SA12',
+    'LGW',
+    'DXB',
+    'Return',
+    'One cabin bag',
+    '34h 45m',
+    'Technical stop DOH',
+    '45m',
+    'Change at LHR',
+    '11h 50m',
+    'Self-transfer unknown',
+  ])
+    assert.ok(legs.includes(detail), detail);
+  const returnLeg = flightItems({
+    ...parsed,
+    options: [
+      {
+        ...option,
+        journeys: [
+          { ...option.journeys[0]!, segments: [option.journeys[0]!.segments[2]!] },
+          {
+            id: 'return',
+            label: 'Return',
+            segments: [
+              {
+                airline: 'Marketing Air',
+                departure: { airport: 'BKK', time: '12:00' },
+                arrival: { airport: 'IST', time: '18:00' },
+                connectionAfter: { airportChange: 'no', selfTransfer: 'yes' },
+              },
+              {
+                airline: 'Second Air',
+                departure: { airport: 'IST', time: '21:00' },
+                arrival: { airport: 'LIS', time: '23:30' },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  }).items[0]!;
+  assert.match(returnLeg.warning ?? '', /Return: Self-transfer at IST/);
+  assert.match(presentationText(items), /LIS → 08:00 BKK .*via LHR, DXB/);
   const booked = presentationSchema.parse({
     ...parsed,
     options: [{ ...option, status: 'booked', bookingReference: 'SYNTH42', price: undefined }],
@@ -1308,4 +1516,152 @@ test('charts accept signed finite data and reject ambiguous series or excessive 
     { ...chart, formula: 'fetch("https://example.com")' },
   ])
     assert.equal(presentationSchema.safeParse(value).success, false);
+});
+
+test('facts presentations validate references, copyable items, and public HTTPS action links', () => {
+  const receipt = {
+    version: 1,
+    type: 'facts',
+    title: 'Trattoria Alba · Table for 2',
+    status: { label: 'Confirmed', tone: 'done' },
+    reference: { label: 'Confirmation', value: 'TB-5529' },
+    items: [
+      { label: 'When', value: 'Fri 27 Nov · 19:30' },
+      { label: 'Ticket ID', value: 'RES-90210', copy: true },
+    ],
+    action: {
+      label: 'View booking',
+      url: 'https://tables.example.com/bookings/TB-5529',
+    },
+    sources: [{ label: 'Forkful', url: 'https://tables.example.com/bookings/TB-5529' }],
+  } as const;
+  const parsed = presentationInputSchema.parse(receipt);
+  assert.equal(parsed.type, 'facts');
+  const text = presentationText(parsed);
+  assert.match(text, /Confirmation: TB-5529/);
+  assert.match(text, /View booking: https:\/\/tables\.example\.com\/bookings\/TB-5529/);
+
+  const actionOnly = presentationInputSchema.safeParse({
+    version: 1,
+    type: 'facts',
+    title: 'Shopping cart',
+    sources: [],
+    action: { url: 'https://shop.example.com/cart' },
+  });
+  assert.equal(actionOnly.success, true);
+
+  const appAction = presentationInputSchema.parse({
+    version: 1,
+    type: 'facts',
+    title: 'Morning standup prep',
+    status: { label: 'Active', tone: 'done' },
+    items: [{ label: 'Schedule', value: 'Weekdays at 08:30' }],
+    action: { label: 'Open Scheduled', url: '/tasks' },
+    sources: [],
+  });
+  assert.equal(appAction.type, 'facts');
+  assert.match(
+    presentationText(appAction),
+    /Open Scheduled: https:\/\/nod\.n8n\.io\/docs\/open\/#\/tasks/,
+  );
+
+  const hashAndConfirmActions = [
+    'https://shop.example.com/#/orders/123',
+    'https://tables.example.com/confirm/TB-5529',
+    'https://events.example.com/verify/42?ticket=T-99&booking_code=BK-12',
+  ];
+  for (const href of hashAndConfirmActions) {
+    const ok = presentationInputSchema.parse({
+      version: 1,
+      type: 'facts',
+      title: 'Order confirmed',
+      sources: [],
+      action: { label: 'View order', url: href },
+    });
+    assert.equal(ok.type, 'facts');
+    assert.equal(ok.action?.url, href);
+  }
+
+  for (const bad of [
+    { ...receipt, action: { url: 'http://shop.example.com/cart' } },
+    { ...receipt, action: { url: 'https://localhost/cart' } },
+    { ...receipt, action: { url: 'https://user:pass@shop.example.com/cart' } },
+    { ...receipt, action: { url: 'https://shop.example.com/cart?token=secret123' } },
+    { ...receipt, action: { url: 'https://shop.example.com/reset-password/abc' } },
+    { ...receipt, action: { url: 'https://app.foo.com/#/orders?token=abc123' } },
+    {
+      ...receipt,
+      action: { url: 'https://app.foo.com/#id_token=eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.' },
+    },
+    { ...receipt, action: { url: `https://app.foo.com/#/magic/${'a'.repeat(64)}` } },
+    { ...receipt, action: { url: 'https://app.foo.com/#login' } },
+    { ...receipt, action: { url: 'https://app.foo.com/#reset-password/abc' } },
+    { ...receipt, action: { url: '/api/artifacts/secret' } },
+    { ...receipt, action: { url: '/browser' } },
+    { ...receipt, reference: { label: 'Ref', value: '   ' } },
+    { ...receipt, reference: { label: 'Ref', value: 'R'.repeat(81) } },
+    { version: 1, type: 'facts', title: 'Empty', sources: [] },
+  ])
+    assert.equal(presentationInputSchema.safeParse(bad).success, false, JSON.stringify(bad));
+});
+
+test('the browser proxy refuses a WebSocket upgrade to a private destination', async () => {
+  let reached = 0;
+  const sockets = new Set<import('node:stream').Duplex>();
+  const server = createServer(() => {
+    reached++;
+  });
+  server.on('upgrade', (_request, socket) => {
+    reached++;
+    sockets.add(socket);
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n',
+    );
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = (server.address() as { port: number }).port;
+  const guarded = createBrowserProxy({
+    resolver: async () => [{ address: '192.168.1.10', family: 4 }],
+  });
+  const open = createBrowserProxy({ privateNetwork: true });
+  const upgrade = async (proxy: ReturnType<typeof createBrowserProxy>, target: string) => {
+    const { hostname, port: proxyPort } = new URL(await proxy.url());
+    const sent = request({
+      host: hostname,
+      port: proxyPort,
+      method: 'GET',
+      path: target,
+      headers: { host: new URL(target).host, connection: 'Upgrade', upgrade: 'websocket' },
+    });
+    const answer = Promise.race([
+      once(sent, 'upgrade').then(([, socket]) => {
+        (socket as import('node:net').Socket).destroy();
+        return 101;
+      }),
+      once(sent, 'response').then(([reply]) => {
+        (reply as import('node:http').IncomingMessage).resume();
+        return (reply as import('node:http').IncomingMessage).statusCode;
+      }),
+    ]);
+    sent.end();
+    return answer;
+  };
+  try {
+    for (const target of [
+      `http://127.0.0.1:${port}/ws`,
+      `http://localhost:${port}/ws`,
+      `http://rebind.example:${port}/ws`,
+    ])
+      assert.equal(await upgrade(guarded, target), 400, target);
+    assert.equal(reached, 0);
+    assert.equal(await upgrade(open, `http://127.0.0.1:${port}/ws`), 101);
+    assert.equal(reached, 1);
+  } finally {
+    await guarded.dispose();
+    await open.dispose();
+    for (const socket of sockets) socket.destroy();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

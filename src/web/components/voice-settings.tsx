@@ -4,7 +4,7 @@ import type { SpeechVoice } from '../../shared/speech';
 import { useModels } from '../hooks/use-models';
 import { usePageData } from '../hooks/use-page-data';
 import { useVoiceRecorder } from '../hooks/use-voice-recorder';
-import { api, apiResponse, errorMessage } from '../lib/api';
+import { api, apiResponse, errorMessage, responseError } from '../lib/api';
 import { desktopSettingsAvailable } from '../lib/desktop';
 import { savePreferences } from '../lib/preferences';
 import { CircleCheck } from './icons';
@@ -79,6 +79,7 @@ export function VoiceSettings({ onBusyChange }: { onBusyChange(busy: boolean): v
       audio.current.pause();
       audio.current.removeAttribute('src');
       audio.current.load();
+      audio.current.remove();
     }
     audio.current = null;
     if (previewUrl.current) URL.revokeObjectURL(previewUrl.current);
@@ -267,15 +268,15 @@ export function VoiceSettings({ onBusyChange }: { onBusyChange(busy: boolean): v
         body: JSON.stringify({ voice: voiceId, locale: navigator.language }),
         signal: controller.signal,
       });
-      if (!response.ok) {
-        const body = await response.json();
-        throw new Error(body.error || 'The voice preview could not play. Try again.');
-      }
+      if (!response.ok) throw await responseError(response);
       const blob = await response.blob();
       controller.signal.throwIfAborted();
       const url = URL.createObjectURL(blob);
       previewUrl.current = url;
       const player = new Audio(url);
+      player.hidden = true;
+      player.setAttribute('aria-hidden', 'true');
+      document.body.append(player);
       audio.current = player;
       player.onended = stop;
       player.onerror = () => {

@@ -1,0 +1,71 @@
+---
+title: Windows desktop
+description: How the Windows app starts and updates, where its files live, and where to begin when you build, test, or debug it.
+sidebar:
+  label: Overview
+  order: 1
+---
+
+The Windows app runs Nod's workspace and browser inside WSL 2, the Linux system built into Windows. You can't run it on a Mac or on Linux, so you build, test, and debug it on GitHub's Windows runners.
+
+:::tip[Setting up Nod on your own PC?]
+See [Install the desktop app](/get-started/install-desktop/) and [Troubleshooting](/deploy/troubleshooting/).
+:::
+
+## In this section
+
+- [Debug a Windows problem](/windows/debug/): find the step that failed, match it to a known cause, and reproduce it.
+- [Test on Windows runners](/windows/runners/): run CI on your branch, try something on a probe branch, and build your branch on a runner.
+
+## Words used in this section
+
+| Word               | Meaning                                                                                                                                         |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Profile            | Nod's data folder, `%APPDATA%\nod\profiles\local`.                                                                                              |
+| Background service | Nod's server, which runs as its own process. The code calls it the engine.                                                                      |
+| Private computer   | Nod's own WSL distribution, named `nod-<id>`. Docker runs the [workspace and browser](/how-it-works/sandbox-and-browser/) containers inside it. |
+| Runtime pack       | `nod-Runtime-win32-x64.tar.gz`, the Linux system, tools, and container images that Nod installs as the private computer.                        |
+
+## How the Windows app starts
+
+```mermaid
+flowchart TD
+  app[nod.exe]:::accent --> db[(PostgreSQL)]
+  db --> engine[Background service]
+  db --> wsl{{WSL 2 ready?}}
+  engine --> chat[Chat]:::go
+  wsl -- no --> install[Install WSL]:::stop
+  wsl -- yes --> computer[Private computer]
+  computer --> containers[Workspace and browser]:::go
+```
+
+1. **The database opens first.** PostgreSQL runs on Windows itself, in the profile's `database` folder, and listens only on `127.0.0.1`.
+2. **The background service starts.** On a profile that's already set up, chat opens when it's ready. The first start after an install or update is the slowest, because Microsoft Defender scans each file the service loads.
+3. **The private computer gets ready at the same time.** Nod checks WSL, then locks the profile folder so only the user, SYSTEM, and Administrators can open it. On first setup, Nod installs the runtime pack as the private computer. Later starts reuse it. Docker then starts the workspace and browser containers. Tools that need them wait until they're ready.
+4. **Without WSL, chat still works.** Nod starts installing WSL once by itself. Windows asks for administrator approval, and the PC must restart. If that fails or the user declines, the error screen offers **Install WSL**.
+
+## How updates install
+
+Nod downloads the new installer, plus the runtime pack if it changed, and checks that n8n GmbH signed the installer. The update installs when the user selects **Restart to update**, quits Nod, or leaves it idle. Nod quits, a hidden PowerShell runs the installer silently over the current install, and Nod opens again after **Restart to update**.
+
+The profile and the private computer stay. A changed runtime pack updates the private computer on the next start.
+
+## Where things live
+
+| What                | Where                                                                                             | Code                                                                                                                                                                                    |
+| ------------------- | ------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| App                 | `%LOCALAPPDATA%\Programs\nod`, by default                                                         | [`windows-installer.nsi`](https://github.com/n8n-io/nod/blob/main/desktop/scripts/windows-installer.nsi)                                                                                |
+| Profile             | `%APPDATA%\nod\profiles\local`                                                                    | [`protect-profile.ps1`](https://github.com/n8n-io/nod/blob/main/desktop/runtime/protect-profile.ps1)                                                                                    |
+| Startup log         | `logs\startup.log` in the profile                                                                 | [`main.mjs`](https://github.com/n8n-io/nod/blob/main/desktop/main/main.mjs)                                                                                                             |
+| Database            | `database` in the profile                                                                         | [`database.mjs`](https://github.com/n8n-io/nod/blob/main/desktop/runtime/database.mjs)                                                                                                  |
+| PostgreSQL programs | `resources\engine\postgres\bin` in the app folder                                                 | [`build-windows.mjs`](https://github.com/n8n-io/nod/blob/main/desktop/scripts/build-windows.mjs)                                                                                        |
+| Private computer    | Its disk, `ext4.vhdx`, is under `desktop-runtime` in the profile, or in the folder the user chose | [`windows.mjs`](https://github.com/n8n-io/nod/blob/main/desktop/runtime/windows.mjs) and [`windows-guest.py`](https://github.com/n8n-io/nod/blob/main/desktop/runtime/windows-guest.py) |
+| Downloaded updates  | `%LOCALAPPDATA%\nod\updates`                                                                      | [`windows-update.mjs`](https://github.com/n8n-io/nod/blob/main/desktop/main/windows-update.mjs)                                                                                         |
+
+The `<id>` in `nod-<id>` is the first 12 characters of a hash of the profile path, so each profile gets its own private computer.
+
+## Related resources
+
+- [Desktop app](/deploy/desktop-app/#windows)
+- [Desktop releases](/contribute/desktop-releases/)
+- [Troubleshooting](/deploy/troubleshooting/)

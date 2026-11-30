@@ -38,6 +38,7 @@ import {
   createSettingsStore,
   desktopContentPolicy,
   serverOrigin,
+  serverToken,
   setupResource,
 } from '../main/settings.mjs';
 import { createDesktopAnalytics } from '../main/analytics.mjs';
@@ -49,7 +50,7 @@ import { saveArtifactDownload } from '../main/downloads.mjs';
 import { createArtifactFiles } from '../main/artifact-files.mjs';
 import { createDesktopLifecycle, startupErrorDetails } from '../main/lifecycle.mjs';
 import { createMacEncryption } from '../main/mac-encryption.mjs';
-import { waitFor } from '../runtime/index.mjs';
+import { computerNames, waitFor } from '../runtime/index.mjs';
 import { appOpenPath } from '../main/app-links.mjs';
 import { trustSystemCertificates } from '../main/system-certificates.mjs';
 import { createStartupFeedbackClient } from '../main/feedback-client.mjs';
@@ -109,9 +110,11 @@ test('external app links can only open named screens without action data', () =>
 });
 import {
   createDesktopUpdater,
+  createNoticeUpdater,
   createUpdateSource,
   startDesktopUpdateChecks,
 } from '../main/updates.mjs';
+import { createFlatpakUpdater } from '../main/flatpak-update.mjs';
 import { clearInstalledWindowsUpdates } from '../main/windows-update.mjs';
 import {
   protectWindowsProfile,
@@ -337,109 +340,207 @@ test('desktop link context menus copy the address with or without selected text'
   assert.deepEqual(copied, [linkURL, linkURL]);
 });
 
-test('storage starts the normal backend before workspace readiness and quit closes it before the runtime', async () => {
-  const storage = deferred();
-  const resources = deferred();
-  const listening = deferred();
-  const events = [];
-  const computer = { close: async () => events.push('computer closed') };
-  const lifecycle = createDesktopLifecycle({
-    prepareRuntime: async ({ onStorageReady }) => {
-      events.push('storage starting');
-      await storage.promise;
-      await onStorageReady(computer);
-      listening.resolve();
-      await resources.promise;
-      return computer;
+function syntheticDatabase(events = [], pendingMove = false) {
+  const database = {
+    url: 'postgresql://nod:synthetic@127.0.0.1:1/nod',
+    password: 'synthetic',
+    pendingMove,
+    moved: async () => {
+      database.pendingMove = false;
     },
-    validateStart: async () => {},
-    startEngine: async ({ runtime, pending }) => {
-      assert.equal(runtime, computer);
-      events.push(pending ? 'backend listening' : 'runtime ready');
-    },
-    stopEngine: async () => events.push('engine stopped'),
-    onRuntimeStatus: () => {},
-  });
-  const running = lifecycle.start();
-  assert.equal(running, lifecycle.start());
-  await new Promise(setImmediate);
-  assert.deepEqual(events, ['storage starting']);
-  storage.resolve();
-  await listening.promise;
-  assert.equal(lifecycle.busy, true);
-  assert.deepEqual(events, ['storage starting', 'backend listening']);
-  resources.resolve();
-  await running;
-  assert.deepEqual(events, ['storage starting', 'backend listening', 'runtime ready']);
-  const stopped = lifecycle.close();
-  assert.equal(stopped, lifecycle.close());
-  await stopped;
-  assert.deepEqual(events.slice(-2), ['engine stopped', 'computer closed']);
+    close: async () => events.push('database closed'),
+  };
+  return database;
+}
+
+test('runtime warmup holds the engine until local setup is chosen and never waits for the computer', async () => {
+  for (const allowed of [false, true]) {
+    const database = syntheticDatabase();
+    const computer = deferred();
+    const engines = [];
+    const lifecycle = createDesktopLifecycle({
+      openDatabase: async () => database,
+      prepareRuntime: async () => computer.promise,
+      validateStart: async () => {},
+      startEngine: async (options) => engines.push(options.database),
+      stopEngine: async () => {},
+      onRuntimeStatus: () => {},
+    });
+    if (allowed) lifecycle.allowEngine();
+    const warming = lifecycle.warmup();
+    for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+    assert.deepEqual(engines, allowed ? [database] : []);
+    await lifecycle.start();
+    assert.deepEqual(engines, allowed ? [database, database] : [database]);
+    assert.equal(lifecycle.busy, true);
+    computer.resolve({ environment: {}, close: async () => {} });
+    await warming;
+    await lifecycle.close();
+  }
 });
 
-test('failed runtime preparation waits for explicit retry and keeps the successful computer', async () => {
+test('a failed computer leaves the engine running and is retried only on an explicit retry', async () => {
+  const computers = [deferred(), deferred()];
+  const engines = [];
+  const statuses = [];
+  const runtimes = [];
   let attempts = 0;
-  let engineStarts = 0;
   const lifecycle = createDesktopLifecycle({
-    prepareRuntime: async () => {
-      if (++attempts === 1)
-        throw Object.assign(new Error('Runtime required'), { code: 'RUNTIME_ARCHIVE_REQUIRED' });
-      return { close: async () => {} };
-    },
+    openDatabase: async () => syntheticDatabase(),
+    prepareRuntime: async () => computers[attempts++].promise,
     validateStart: async () => {},
-    startEngine: async () => {
-      if (++engineStarts === 1) throw new Error('Engine unavailable');
-    },
+    startEngine: async () => engines.push('engine'),
     stopEngine: async () => {},
-    onRuntimeStatus: () => {},
+    onRuntimeStatus: (value) => statuses.push(value.phase),
+    onRuntime: (value) => runtimes.push(value),
   });
-  await assert.rejects(lifecycle.warmup());
-  await assert.rejects(lifecycle.start());
-  assert.equal(attempts, 1);
-  assert.equal(engineStarts, 0);
-  await assert.rejects(lifecycle.start({ retry: true }));
-  assert.equal(attempts, 2);
-  assert.equal(engineStarts, 1);
+  const failure = Object.assign(new Error('Synthetic computer failure'), {
+    code: 'NOD_WSL_REQUIRED',
+  });
+  const warming = lifecycle.warmup();
   await new Promise(setImmediate);
-  assert.equal(engineStarts, 1);
+  computers[0].reject(failure);
+  await assert.rejects(warming, failure);
+  assert.deepEqual(runtimes, [{ error: failure }]);
+  assert.equal(statuses.at(-1), 'error');
+  await lifecycle.start();
+  await new Promise(setImmediate);
+  assert.deepEqual(engines, ['engine']);
+  assert.equal(attempts, 1);
+  assert.equal(lifecycle.busy, false);
   await lifecycle.start({ retry: true });
+  await new Promise(setImmediate);
+  assert.deepEqual(engines, ['engine', 'engine']);
   assert.equal(attempts, 2);
-  assert.equal(engineStarts, 2);
+  assert.equal(lifecycle.busy, true);
+  const environment = { DOCKER_HOST: 'unix://synthetic-docker' };
+  computers[1].resolve({ environment, close: async () => {} });
+  await new Promise(setImmediate);
+  assert.deepEqual(runtimes.at(-1), { environment });
+  assert.equal(statuses.at(-1), 'ready');
+  await lifecycle.start({ retry: true });
+  await new Promise(setImmediate);
+  assert.equal(attempts, 2);
   await lifecycle.close();
 });
 
-test('quit aborts and waits for late runtime completion without starting an engine', async () => {
-  const gate = deferred();
-  const started = deferred();
-  const events = [];
-  let signal;
+test('a pending data move holds the engine until the computer moves it, and a failed move fails start until an explicit retry', async () => {
+  const database = syntheticDatabase([], true);
+  const moves = [deferred(), deferred()];
+  const workspace = deferred();
+  const engines = [];
+  let attempts = 0;
   const lifecycle = createDesktopLifecycle({
+    openDatabase: async () => database,
     prepareRuntime: async (options) => {
-      signal = options.signal;
-      started.resolve();
-      return gate.promise;
+      assert.equal(options.database, database);
+      await moves[attempts++].promise;
+      await options.database.moved();
+      await options.onMoved();
+      await workspace.promise;
+      return { environment: {}, close: async () => {} };
     },
     validateStart: async () => {},
-    startEngine: async () => assert.fail('Quit must fence engine startup.'),
-    stopEngine: async () => events.push('engine stopped'),
-    onRuntimeStatus: (value) => events.push(value.phase),
+    startEngine: async () => engines.push('engine'),
+    stopEngine: async () => {},
+    onRuntimeStatus: () => {},
   });
-  const starting = lifecycle.start();
-  const rejected = assert.rejects(starting);
-  await started.promise;
-  const closing = lifecycle.close();
-  assert.equal(signal.aborted, true);
+  const failure = Object.assign(new Error('Synthetic move failure'), {
+    code: 'NOD_DATABASE_MOVE_FAILED',
+  });
+  const first = lifecycle.start();
   await new Promise(setImmediate);
-  assert.ok(!events.includes('engine stopped'));
-  gate.resolve({ close: async () => events.push('computer closed') });
-  await Promise.all([closing, rejected]);
-  assert.ok(events.includes('computer closed'));
+  assert.equal(attempts, 1);
+  assert.deepEqual(engines, []);
+  moves[0].reject(failure);
+  await assert.rejects(first, failure);
+  assert.equal(database.pendingMove, true);
+  await assert.rejects(lifecycle.start(), failure);
+  assert.equal(attempts, 1);
+  const retried = lifecycle.start({ retry: true });
+  await new Promise(setImmediate);
+  assert.equal(attempts, 2);
+  assert.deepEqual(engines, []);
+  moves[1].resolve();
+  await retried;
+  assert.deepEqual(engines, ['engine']);
+  assert.equal(lifecycle.busy, true);
+  workspace.resolve();
+  await lifecycle.close();
+});
+
+test('quit fences engine start and closes the engine, then the computer, then the database', async () => {
+  for (const scenario of ['database opening', 'computer preparing', 'running']) {
+    const events = [];
+    const database = syntheticDatabase(events);
+    const opening = deferred();
+    const preparing = deferred();
+    let signal;
+    const lifecycle = createDesktopLifecycle({
+      openDatabase: async () => {
+        if (scenario === 'database opening') await opening.promise;
+        return database;
+      },
+      prepareRuntime: async (options) => {
+        signal = options.signal;
+        if (scenario === 'computer preparing') await preparing.promise;
+        return { environment: {}, close: async () => events.push('computer closed') };
+      },
+      validateStart: async () => {},
+      startEngine: async () => {
+        assert.equal(scenario, 'running', 'Quit must fence engine startup.');
+        events.push('engine started');
+      },
+      stopEngine: async () => events.push('engine stopped'),
+      onRuntimeStatus: () => {},
+      onRuntime: (value) => events.push(value.error ? 'computer failed' : 'computer ready'),
+    });
+    let started;
+    if (scenario === 'running') await lifecycle.start();
+    else if (scenario === 'database opening')
+      started = assert.rejects(lifecycle.start(), /Nod is closing/);
+    else started = assert.rejects(lifecycle.warmup(), /Nod is closing/);
+    await new Promise(setImmediate);
+    const closing = lifecycle.close();
+    assert.equal(closing, lifecycle.close());
+    if (scenario === 'computer preparing') assert.equal(signal.aborted, true);
+    if (scenario !== 'running') {
+      await new Promise(setImmediate);
+      assert.deepEqual(events, []);
+      opening.resolve();
+      preparing.resolve();
+    }
+    await Promise.all([closing, started]);
+    assert.deepEqual(
+      events,
+      {
+        'database opening': ['engine stopped', 'database closed'],
+        'computer preparing': ['engine stopped', 'computer closed', 'database closed'],
+        running: [
+          'engine started',
+          'computer ready',
+          'engine stopped',
+          'computer closed',
+          'database closed',
+        ],
+      }[scenario],
+    );
+    assert.throws(() => lifecycle.start(), /Nod is closing/);
+  }
 });
 
 test('failed computer shutdown retains the runtime and permits an explicit retry', async () => {
   let stops = 0;
+  let databaseCloses = 0;
   const lifecycle = createDesktopLifecycle({
+    openDatabase: async () => ({
+      ...syntheticDatabase(),
+      close: async () => {
+        databaseCloses++;
+      },
+    }),
     prepareRuntime: async () => ({
+      environment: {},
       close: async () => {
         if (++stops === 1) throw new Error('Computer did not stop');
       },
@@ -450,39 +551,13 @@ test('failed computer shutdown retains the runtime and permits an explicit retry
     onRuntimeStatus: () => {},
   });
   await lifecycle.warmup();
-  await assert.rejects(lifecycle.close());
+  await assert.rejects(lifecycle.close(), /Computer did not stop/);
   assert.throws(() => lifecycle.start());
   await lifecycle.close();
   assert.equal(stops, 2);
   await lifecycle.close();
   assert.equal(stops, 2);
-});
-
-test('runtime warmup holds the engine until local setup is chosen', async () => {
-  for (const allowed of [false, true]) {
-    let engineStarts = 0;
-    const lifecycle = createDesktopLifecycle({
-      prepareRuntime: async ({ onStorageReady }) => {
-        const runtime = { close: async () => {} };
-        await onStorageReady(runtime);
-        return runtime;
-      },
-      validateStart: async () => {},
-      startEngine: async () => {
-        engineStarts++;
-      },
-      stopEngine: async () => {},
-      onRuntimeStatus: () => {},
-    });
-    if (allowed) lifecycle.allowEngine();
-    const warming = lifecycle.warmup();
-    for (let i = 0; i < 5; i++) await new Promise(setImmediate);
-    assert.equal(engineStarts, allowed ? 1 : 0);
-    await lifecycle.start();
-    await warming;
-    assert.equal(engineStarts, 2);
-    await lifecycle.close();
-  }
+  assert.equal(databaseCloses, 1);
 });
 
 async function runningDesktop(
@@ -491,10 +566,12 @@ async function runningDesktop(
   {
     allowStart = false,
     reportReady = true,
+    openDialog = async () => ({ canceled: true, filePaths: [] }),
     now = Date.now,
     initialState = 'running',
     storedProfile,
     enginePort = 4310,
+    openDatabase,
     prepareRuntime,
     nativePageLoaded,
     enginePageLoaded,
@@ -518,6 +595,7 @@ async function runningDesktop(
     trustCertificates = () => {},
     version = '0.0.0-test',
     argv = [],
+    onBattery = () => false,
     prompt = () => assert.fail('No restart prompt is needed.'),
     reveal = () => assert.fail('No file should be revealed.'),
     openExternal,
@@ -555,10 +633,12 @@ async function runningDesktop(
       senderFrame: window.webContents.mainFrame,
     });
   const notifications = [];
+  const clipboardText = [];
   const appEvents = new EventEmitter();
   const externalURLs = [];
   const trashed = [];
   const blockers = new Map();
+  const systemHolds = [];
   let blockerId = 0;
   const updateMenu = {};
   const restartMenu = {};
@@ -571,6 +651,10 @@ async function runningDesktop(
   let permissionCheck;
   let permissionRequest;
   const appSessions = new Map();
+  const timeout = setTimeout;
+  const healthPollDelay = 300;
+  const keyStatusDelay = 50;
+  let healthWaits = 0;
   const fromPartition = (partition) => {
     if (!appSessions.has(partition)) {
       const appSession = Object.assign(new EventEmitter(), {
@@ -608,6 +692,7 @@ async function runningDesktop(
     startupStatusFacts,
     startupEventFacts,
     startupErrorFacts,
+    computerNames,
     app: {
       on: (name, listener) => appEvents.on(name, listener),
       once: (name, listener) => appEvents.once(name, listener),
@@ -615,6 +700,7 @@ async function runningDesktop(
       isPackaged: packaged,
       commandLine: { removeSwitch() {} },
       setName() {},
+      setAppUserModelId() {},
       setPath: (name, path) => paths.set(name, path),
       getPath: (name) => paths.get(name) || dirname(storage.path),
       getVersion: () => version,
@@ -671,7 +757,10 @@ async function runningDesktop(
       getDisplayMatching: () => displays[0],
     },
     protocol: { registerSchemesAsPrivileged() {} },
-    dialog: { showMessageBox: async (options) => prompt(options) },
+    dialog: {
+      showMessageBox: async (options) => prompt(options),
+      showOpenDialog: async () => openDialog(),
+    },
     Menu: {
       getApplicationMenu: () => ({
         getMenuItemById: (id) => (id === 'desktop-restart' ? restartMenu : updateMenu),
@@ -697,6 +786,7 @@ async function runningDesktop(
     fileURLToPath,
     pathToFileURL,
     homedir,
+    uptime: () => 7200,
     mkdir,
     appendFile: appendDiagnostic,
     readFile: (file, ...args) =>
@@ -719,7 +809,11 @@ async function runningDesktop(
     AbortController,
     AbortSignal,
     Date: Object.assign(class extends Date {}, { now }),
-    setTimeout,
+    setTimeout: (callback, delay, ...args) => {
+      if (delay === healthPollDelay) healthWaits += 1;
+      const shortened = delay === healthPollDelay || delay === keyStatusDelay;
+      return timeout(callback, shortened ? 1 : delay, ...args);
+    },
     clearTimeout,
     macInstallerRunning: installerRunning,
     fetch: async (resource, options) => {
@@ -741,6 +835,7 @@ async function runningDesktop(
     createSettingsStore: () => storage.store,
     createMacEncryption,
     serverOrigin,
+    serverToken,
     setupResource,
     desktopContentPolicy,
     createHash,
@@ -764,17 +859,23 @@ async function runningDesktop(
     createDesktopLifecycle: (options) =>
       createDesktopLifecycle({
         ...options,
+        openDatabase: async (options) => {
+          await mkdir(join(paths.get('userData'), 'profiles', 'local'), { recursive: true });
+          return openDatabase ? openDatabase(options) : syntheticDatabase();
+        },
         prepareRuntime: async (options) => {
           await mkdir(join(paths.get('userData'), 'profiles', 'local'), { recursive: true });
           if (prepareRuntime) return prepareRuntime(options);
-          const runtime = { env: {} };
-          await options.onStorageReady?.(runtime);
-          return runtime;
+          return { environment: {} };
         },
       }),
     nativeTheme: { shouldUseDarkColors: false },
     safeStorage: storage.encryption,
     Notification: class extends EventEmitter {
+      constructor(options) {
+        super();
+        this.options = options;
+      }
       static isSupported() {
         return typeof notificationsSupported === 'function'
           ? notificationsSupported()
@@ -788,6 +889,12 @@ async function runningDesktop(
         this.emit('close');
       }
     },
+    clipboard: { writeText: (text) => clipboardText.push(text) },
+    powerMonitor: { isOnBatteryPower: () => onBattery() },
+    createSystemAwake: () => ({
+      set: (hold) => systemHolds.push(hold),
+      close: () => systemHolds.push('closed'),
+    }),
     powerSaveBlocker: {
       start: (type) => {
         blockers.set(++blockerId, type);
@@ -796,10 +903,6 @@ async function runningDesktop(
       stop: (id) => {
         assert.ok(blockers.delete(id), 'Only an active blocker can stop.');
       },
-    },
-    MessageChannelMain: class {
-      port1 = { end: 'engine' };
-      port2 = { end: 'helper' };
     },
     utilityProcess: {
       fork(file, args, options) {
@@ -822,26 +925,13 @@ async function runningDesktop(
           setImmediate(() => helper.emit('message', { ready: true }));
           return helper;
         }
-        if (/[\\/]onepassword\.mjs$/.test(file)) {
-          const helper = Object.assign(new EventEmitter(), { file, args, options, sent: [] });
-          helper.postMessage = (message, transfer) => helper.sent.push({ message, transfer });
-          helper.kill = () => {
-            helper.killed = true;
-          };
-          helpers.push(helper);
-          return helper;
-        }
         assert.ok(allowStart, 'The healthy engine must not restart.');
         assert.ok(Object.values(options.env).every((value) => typeof value === 'string'));
         const child = new EventEmitter();
         assert.ok(file.endsWith('/engine.mjs') || file.endsWith('\\engine.mjs'));
         child.kind = 'engine';
         child.sent = [];
-        child.transfers = [];
-        child.postMessage = (message, transfer) => {
-          child.sent.push(message);
-          if (transfer) child.transfers.push({ message, transfer });
-        };
+        child.postMessage = (message) => child.sent.push(message);
         child.environment = options.env;
         child.port = options.env.PORT;
         child.stdout = { resume() {} };
@@ -859,6 +949,7 @@ async function runningDesktop(
       },
     },
     BrowserWindow: class extends EventEmitter {
+      static fromWebContents() {}
       constructor(options = {}) {
         super();
         this.sent = [];
@@ -967,12 +1058,19 @@ async function runningDesktop(
         this.bounds = { ...bounds };
       }
       setBackgroundColor() {}
-      setTitleBarOverlay() {}
+      setTitleBarOverlay(overlay) {
+        if (!this.options.titleBarOverlay) throw new Error('Titlebar overlay is not enabled');
+        this.overlay = overlay;
+      }
       destroy() {
         this.destroyed = true;
         this.visible = false;
         this.focused = false;
         this.emit('closed');
+      }
+      close() {
+        this.emit('close');
+        this.destroy();
       }
     },
   };
@@ -985,6 +1083,7 @@ async function runningDesktop(
       /^const \{ startupStatusFacts, startupEventFacts, startupErrorFacts \} = await import\([\s\S]*?\);\n/m,
       '',
     )
+    .replace(/^  const \{ computerNames \} = await import\([\s\S]*?\);\n/m, '')
     .replaceAll(
       'import.meta.url',
       JSON.stringify(new URL('../main/main.mjs', import.meta.url).href),
@@ -1006,12 +1105,12 @@ async function runningDesktop(
     appLinksReady = true;
     engine = {};
     enginePreferencesReady = true;
-    engineRuntimeReady = true;
+    engineReady = true;
     engineOrigin = ${JSON.stringify(`http://127.0.0.1:${enginePort}`)};
     engineBound = true;
     onboardingCompleted = true;
     status.phase = 'ready';
-    ${initialState === 'running' ? '' : "engine = undefined; enginePreferencesReady = false; engineRuntimeReady = false; engineOrigin = ''; engineBound = false; onboardingCompleted = false; status.phase = 'idle';"}
+    ${initialState === 'running' ? '' : "engine = undefined; enginePreferencesReady = false; engineReady = false; engineOrigin = ''; engineBound = false; onboardingCompleted = false; status.phase = 'idle';"}
     configureAppSession();
     ${source.slice(source.indexOf("      ipcMain.handle('nod:renderer-ready'"), source.indexOf("      ipcMain.handle('nod:feedback:context'"))}
     ${source.slice(source.indexOf("      ipcMain.handle('nod:feedback:context'"), source.indexOf("      ipcMain.handle('nod:preferences:get'"))}
@@ -1059,6 +1158,12 @@ async function runningDesktop(
       requestQuit: () => app.quit(),
       restartForUpdate,
       crash: () => { engine = undefined; enginePreferencesReady = false; },
+      checkWaiting,
+      holdAwake,
+      turnOff,
+      closeApp,
+      updateWhenIdle,
+      setUpdates: (updater) => { updates = updater; },
     };
     })()`,
     context,
@@ -1075,10 +1180,13 @@ async function runningDesktop(
     storage,
     handlers,
     notifications,
+    clipboardText,
     externalURLs,
     trashed,
     awake: () => [...blockers.values()],
+    systemHolds,
     rendererReady,
+    healthWaits: () => healthWaits,
     updateMenu,
     restartMenu,
     willQuit: (event) => appEvents.emit('will-quit', event),
@@ -1262,12 +1370,16 @@ test('fresh packaged Welcome captures one bounded opening and preserves an uncer
           assert.equal(opening.openedAt, new Date(event.timestamp).getTime());
           assert.equal(opening.entry, 'native_setup');
           assert.equal(opening.serverConnectionTelemetryAvailable, true);
+          assert.equal(opening.loginItem, undefined);
+          assert.equal(opening.sinceBoot, undefined);
           assert.deepEqual(await take(engineEvent, true, event.distinct_id), opening);
           await take(engineEvent, false, null);
           const enabledAt = Date.now();
           const resumed = await take(engineEvent, true, event.distinct_id);
           assert.equal(resumed.entry, 'app_ui');
           assert.equal(resumed.serverConnectionTelemetryAvailable, undefined);
+          assert.equal(resumed.loginItem, 'not_registered');
+          assert.equal(resumed.sinceBoot, 'over_1h');
           assert.ok(resumed.openedAt >= enabledAt);
           assert.notEqual(resumed.uuid, event.uuid);
         }
@@ -1329,13 +1441,26 @@ test('native local setup observes early runtime failure and recovery without pri
     packaged: true,
     buildMetadata: { release: true },
     version: '0.1.17',
-    prepareRuntime: async ({ onStatus, onStorageReady }) => {
+    prepareRuntime: async ({ onStatus }) => {
       onStatus({ stage: privateText, message: privateText, progress: 0.1 });
-      if (++attempts === 1) throw new Error(privateText);
+      if (++attempts === 1)
+        throw Object.assign(
+          new Error(privateText, {
+            cause: Object.assign(new Error(privateText), {
+              code: 'NOD_COMPUTER_REGISTRATION_MISSING',
+            }),
+          }),
+          {
+            code: privateText,
+            step: 'wsl',
+            exitCode: 125,
+            statusCode: 503,
+            signal: 'SIGKILL',
+            syscall: 'open',
+          },
+        );
       onStatus({ stage: privateText, message: privateText, progress: 0.2 });
-      const runtime = { env: {} };
-      await onStorageReady(runtime);
-      return runtime;
+      return { environment: {} };
     },
   });
   try {
@@ -1344,10 +1469,13 @@ test('native local setup observes early runtime failure and recovery without pri
     const setup = f.windows[0];
     const event = { sender: setup.webContents, senderFrame: setup.webContents.mainFrame };
     await f.handlers.get('nod:warmup')(event);
-    await waitFor(() => assert.equal(f.status().runtime.phase, 'error'), {
-      attempts: 40,
-      interval: 10,
-    });
+    await waitFor(
+      () => {
+        assert.equal(f.status().runtime.phase, 'error');
+        assert.equal(f.status().engineReady, true);
+      },
+      { attempts: 40, interval: 10 },
+    );
     const observations = () =>
       f.nativeAnalytics.filter((item) => item.event === 'local_setup_observed');
     assert.equal(observations().length, 0);
@@ -1359,15 +1487,22 @@ test('native local setup observes early runtime failure and recovery without pri
       interval: 10,
     });
     assert.equal(observations()[0].properties.runtime_status, 'failed');
-    assert.equal(observations()[0].properties.startup_status, 'idle');
-    assert.equal(observations()[0].properties.setup_available, false);
+    assert.equal(observations()[0].properties.startup_status, 'ready');
+    assert.equal(observations()[0].properties.setup_available, true);
+    assert.equal(observations()[0].properties.failure_code, 'NOD_COMPUTER_REGISTRATION_MISSING');
+    assert.equal(observations()[0].properties.failure_step, 'wsl');
+    assert.equal(observations()[0].properties.failure_class, 'Error');
+    assert.equal(observations()[0].properties.failure_exit_code, 125);
+    assert.equal(observations()[0].properties.failure_http_status, 503);
+    assert.equal(observations()[0].properties.failure_signal, 'SIGKILL');
+    assert.equal(observations()[0].properties.failure_syscall, 'open');
     await f.handlers.get('nod:prepare')(event, { retry: true });
-    assert.equal(f.status().engineReady, true, JSON.stringify(f.status()));
-    await waitFor(() => assert.ok(observations().some((item) => item.properties.setup_available)), {
-      attempts: 40,
-      interval: 10,
-    });
-    assert.ok(observations().some((item) => item.properties.runtime_status === 'ready'));
+    await waitFor(
+      () => assert.ok(observations().some((item) => item.properties.runtime_status === 'ready')),
+      { attempts: 40, interval: 10 },
+    );
+    assert.equal(attempts, 2);
+    assert.equal(f.children.length, 1);
     f.children[0].emit('exit', 1);
     await waitFor(
       () =>
@@ -1405,7 +1540,25 @@ test('native local setup observes early runtime failure and recovery without pri
               !['analytics_schema', 'environment', 'surface', 'app_version', 'route'].includes(key),
           )
           .sort(),
-        ['platform', 'runtime_status', 'setup_available', 'startup_status'],
+        [
+          ...(item.properties.runtime_status === 'failed'
+            ? [
+                'failure_class',
+                'failure_code',
+                'failure_exit_code',
+                'failure_http_status',
+                'failure_signal',
+                'failure_step',
+                'failure_syscall',
+              ]
+            : item.properties.startup_status === 'failed'
+              ? ['failure_exit_code']
+              : []),
+          'platform',
+          'runtime_status',
+          'setup_available',
+          'startup_status',
+        ],
       );
   } finally {
     await f.close();
@@ -1680,25 +1833,68 @@ test('native first open waits for consent on disabled and returning profiles', a
   }
 });
 
-test('Windows onboarding waits for storage before unlocking credentials and exposes prerequisite recovery', async (t) => {
+test('a first Windows setup without disk space offers another folder and retries there', async (t) => {
+  let attempts = 0;
+  let chosen;
+  const f = await runningDesktop(t, async () => Response.json({ ok: true }), {
+    initialState: 'fresh',
+    platform: 'win32',
+    allowStart: true,
+    openDialog: async () => ({ canceled: false, filePaths: [chosen] }),
+    prepareRuntime: async () => {
+      throw Object.assign(new Error('Synthetic full drive'), {
+        code: ++attempts === 3 ? 'NOD_WSL_REQUIRED' : 'NOD_COMPUTER_STORAGE_FULL',
+      });
+    },
+  });
+  const failed = (count, needsStorage) =>
+    waitFor(
+      () => {
+        assert.equal(attempts, count);
+        assert.equal(f.status().runtime.phase, 'error');
+        assert.equal(f.status().runtime.needsStorage, needsStorage);
+      },
+      { attempts: 40, interval: 10 },
+    );
+  try {
+    await f.launch();
+    await f.prepare();
+    await failed(1, true);
+    assert.equal(f.status().phase, 'ready');
+    const window = f.windows.find((window) => window.isVisible());
+    const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame };
+    const choose = f.handlers.get('nod:runtime:choose-folder');
+    chosen = join(f.profileRoot, 'synthetic-inside');
+    await assert.rejects(choose(event), /outside Nod/);
+    assert.equal(await f.storage.store.computerDirectory(), undefined);
+    assert.equal(attempts, 1);
+    chosen = join(dirname(f.profileRoot), 'synthetic-other-drive');
+    await choose(event);
+    assert.equal(await f.storage.store.computerDirectory(), chosen);
+    await failed(2, true);
+    await f.prepare({ retry: true });
+    await failed(3, false);
+    await assert.rejects(choose(event), /unavailable/);
+    assert.equal(attempts, 3);
+    assert.equal(f.children.length, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test('Windows prerequisite recovery keeps the WSL cause and installer failures in the computer status and startup log', async (t) => {
   const revealed = [];
   const cause = `Synthetic WSL missing: ${'x'.repeat(450)} HCS_E_HYPERV_NOT_INSTALLED`;
   const details = `Error: ${cause}\n${join(homedir(), 'synthetic-folder')}\n${'Synthetic WSL output\n'.repeat(200)}End of native error`;
-  const f = await runningDesktop(
-    t,
-    async () => assert.fail('No backend can run without storage.'),
-    {
-      initialState: 'fresh',
-      platform: 'win32',
-      allowStart: true,
-      reveal: (path) => revealed.push(path),
-      prepareRuntime: async () => {
-        throw Object.assign(new Error(cause), { code: 'NOD_WSL_REQUIRED', details });
-      },
+  const f = await runningDesktop(t, async () => Response.json({ ok: true }), {
+    initialState: 'fresh',
+    platform: 'win32',
+    allowStart: true,
+    reveal: (path) => revealed.push(path),
+    prepareRuntime: async () => {
+      throw Object.assign(new Error(cause), { code: 'NOD_WSL_REQUIRED', details });
     },
-  );
-  f.storage.store.environment = async () =>
-    assert.fail('No credentials are needed before storage.');
+  });
   try {
     await mkdir(join(f.profileRoot, 'logs'), { recursive: true });
     await appendFile(
@@ -1707,8 +1903,12 @@ test('Windows onboarding waits for storage before unlocking credentials and expo
     );
     await f.launch();
     await f.prepare();
-    assert.equal(f.children.length, 0);
-    assert.equal(f.status().needsWsl, true);
+    await waitFor(() => assert.equal(f.status().runtime.needsWsl, true), {
+      attempts: 40,
+      interval: 10,
+    });
+    assert.equal(f.status().phase, 'ready');
+    assert.equal(f.status().error, undefined);
     assert.equal(f.windows.filter((window) => window.isVisible()).length, 1);
     const window = f.windows.find((window) => window.isVisible());
     const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame };
@@ -1723,10 +1923,10 @@ test('Windows onboarding waits for storage before unlocking credentials and expo
     assert.ok(log.includes(cause));
     assert.ok(log.includes(details.replaceAll(homedir(), '<home>')));
     assert.equal(log.includes(homedir()), false);
-    assert.equal(f.status().error, cause);
-    assert.ok(f.status().details.includes(details));
-    assert.ok(f.status().details.includes('NOD_WSL_REQUIRED'));
-    assert.ok(f.status().details.includes(`Error: ${cause}`));
+    assert.equal(f.status().runtime.message, cause);
+    assert.ok(f.status().runtime.details.includes(details));
+    assert.ok(f.status().runtime.details.includes('NOD_WSL_REQUIRED'));
+    assert.ok(f.status().runtime.details.includes(`Error: ${cause}`));
     const installation = Object.assign(new Error('Synthetic WSL install failure'), {
       code: 'EACCES',
       details: 'Installer native output\nInstaller native tail',
@@ -1737,16 +1937,17 @@ test('Windows onboarding waits for storage before unlocking credentials and expo
       }),
       (error) => error === installation,
     );
-    assert.equal(f.status().error, installation.message);
-    assert.ok(f.status().details.includes(`Error: ${installation.message}`));
+    const failure = f.status().runtime;
+    assert.equal(failure.message, installation.message);
+    assert.ok(failure.details.includes(`Error: ${installation.message}`));
     const frame = /settings\.test\.mjs:\d+:\d+/.exec(installation.stack)?.[0];
     assert.ok(frame);
-    assert.ok(f.status().details.includes(frame));
-    assert.ok(!f.status().details.includes(f.engineRoot));
-    assert.ok(!f.status().details.includes(f.engineRoot.replaceAll('\\', '/')));
-    assert.ok(f.status().details.includes(installation.code));
-    assert.ok(f.status().details.includes(installation.details));
-    assert.ok(!f.status().details.includes(cause));
+    assert.ok(failure.details.includes(frame));
+    assert.ok(!failure.details.includes(f.engineRoot));
+    assert.ok(!failure.details.includes(f.engineRoot.replaceAll('\\', '/')));
+    assert.ok(failure.details.includes(installation.code));
+    assert.ok(failure.details.includes(installation.details));
+    assert.ok(!failure.details.includes(cause));
     await showLog(event);
     const updatedLog = await readFile(revealed.at(-1), 'utf8');
     assert.ok(updatedLog.lastIndexOf(installation.details) > updatedLog.lastIndexOf(details));
@@ -1755,7 +1956,7 @@ test('Windows onboarding waits for storage before unlocking credentials and expo
   }
 });
 
-test('native Welcome waits for local selection and storage before system-key access', async (t) => {
+test('native Welcome waits for local selection and the database before system-key access', async (t) => {
   const storage = deferred();
   let preparing = false;
   const loaded = deferred();
@@ -1763,12 +1964,10 @@ test('native Welcome waits for local selection and storage before system-key acc
     initialState: 'fresh',
     allowStart: true,
     nativePageLoaded: loaded.promise,
-    prepareRuntime: async ({ onStorageReady }) => {
+    openDatabase: async () => {
       preparing = true;
       await storage.promise;
-      const runtime = { env: {} };
-      await onStorageReady(runtime);
-      return runtime;
+      return syntheticDatabase();
     },
   });
   const environment = f.storage.store.environment;
@@ -2257,10 +2456,10 @@ test('native key-store failure needs an explicit retry and never completes onboa
   }
 });
 
-test('native onboarding starts one normal backend at storage readiness and keeps its origin through full runtime readiness', async (t) => {
+test('native onboarding starts one normal backend once the database opens and keeps its origin while the computer becomes ready', async (t) => {
   const storage = deferred();
   const resources = deferred();
-  const connected = deferred();
+  const environment = { DOCKER_HOST: 'unix://synthetic-docker' };
   let writes = 0;
   const f = await runningDesktop(
     t,
@@ -2278,13 +2477,13 @@ test('native onboarding starts one normal backend at storage readiness and keeps
       initialState: 'fresh',
       allowStart: true,
       reportReady: false,
-      prepareRuntime: async ({ onStorageReady }) => {
+      openDatabase: async () => {
         await storage.promise;
-        const runtime = { env: { DATABASE_URL: 'postgresql://synthetic.invalid/test' } };
-        await onStorageReady(runtime);
-        connected.resolve();
+        return syntheticDatabase();
+      },
+      prepareRuntime: async () => {
         await resources.promise;
-        return runtime;
+        return { environment };
       },
     },
   );
@@ -2309,7 +2508,10 @@ test('native onboarding starts one normal backend at storage readiness and keeps
       await new Promise((accept) => setTimeout(accept, 10));
     assert.equal(f.children.length, 1);
     const engine = f.children[0];
-    assert.equal(engine.environment.NOD_DESKTOP_RUNTIME_PENDING, 'true');
+    const names = computerNames(f.profileRoot);
+    assert.equal(engine.environment.DATABASE_URL, syntheticDatabase().url);
+    assert.equal(engine.environment.WORKSPACE_CONTAINER, names.workspace);
+    assert.equal(engine.environment.BROWSER_CONTAINER, names.browser);
     assert.notEqual(f.status().engineReady, true);
     assert.equal(writes, 0);
     assert.equal(
@@ -2317,12 +2519,12 @@ test('native onboarding starts one normal backend at storage readiness and keeps
       false,
     );
     engine.emit('message', { type: 'nod-ready', port: Number(engine.port) });
-    await connected.promise;
+    await opening;
     assert.equal(f.status().engineReady, true);
-    assert.equal(f.status().phase, 'preparing');
+    assert.equal(f.status().phase, 'ready');
     assert.notEqual(f.status().runtime.phase, 'ready');
     assert.equal(
-      engine.sent.some((message) => message.type === 'nod-runtime-ready'),
+      engine.sent.some((message) => message.type === 'nod-runtime'),
       false,
     );
     const window = f.windows.at(-1);
@@ -2353,11 +2555,16 @@ test('native onboarding starts one normal backend at storage readiness and keeps
         ),
       );
     resources.resolve();
-    await opening;
-    await f.settle();
+    await waitFor(() => assert.equal(f.status().runtime.phase, 'ready'), {
+      attempts: 40,
+      interval: 10,
+    });
     assert.equal(f.children.length, 1);
     assert.equal(new URL(window.url).origin, origin);
-    assert.equal(engine.sent.filter((message) => message.type === 'nod-runtime-ready').length, 1);
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(engine.sent.filter((message) => message.type === 'nod-runtime'))),
+      [{ type: 'nod-runtime', environment }],
+    );
     assert.equal((await f.storage.store.get()).onboardingPreferenceStep, 'launchAtLogin');
     assert.equal(f.status().phase, 'ready');
   } finally {
@@ -2399,7 +2606,7 @@ test('onboarding and app windows open inside the usable display area', async (t)
   }
 });
 
-test('runtime handoff and readiness respect closed, minimized and background windows', async (t) => {
+test('engine start and computer readiness respect closed, minimized and background windows', async (t) => {
   for (const scenario of [
     'closed',
     'minimized',
@@ -2410,7 +2617,6 @@ test('runtime handoff and readiness respect closed, minimized and background win
   ]) {
     await t.test(scenario, async (t) => {
       const storage = deferred();
-      const connected = deferred();
       const resources = deferred();
       const f = await runningDesktop(
         t,
@@ -2421,13 +2627,13 @@ test('runtime handoff and readiness respect closed, minimized and background win
         {
           initialState: scenario === 'upgrade-closed' ? 'upgrade' : 'fresh',
           allowStart: true,
-          prepareRuntime: async ({ onStorageReady }) => {
+          openDatabase: async () => {
             await storage.promise;
-            const runtime = { env: {} };
-            await onStorageReady(runtime);
-            connected.resolve();
+            return syntheticDatabase();
+          },
+          prepareRuntime: async () => {
             await resources.promise;
-            return runtime;
+            return { environment: {} };
           },
         },
       );
@@ -2444,7 +2650,7 @@ test('runtime handoff and readiness respect closed, minimized and background win
           shell.focused = false;
         }
         storage.resolve();
-        await connected.promise;
+        await f.settle();
         const window = f.windows.find((window) => window.url);
         if (scenario.endsWith('-closed')) assert.equal(window, undefined);
         else {
@@ -2457,7 +2663,10 @@ test('runtime handoff and readiness respect closed, minimized and background win
         const count = f.windows.length;
         const inactiveShows = window?.inactiveShows ?? 0;
         resources.resolve();
-        await f.settle();
+        await waitFor(() => assert.equal(f.status().runtime.phase, 'ready'), {
+          attempts: 40,
+          interval: 10,
+        });
         assert.equal(f.status().phase, 'ready');
         assert.equal(f.windows.length, count);
         assert.equal(window?.inactiveShows ?? 0, inactiveShows);
@@ -2519,7 +2728,6 @@ test('native windows wait for owned renderer readiness before replacing startup'
   ]) {
     await t.test(scenario, async (t) => {
       const storage = deferred();
-      const connected = deferred();
       const loaded = deferred();
       const runtimeFinished = deferred();
       let retried = false;
@@ -2535,13 +2743,13 @@ test('native windows wait for owned renderer readiness before replacing startup'
           allowStart: true,
           readyRenderers: false,
           enginePageLoaded: () => (retried ? Promise.resolve() : loaded.promise),
-          prepareRuntime: async ({ onStorageReady }) => {
+          openDatabase: async () => {
             await storage.promise;
-            const runtime = { env: {} };
-            await onStorageReady(runtime);
-            connected.resolve();
+            return syntheticDatabase();
+          },
+          prepareRuntime: async () => {
             if (scenario === 'early-load-failure') await runtimeFinished.promise;
-            return runtime;
+            return { environment: {} };
           },
         },
       );
@@ -2558,8 +2766,7 @@ test('native windows wait for owned renderer readiness before replacing startup'
         await launched;
         assert.equal(setup.isVisible(), true);
         storage.resolve();
-        await connected.promise;
-        if (scenario !== 'early-load-failure') await f.settle();
+        await f.settle();
         const engine = f.windows.find((window) => window.url);
         assert.ok(engine);
         assert.equal(engine.isVisible(), false);
@@ -2578,7 +2785,6 @@ test('native windows wait for owned renderer readiness before replacing startup'
             await new Promise((accept) => setTimeout(accept, 10));
           assert.equal(transferred, true);
         }
-        if (scenario !== 'early-load-failure') await f.settle();
         assert.equal(engine.isVisible(), false);
         const frame = engine.webContents.mainFrame;
         const ready = f.handlers.get('nod:renderer-ready');
@@ -2613,7 +2819,7 @@ test('native windows wait for owned renderer readiness before replacing startup'
           assert.ok(recovery);
           if (recovery !== setup) await f.rendererReady(recovery);
           assert.equal(recovery.isVisible(), true);
-          assert.equal(f.status().phase, scenario === 'early-load-failure' ? 'preparing' : 'ready');
+          assert.equal(f.status().phase, 'ready');
           assert.ok(f.status().windowError);
           const backend = f.children[0];
           retried = true;
@@ -2643,7 +2849,7 @@ test('native windows wait for owned renderer readiness before replacing startup'
           await f.rendererReady(replacement);
           assert.equal(replacement.isVisible(), true);
           assert.equal(recovery.isDestroyed(), true);
-          assert.equal(f.status().phase, scenario === 'early-load-failure' ? 'preparing' : 'ready');
+          assert.equal(f.status().phase, 'ready');
           assert.equal(f.status().windowError, undefined);
           assert.equal(f.children.length, 1);
           assert.equal(f.children[0], backend);
@@ -2726,11 +2932,6 @@ test('a missing native setup renderer offers explicit recovery without hidden ke
           allowStart: true,
           readyRenderers: false,
           nativePageLoaded: () => (reopened ? Promise.resolve() : loaded.promise),
-          prepareRuntime: async ({ onStorageReady }) => {
-            const runtime = { env: {} };
-            await onStorageReady(runtime);
-            return runtime;
-          },
           prompt: (value) => {
             prompts.push(value);
             return { response: 0 };
@@ -2843,7 +3044,6 @@ test('completed upgrades retain settings and only explicit replay repeats onboar
           f.children.map((child) => child.kind),
           ['engine'],
         );
-        assert.equal(f.children.at(-1).environment.NOD_DESKTOP_RUNTIME_PENDING, 'true');
         assert.equal(f.children.at(-1).environment.NOD_DESKTOP_LEGACY_INTEGRATION, undefined);
         if (initialState === 'replay')
           assert.ok(f.windows.some((window) => window.url?.endsWith('/onboarding?replay=1')));
@@ -2908,12 +3108,11 @@ test('failed Welcome transfer preserves the saved answer and retries without a s
   }
 });
 
-test('a failed saved Welcome transfer leaves storage and the normal backend ready for explicit retry', async (t) => {
+test('a failed saved Welcome transfer leaves the computer and the normal backend ready for explicit retry', async (t) => {
   let failing = true;
   let writes = 0;
   let attempts = 0;
   let stopped = 0;
-  let handedOff = false;
   const f = await runningDesktop(
     t,
     async (url) => {
@@ -2927,17 +3126,14 @@ test('a failed saved Welcome transfer leaves storage and the normal backend read
     {
       initialState: 'fresh',
       allowStart: true,
-      prepareRuntime: async ({ onStorageReady }) => {
+      prepareRuntime: async () => {
         attempts++;
-        const runtime = {
-          env: {},
+        return {
+          environment: {},
           close: async () => {
             stopped++;
           },
         };
-        await onStorageReady(runtime);
-        handedOff = true;
-        return runtime;
       },
     },
   );
@@ -2945,7 +3141,10 @@ test('a failed saved Welcome transfer leaves storage and the normal backend read
   try {
     await f.launch();
     await f.settle();
-    assert.equal(handedOff, true);
+    await waitFor(() => assert.equal(f.status().runtime.phase, 'ready'), {
+      attempts: 40,
+      interval: 10,
+    });
     assert.equal(attempts, 1);
     assert.equal(writes, 1);
     assert.equal(stopped, 0);
@@ -3010,7 +3209,7 @@ test('one explicit retry after an engine exit also retries the saved Welcome cho
   }
 });
 
-test('session reconciliation retries after runtime startup without rebuilding the computer or engine', async (t) => {
+test('session reconciliation retries at engine start without rebuilding the computer or engine', async (t) => {
   for (const failure of ['session', 'settings']) {
     await t.test(failure, async (t) => {
       let failing = true;
@@ -3022,20 +3221,17 @@ test('session reconciliation retries after runtime startup without rebuilding th
         async (url) => {
           if (url.endsWith('/api/session')) {
             reads++;
-            if (reads > 1 && failing && failure === 'session')
-              throw new Error('Synthetic session unavailable');
-            return Response.json({ settings: { onboardingCompleted: reads > 1 } });
+            if (failing && failure === 'session') throw new Error('Synthetic session unavailable');
+            return Response.json({ settings: { onboardingCompleted: true } });
           }
           return Response.json({ ok: true });
         },
         {
           initialState: 'fresh',
           allowStart: true,
-          prepareRuntime: async ({ onStorageReady }) => {
+          prepareRuntime: async () => {
             attempts++;
-            const runtime = { env: {}, close: async () => stopped++ };
-            await onStorageReady(runtime);
-            return runtime;
+            return { environment: {}, close: async () => stopped++ };
           },
         },
       );
@@ -3050,26 +3246,30 @@ test('session reconciliation retries after runtime startup without rebuilding th
         await f.launch();
         await f.prepare();
         assert.equal(f.status().phase, 'error');
-        assert.equal(reads, 2);
-        assert.equal(attempts, 1);
-        assert.equal(stopped, 0);
+        assert.equal(reads, 1);
         assert.equal(f.children.length, 1);
         failing = false;
         const shell = f.windows[0];
-        const result = await f.handlers.get('nod:prepare')(
+        await f.handlers.get('nod:prepare')(
           { sender: shell.webContents, senderFrame: shell.webContents.mainFrame },
           { retry: true },
         );
-        assert.equal(result.phase, 'ready');
-        assert.equal(reads, 3);
+        assert.equal(f.status().phase, 'ready');
+        assert.equal(reads, 2);
+        await waitFor(() => assert.equal(f.status().runtime.phase, 'ready'), {
+          attempts: 40,
+          interval: 10,
+        });
         assert.equal(attempts, 1);
         assert.equal(stopped, 0);
         assert.equal(f.children.length, 1);
         assert.equal((await f.storage.store.get()).onboardingPreferenceStep, 'complete');
         assert.equal((await f.storage.store.get()).notifications, false);
-        assert.equal(
-          f.children[0].sent.filter((message) => message.type === 'nod-runtime-ready').length,
-          1,
+        assert.deepEqual(
+          JSON.parse(
+            JSON.stringify(f.children[0].sent.filter((message) => message.type === 'nod-runtime')),
+          ),
+          [{ type: 'nod-runtime', environment: {} }],
         );
       } finally {
         await f.close();
@@ -3175,7 +3375,7 @@ test('completed backend onboarding resumes required native preferences without c
   }
 });
 
-test('startup reports nested network failures, removes secrets and waits for an explicit retry', async (t) => {
+test('computer failures report nested network causes, remove secrets and wait for an explicit retry', async (t) => {
   let attempts = 0;
   const socket = Object.assign(new Error('Synthetic socket failure sk-syntheticPrivateKey'), {
     code: 'ECONNRESET',
@@ -3187,20 +3387,24 @@ test('startup reports nested network failures, removes secrets and waits for an 
     allowStart: true,
     prepareRuntime: async () => {
       if (++attempts === 1) throw new Error('The runtime download failed.', { cause: failure });
-      return { env: {} };
+      return { environment: {} };
     },
   });
   try {
     await f.launch();
     await f.settle();
+    await waitFor(() => assert.equal(f.status().runtime.phase, 'error'), {
+      attempts: 40,
+      interval: 10,
+    });
     await f.prepare();
-    assert.equal(f.status().phase, 'error');
-    for (const details of [f.status().details, f.status().runtime.details]) {
-      assert.match(details, /ECONNRESET/);
-      assert.match(details, /Synthetic socket failure \[redacted\]/);
-      assert.equal(details.includes('syntheticPrivateKey'), false);
-      assert.equal(details.includes('synthetic-private-property'), false);
-    }
+    assert.equal(f.status().phase, 'ready');
+    assert.equal(f.status().details, undefined);
+    const details = f.status().runtime.details;
+    assert.match(details, /ECONNRESET/);
+    assert.match(details, /Synthetic socket failure \[redacted\]/);
+    assert.equal(details.includes('syntheticPrivateKey'), false);
+    assert.equal(details.includes('synthetic-private-property'), false);
     const log = await waitFor(
       async () => {
         const value = await readFile(join(f.profileRoot, 'logs/startup.log'), 'utf8');
@@ -3213,8 +3417,12 @@ test('startup reports nested network failures, removes secrets and waits for an 
     assert.equal(log.includes('syntheticPrivateKey'), false);
     assert.equal(log.includes('synthetic-private-property'), false);
     assert.equal(attempts, 1);
-    assert.equal(f.children.length, 0);
+    assert.equal(f.children.length, 1);
     await f.prepare({ retry: true });
+    await waitFor(() => assert.equal(f.status().runtime.phase, 'ready'), {
+      attempts: 40,
+      interval: 10,
+    });
     assert.equal(attempts, 2);
     assert.equal(f.status().phase, 'ready');
   } finally {
@@ -3222,51 +3430,65 @@ test('startup reports nested network failures, removes secrets and waits for an 
   }
 });
 
-test('workspace failure leaves the pending backend intact and an explicit retry releases it once', async (t) => {
+test('a computer failure keeps the app open and an explicit retry sends the ready computer to the same engine', async (t) => {
   let attempts = 0;
+  const environment = { DOCKER_HOST: 'unix://synthetic-docker' };
   const f = await runningDesktop(t, async () => Response.json({ ok: true }), {
     initialState: 'upgrade',
     allowStart: true,
-    prepareRuntime: async ({ onStorageReady }) => {
-      const runtime = { env: {} };
-      await onStorageReady(runtime);
-      if (++attempts === 1) throw new Error('Synthetic browser startup failure');
-      return runtime;
+    prepareRuntime: async () => {
+      if (++attempts === 1)
+        throw Object.assign(new Error('Synthetic browser startup failure'), {
+          code: 'NOD_CONTAINER_STOPPED',
+        });
+      return { environment };
     },
   });
+  const states = () =>
+    JSON.parse(
+      JSON.stringify(f.children[0].sent.filter((message) => message.type === 'nod-runtime')),
+    );
   try {
     await f.launch();
     await f.settle();
-    assert.equal(f.status().phase, 'error');
-    assert.equal(f.children.length, 1);
-    assert.equal(f.children[0].sent.length, 0);
-    assert.equal(f.windows[0].isDestroyed(), false);
-    assert.equal(
-      f.windows.some((window) => window.url),
-      false,
-    );
-    f.showEngine();
-    assert.equal(
-      f.windows.some((window) => window.url),
-      false,
-    );
-    await f.prepare();
-    assert.equal(attempts, 1);
-    await f.prepare({ retry: true });
-    assert.equal(attempts, 2);
-    assert.equal(f.children.length, 1);
-    assert.deepEqual(JSON.parse(JSON.stringify(f.children[0].sent)), [
-      { type: 'nod-runtime-ready' },
-    ]);
+    await waitFor(() => assert.equal(f.status().runtime.phase, 'error'), {
+      attempts: 40,
+      interval: 10,
+    });
     assert.equal(f.status().phase, 'ready');
+    assert.equal(f.status().error, undefined);
+    assert.equal(f.children.length, 1);
+    assert.deepEqual(states(), [
+      {
+        type: 'nod-runtime',
+        error: { code: 'NOD_CONTAINER_STOPPED', message: 'Synthetic browser startup failure' },
+      },
+    ]);
     assert.equal(f.windows[0].isDestroyed(), true);
     assert.ok(f.windows.some((window) => window.url));
+    await f.prepare();
+    await new Promise(setImmediate);
+    assert.equal(attempts, 1);
+    await f.prepare({ retry: true });
+    await waitFor(() => assert.equal(f.status().runtime.phase, 'ready'), {
+      attempts: 40,
+      interval: 10,
+    });
+    assert.equal(attempts, 2);
+    assert.equal(f.children.length, 1);
+    assert.deepEqual(states().at(-1), { type: 'nod-runtime', environment });
+    assert.ok(
+      states()
+        .slice(0, -1)
+        .every((state) => state.error),
+    );
+    assert.equal(f.status().phase, 'ready');
   } finally {
     await f.close();
   }
 });
 
-test('an engine exit after a workspace failure retains its cause until an explicit recovery', async (t) => {
+test('an engine exit after a computer failure keeps both causes until one explicit retry restarts both', async (t) => {
   let attempts = 0;
   const f = await runningDesktop(
     t,
@@ -3277,11 +3499,9 @@ test('an engine exit after a workspace failure retains its cause until an explic
     {
       initialState: 'fresh',
       allowStart: true,
-      prepareRuntime: async ({ onStorageReady }) => {
-        const runtime = { env: {} };
-        await onStorageReady(runtime);
+      prepareRuntime: async () => {
         if (++attempts === 1) throw new Error('Synthetic runtime storage is full');
-        return runtime;
+        return { environment: {} };
       },
     },
   );
@@ -3289,11 +3509,17 @@ test('an engine exit after a workspace failure retains its cause until an explic
     await f.storage.store.save({ welcome: { usageData: false, continued: true } });
     await f.launch();
     await f.settle();
-    assert.equal(f.status().phase, 'error');
-    const cause = f.status().error;
-    assert.equal(cause, 'Synthetic runtime storage is full');
+    await waitFor(() => assert.equal(f.status().runtime.phase, 'error'), {
+      attempts: 40,
+      interval: 10,
+    });
+    const cause = 'Synthetic runtime storage is full';
+    assert.equal(f.status().runtime.message, cause);
+    assert.equal(f.status().phase, 'ready');
     f.children[0].emit('exit', 1);
-    assert.equal(f.status().error, cause);
+    assert.equal(f.status().phase, 'error');
+    assert.match(f.status().error, /background service stopped/);
+    assert.equal(f.status().runtime.message, cause);
     assert.equal(f.status().engineReady, false);
     await new Promise(setImmediate);
     const shell = f.windows.find((window) => window.path && !window.isDestroyed());
@@ -3305,6 +3531,10 @@ test('an engine exit after a workspace failure retains its cause until an explic
     assert.equal(f.status().phase, 'ready');
     assert.equal(f.status().engineReady, true);
     assert.equal(f.status().error, undefined);
+    await waitFor(() => assert.equal(f.status().runtime.phase, 'ready'), {
+      attempts: 40,
+      interval: 10,
+    });
     assert.equal(attempts, 2);
     assert.equal(f.children.length, 2);
   } finally {
@@ -3312,7 +3542,7 @@ test('an engine exit after a workspace failure retains its cause until an explic
   }
 });
 
-test('an engine exit during warmup retains its error and waits for one explicit restart', async (t) => {
+test('an engine exit while the computer prepares retains its error and waits for one explicit restart', async (t) => {
   for (const earlyRetry of [false, true]) {
     await t.test(earlyRetry ? 'retry during warmup' : 'retry after warmup', async (t) => {
       const connected = deferred();
@@ -3322,15 +3552,13 @@ test('an engine exit during warmup retains its error and waits for one explicit 
       const f = await runningDesktop(t, async () => Response.json({ ok: true }), {
         initialState: 'fresh',
         allowStart: true,
-        prepareRuntime: async ({ onStorageReady, onStatus }) => {
+        prepareRuntime: async ({ onStatus }) => {
           preparations++;
           progress = onStatus;
-          const runtime = { env: {} };
-          await onStorageReady(runtime);
           connected.resolve();
           await workspace.promise;
           onStatus({ phase: 'preparing', stage: 'browser', message: 'Synthetic browser setup' });
-          return runtime;
+          return { environment: {} };
         },
       });
       try {
@@ -3338,21 +3566,23 @@ test('an engine exit during warmup retains its error and waits for one explicit 
         await f.launch();
         await connected.promise;
         assert.equal(f.children.length, 1);
-        f.children[0].stderr.emit('data', Buffer.from('Error: Synthetic engine warmup failure\n'));
         f.children[0].emit('exit', 1);
         const failure = f.status().error;
-        assert.equal(failure, 'Synthetic engine warmup failure');
+        assert.match(failure, /background service stopped/);
         progress({ phase: 'preparing', stage: 'workspace', message: 'Synthetic workspace setup' });
         assert.equal(f.status().phase, 'error');
         assert.equal(f.status().error, failure);
         const retry = () => Promise.all([f.prepare({ retry: true }), f.prepare({ retry: true })]);
-        const pending = earlyRetry ? retry() : null;
-        await new Promise(setImmediate);
-        assert.equal(f.children.length, 1);
-        workspace.resolve();
-        if (pending) await pending;
-        else {
-          await f.settle();
+        if (earlyRetry) {
+          await retry();
+          assert.equal(f.status().runtime.phase, 'preparing');
+          workspace.resolve();
+        } else {
+          workspace.resolve();
+          await waitFor(() => assert.equal(f.status().runtime.phase, 'ready'), {
+            attempts: 40,
+            interval: 10,
+          });
           assert.equal(f.children.length, 1);
           assert.equal(f.status().phase, 'error');
           assert.equal(f.status().error, failure);
@@ -3390,22 +3620,25 @@ test('native upgrades preserve the existing settings and vault through successfu
         initialState: 'upgrade',
         allowStart: true,
         storedProfile: storage,
-        prepareRuntime: async ({ onStorageReady }) => {
-          const runtime = { env: {} };
-          await onStorageReady(runtime);
+        prepareRuntime: async () => {
           if (failed) throw new Error('Synthetic browser startup failure');
-          return runtime;
+          return { environment: {} };
         },
       });
       try {
         await f.launch();
         await f.settle();
-        assert.equal(f.status().phase, failed ? 'error' : 'ready');
+        await waitFor(() => assert.equal(f.status().runtime.phase, failed ? 'error' : 'ready'), {
+          attempts: 40,
+          interval: 10,
+        });
+        assert.equal(f.status().phase, 'ready');
         assert.equal(f.children[0].environment.NOD_VAULT_KEY, environment.NOD_VAULT_KEY);
-        assert.deepEqual(
-          JSON.parse(JSON.stringify(f.children[0].sent)),
-          failed ? [] : [{ type: 'nod-runtime-ready' }],
-        );
+        assert.deepEqual(JSON.parse(JSON.stringify(f.children[0].sent)), [
+          failed
+            ? { type: 'nod-runtime', error: { message: 'Synthetic browser startup failure' } }
+            : { type: 'nod-runtime', environment: {} },
+        ]);
         assert.equal((await f.storage.store.get()).onboardingPreferenceStep, 'complete');
         assert.equal((await f.storage.store.get()).theme, 'dark');
         assert.equal(await readFile(storage.path, 'utf8'), previous);
@@ -3416,16 +3649,16 @@ test('native upgrades preserve the existing settings and vault through successfu
   }
 });
 
-test('native quit aborts storage startup without creating a late engine', async (t) => {
-  const runtime = deferred();
+test('native quit aborts database startup without creating a late engine', async (t) => {
+  const database = deferred();
   let signal;
   let closed = 0;
   const f = await runningDesktop(t, async () => assert.fail('Quit must fence the full engine.'), {
     initialState: 'fresh',
     allowStart: true,
-    prepareRuntime: async (options) => {
+    openDatabase: async (options) => {
       signal = options.signal;
-      return runtime.promise;
+      return database.promise;
     },
   });
   await f.launch();
@@ -3435,8 +3668,8 @@ test('native quit aborts storage startup without creating a late engine', async 
   const closing = f.close();
   await new Promise(setImmediate);
   assert.equal(signal.aborted, true);
-  runtime.resolve({
-    env: {},
+  database.resolve({
+    ...syntheticDatabase(),
     close: async () => {
       closed++;
     },
@@ -3685,64 +3918,69 @@ test('an update restart keeps Nod on screen and reopens it as it was', async (t)
     });
 });
 
-test('desktop proxy overrides reach only isolated source engines and retain origin validation', async (t) => {
-  const root = fileURLToPath(new URL('../../', import.meta.url));
-  for (const scenario of [
-    { name: 'isolated local source', url: 'http://127.0.0.1:8787', isolated: true },
-    { name: 'isolated HTTPS source', url: 'https://proxy.example.test', isolated: true },
-    {
-      name: 'packaged override',
-      url: 'https://proxy.example.test',
-      isolated: true,
-      packaged: true,
-    },
-    { name: 'ordinary source override', url: 'https://proxy.example.test' },
-    {
-      name: 'invalid packaged override',
-      url: 'file:///tmp/invalid',
-      isolated: true,
-      packaged: true,
-    },
-    ...[
-      'http://proxy.example.test',
-      'https://user:password@proxy.example.test',
-      'https://proxy.example.test/path',
-      'https://proxy.example.test?query=1',
-      'https://proxy.example.test#fragment',
-    ].map((url) => ({ name: `invalid source ${url}`, url, isolated: true, invalid: true })),
-  ]) {
-    await t.test(scenario.name, async (t) => {
-      const f = await runningDesktop(
-        t,
-        async (url) => {
-          assert.ok(['/api/health', '/api/session'].includes(new URL(url).pathname));
-          return Response.json({ ok: true });
-        },
-        {
-          allowStart: true,
-          packaged: scenario.packaged,
-          environment: (path) => ({
-            NOD_COMPOSIO_PROXY_URL: scenario.url,
-            COMPOSIO_API_KEY: 'synthetic-inherited-project-key',
-            ...(scenario.isolated ? { NOD_DESKTOP_USER_DATA: join(path, 'isolated') } : {}),
-          }),
-        },
-      );
-      f.crash();
-      assert.equal((await f.prepare()).phase, 'ready');
-      const environment = f.children[0].environment;
-      const allowed = scenario.isolated && !scenario.packaged;
-      assert.equal(environment.COMPOSIO_API_KEY, undefined);
-      assert.equal(environment.NOD_COMPOSIO_PROXY_URL, allowed ? scenario.url : undefined);
-      assert.equal(Boolean(environment.NOD_DESKTOP_USER_DATA), Boolean(allowed));
-      assert.equal(
-        environment.NOD_DATA_ROOT,
-        allowed
-          ? join(dirname(f.storage.path), 'isolated', 'profiles', 'local')
-          : join(dirname(f.storage.path), 'nod', 'profiles', 'local'),
-      );
-      const expected = allowed ? scenario.url : 'https://composio.n8n.cloud';
-      const script = `
+test(
+  'desktop proxy overrides reach only isolated source engines and retain origin validation',
+  { concurrency: 2 },
+  async (t) => {
+    const root = fileURLToPath(new URL('../../', import.meta.url));
+    const cases = [];
+    for (const scenario of [
+      { name: 'isolated local source', url: 'http://127.0.0.1:8787', isolated: true },
+      { name: 'isolated HTTPS source', url: 'https://proxy.example.test', isolated: true },
+      {
+        name: 'packaged override',
+        url: 'https://proxy.example.test',
+        isolated: true,
+        packaged: true,
+      },
+      { name: 'ordinary source override', url: 'https://proxy.example.test' },
+      {
+        name: 'invalid packaged override',
+        url: 'file:///tmp/invalid',
+        isolated: true,
+        packaged: true,
+      },
+      ...[
+        'http://proxy.example.test',
+        'https://user:password@proxy.example.test',
+        'https://proxy.example.test/path',
+        'https://proxy.example.test?query=1',
+        'https://proxy.example.test#fragment',
+      ].map((url) => ({ name: `invalid source ${url}`, url, isolated: true, invalid: true })),
+    ]) {
+      cases.push(
+        t.test(scenario.name, async (t) => {
+          const f = await runningDesktop(
+            t,
+            async (url) => {
+              assert.ok(['/api/health', '/api/session'].includes(new URL(url).pathname));
+              return Response.json({ ok: true });
+            },
+            {
+              allowStart: true,
+              packaged: scenario.packaged,
+              environment: (path) => ({
+                NOD_COMPOSIO_PROXY_URL: scenario.url,
+                COMPOSIO_API_KEY: 'synthetic-inherited-project-key',
+                ...(scenario.isolated ? { NOD_DESKTOP_USER_DATA: join(path, 'isolated') } : {}),
+              }),
+            },
+          );
+          f.crash();
+          assert.equal((await f.prepare()).phase, 'ready');
+          const environment = f.children[0].environment;
+          const allowed = scenario.isolated && !scenario.packaged;
+          assert.equal(environment.COMPOSIO_API_KEY, undefined);
+          assert.equal(environment.NOD_COMPOSIO_PROXY_URL, allowed ? scenario.url : undefined);
+          assert.equal(Boolean(environment.NOD_DESKTOP_USER_DATA), Boolean(allowed));
+          assert.equal(
+            environment.NOD_DATA_ROOT,
+            allowed
+              ? join(dirname(f.storage.path), 'isolated', 'profiles', 'local')
+              : join(dirname(f.storage.path), 'nod', 'profiles', 'local'),
+          );
+          const expected = allowed ? scenario.url : 'https://composio.n8n.cloud';
+          const script = `
         import assert from 'node:assert/strict';
         import { createHash } from 'node:crypto';
         let requests = 0;
@@ -3784,39 +4022,42 @@ test('desktop proxy overrides reach only isolated source engines and retain orig
         }
         await pool.end();
       `;
-      await new Promise((resolveRun, reject) =>
-        execFile(
-          process.execPath,
-          ['--import', 'tsx', '--input-type=module', '--eval', script],
-          {
-            cwd: root,
-            env: {
-              ...environment,
-              DOTENV_CONFIG_PATH: join(dirname(f.storage.path), 'absent.env'),
-              COMPOSIO_BASE_URL: 'https://backend.composio.dev',
-              NOD_ANALYTICS_ENABLED: 'false',
-            },
-            timeout: 20_000,
-            maxBuffer: 128 * 1024,
-          },
-          (error, _stdout, stderr) => {
-            if (error) reject(new Error(stderr || error.message));
-            else resolveRun();
-          },
-        ),
+          await new Promise((resolveRun, reject) =>
+            execFile(
+              process.execPath,
+              ['--import', 'tsx', '--input-type=module', '--eval', script],
+              {
+                cwd: root,
+                env: {
+                  ...environment,
+                  DOTENV_CONFIG_PATH: join(dirname(f.storage.path), 'absent.env'),
+                  COMPOSIO_BASE_URL: 'https://backend.composio.dev',
+                  NOD_ANALYTICS_ENABLED: 'false',
+                },
+                timeout: 20_000,
+                maxBuffer: 128 * 1024,
+              },
+              (error, _stdout, stderr) => {
+                if (error) reject(new Error(stderr || error.message));
+                else resolveRun();
+              },
+            ),
+          );
+        }),
       );
-    });
-  }
-  await assert.rejects(
-    runningDesktop(t, () => assert.fail('No engine should launch.'), {
-      environment: () => ({
-        NOD_DESKTOP_USER_DATA: 'relative-profile',
-        NOD_COMPOSIO_PROXY_URL: 'http://127.0.0.1:8787',
+    }
+    await Promise.all(cases);
+    await assert.rejects(
+      runningDesktop(t, () => assert.fail('No engine should launch.'), {
+        environment: () => ({
+          NOD_DESKTOP_USER_DATA: 'relative-profile',
+          NOD_COMPOSIO_PROXY_URL: 'http://127.0.0.1:8787',
+        }),
       }),
-    }),
-    /profile path must be absolute/,
-  );
-});
+      /profile path must be absolute/,
+    );
+  },
+);
 
 test('packaged pages add their content policy without replacing server policy or changing artifact responses', async (t) => {
   const f = await runningDesktop(t, () => assert.fail('No request is needed.'), {
@@ -4058,6 +4299,8 @@ test('native settings reject foreign windows, subframes, AI credentials, and web
     paymentURL,
   );
   assert.equal(window.webContents.openWindow({ url: 'file:///synthetic' }).action, 'deny');
+  const popup = new window.constructor({ show: false });
+  window.webContents.emit('did-create-window', popup);
   const event = { sender: window.webContents, senderFrame: frame };
   const invoke = (channel, target, ...args) =>
     Promise.resolve().then(() => f.handlers.get(channel)(target, ...args));
@@ -4101,6 +4344,9 @@ test('native settings reject foreign windows, subframes, AI credentials, and web
   assert.equal(serialized.includes(vaultCiphertext), false);
   await save({ theme: 'dark', launchAtLogin: true });
   assert.equal((await f.storage.store.get()).launchAtLogin, true);
+  assert.ok(window.overlay);
+  assert.equal(popup.overlay, undefined);
+  assert.ok(popup.sent.some(([channel]) => channel === 'nod:preferences'));
   await invoke('nod:preferences:theme', event, 'light');
   assert.equal((await f.storage.store.get()).theme, 'light');
   await invoke('nod:external', event, 'https://example.test/');
@@ -4374,16 +4620,26 @@ test('native notification confirmation follows only successful owned enable tran
     assert.equal(delayed.closed, true);
     last.emit('show');
     assert.notEqual(last.closed, true);
+    assert.equal(last.options.silent, true);
+    await save({ notificationSound: true });
+    await save({ notifications: false });
+    await save({ notifications: true });
+    assert.equal((await f.storage.reopen().get()).notificationSound, true);
+    const sounded = f.notifications.at(-1);
+    assert.equal(sounded.options.silent, false);
+    sounded.emit('show');
+    assert.notEqual(sounded.closed, true);
     await f.close();
-    last.emit('show');
-    assert.equal(last.closed, true);
+    sounded.emit('show');
+    assert.equal(sounded.closed, true);
   } finally {
     await f.close();
   }
 });
 
-test('an engine crash retires every stale chat window before recovery opens the new engine', async (t) => {
+test('a crashed engine restarts by itself with backoff and repeated crashes wait for an explicit retry', async (t) => {
   const requests = [];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = await runningDesktop(
     t,
     async (url) => {
@@ -4393,23 +4649,54 @@ test('an engine crash retires every stale chat window before recovery opens the 
     },
     { allowStart: true },
   );
+  const settled = async (promise = f.settle()) => {
+    let done = false;
+    const finish = () => {
+      done = true;
+    };
+    promise.then(finish, finish);
+    while (!done) {
+      t.mock.timers.tick(1);
+      await new Promise(setImmediate);
+    }
+    return promise;
+  };
   f.crash();
-  assert.equal((await f.prepare()).phase, 'ready');
+  assert.equal((await settled(f.prepare())).phase, 'ready');
   f.showEngine();
   const previous = f.windows.at(-1);
   const secondary = new previous.constructor();
   previous.webContents.emit('did-create-window', secondary);
-  f.children[0].emit('exit', 1);
-  assert.equal(f.status().phase, 'error');
+  for (const [index, delay] of [2_000, 15_000, 60_000].entries()) {
+    f.children.at(-1).emit('exit', 1);
+    assert.equal(f.status().phase, 'starting');
+    assert.equal(f.children.length, index + 1);
+    for (let turn = 0; turn < 1000 && !f.windows.at(-1).isVisible(); turn++)
+      await new Promise(setImmediate);
+    t.mock.timers.tick(delay - 1);
+    await new Promise(setImmediate);
+    assert.equal(f.children.length, index + 1);
+    t.mock.timers.tick(1);
+    await settled();
+    assert.equal(f.status().phase, 'ready');
+    assert.equal(f.children.length, index + 2);
+  }
   assert.equal(previous.isDestroyed(), true);
   assert.equal(secondary.isDestroyed(), true);
-  assert.equal((await f.prepare({ retry: true })).phase, 'ready');
+  f.children.at(-1).emit('exit', 1);
+  assert.equal(f.status().phase, 'error');
+  for (let turn = 0; turn < 1000 && !f.windows.at(-1).isVisible(); turn++)
+    await new Promise(setImmediate);
+  t.mock.timers.tick(10 * 60_000);
+  await settled();
+  assert.equal(f.children.length, 4);
+  assert.equal((await settled(f.prepare({ retry: true }))).phase, 'ready');
   f.showEngine();
   const current = f.windows.at(-1);
   assert.notEqual(current, previous);
   assert.equal(current.isDestroyed(), false);
   assert.equal(current.url, new URL(requests.at(-1)).origin);
-  assert.equal(f.children.length, 2);
+  assert.equal(f.children.length, 5);
 });
 
 test('the engine token waits for the engine Nod started to report its port', async (t) => {
@@ -4427,9 +4714,12 @@ test('the engine token waits for the engine Nod started to report its port', asy
   for (let attempt = 0; !f.children.length && attempt < 250; attempt += 1)
     await new Promise((accept) => setTimeout(accept, 20));
   assert.equal(f.children.length, 1);
-  await new Promise((accept) => setTimeout(accept, 1000));
+  for (let attempt = 0; f.healthWaits() < 4 && attempt < 1000; attempt += 1)
+    await new Promise((accept) => setTimeout(accept, 5));
+  const healthWaits = f.healthWaits();
   f.children[0].emit('exit', 1);
   assert.equal((await prepared).phase, 'error');
+  assert.ok(healthWaits >= 4);
   assert.deepEqual(requests, []);
 });
 
@@ -4467,7 +4757,7 @@ test('a background service health timeout records the last failure without priva
       const prepared = f.prepare();
       if (scenario.reportReady === false) {
         await waitFor(() => assert.equal(f.children.length, 1), { attempts: 100, interval: 5 });
-        clock += 120_001;
+        clock += 600_001;
       }
       const status = await prepared;
       assert.equal(status.phase, 'error');
@@ -4481,6 +4771,55 @@ test('a background service health timeout records the last failure without priva
         log,
       );
       assert.doesNotMatch(log, /synthetic-private-detail/);
+    });
+  }
+});
+
+test('a background service that keeps reporting startup steps gets time for each, and a stalled step is named', async (t) => {
+  for (const scenario of ['progressing', 'stalled', 'unknown']) {
+    await t.test(scenario, async (t) => {
+      let clock = Date.now();
+      const f = await runningDesktop(t, async () => Response.json({ ok: true }), {
+        allowStart: true,
+        reportReady: false,
+        now: () => clock,
+      });
+      f.crash();
+      const prepared = f.prepare();
+      await waitFor(() => assert.equal(f.children.length, 1), { attempts: 100, interval: 5 });
+      const [child] = f.children;
+      const report = async (step, elapsed) => {
+        child.emit('message', { type: 'nod-starting', step });
+        await new Promise((accept) => setTimeout(accept, 10));
+        clock += elapsed;
+        await new Promise((accept) => setTimeout(accept, 10));
+      };
+      if (scenario === 'unknown') {
+        await report('synthetic-private-step', 600_001);
+      } else {
+        await report('loading', 500_000);
+        await report('loaded', 110_000);
+        await report('database', scenario === 'stalled' ? 120_001 : 110_000);
+      }
+      if (scenario === 'progressing') {
+        await report('listening', 110_000);
+        child.emit('message', { type: 'nod-ready', port: Number(child.port) });
+      }
+      const status = await prepared;
+      const log = await readFile(join(f.profileRoot, 'logs/startup.log'), 'utf8');
+      assert.doesNotMatch(log, /synthetic-private-step/);
+      if (scenario === 'progressing') {
+        assert.equal(status.phase, 'ready');
+        assert.doesNotMatch(log, /health check timed out/);
+        assert.match(log, /Background service step: database after 6\d\d\.\ds\./);
+        return;
+      }
+      assert.equal(status.phase, 'error');
+      assert.match(status.error, /did not respond/);
+      assert.ok(
+        log.includes(`Last startup step: ${scenario === 'stalled' ? 'database' : 'none'}.`),
+        log,
+      );
     });
   }
 });
@@ -4504,10 +4843,8 @@ test('a successful health check, engine exit or shutdown does not log a timeout'
       f.crash();
       const status = await f.prepare();
       await closing;
-      if (ending === 'healthy') {
-        assert.equal(status.phase, 'ready');
-        await f.close();
-      }
+      if (ending === 'healthy') assert.equal(status.phase, 'ready');
+      if (ending !== 'shutdown') await f.close();
       const log = await readFile(join(f.profileRoot, 'logs/startup.log'), 'utf8').catch((error) => {
         if (error.code !== 'ENOENT') throw error;
         return '';
@@ -4626,33 +4963,6 @@ test('late startup responses cannot make an exited engine ready or block its exp
   }
 });
 
-test('the engine reaches 1Password only through a separate helper that may load its library', async (t) => {
-  const f = await runningDesktop(t, async () => Response.json({ ok: true }), {
-    allowStart: true,
-    environment: { HOME: '/Users/synthetic', OPENAI_API_KEY: 'sk-synthetic-provider-key' },
-  });
-  f.crash();
-  assert.equal((await f.prepare()).phase, 'ready');
-  const [engine] = f.children;
-  assert.equal(f.helpers.length, 0);
-  engine.emit('message', { type: 'nod-1password-open' });
-  assert.equal(f.helpers.length, 1);
-  const [helper] = f.helpers;
-  assert.match(helper.file, /[\\/]desktop[\\/]main[\\/]onepassword\.mjs$/);
-  assert.equal(helper.options.allowLoadingUnsignedLibraries, true);
-  assert.equal(helper.options.serviceName, 'Nod 1Password');
-  assert.deepEqual(JSON.parse(JSON.stringify(helper.options.env)), { HOME: '/Users/synthetic' });
-  assert.deepEqual(JSON.parse(JSON.stringify(helper.args)), ['0.0.0-test']);
-  assert.deepEqual(JSON.parse(JSON.stringify(helper.sent)), [
-    { message: { type: 'nod-1password-port' }, transfer: [{ end: 'helper' }] },
-  ]);
-  assert.deepEqual(JSON.parse(JSON.stringify(engine.transfers)), [
-    { message: { type: 'nod-1password-port' }, transfer: [{ end: 'engine' }] },
-  ]);
-  engine.emit('exit', 1);
-  assert.equal(helper.killed, true);
-});
-
 test('the engine moves only absolute paths to the system Trash and hears the result', async (t) => {
   const f = await runningDesktop(t, async () => Response.json({ ok: true }), { allowStart: true });
   f.crash();
@@ -4722,14 +5032,223 @@ test('quitting releases the computer at once and a late working message cannot t
   await quitting;
 });
 
-test('a stale engine cannot open a 1Password helper', async (t) => {
-  const f = await runningDesktop(t, async () => Response.json({ ok: true }), { allowStart: true });
+test('the computer stays awake for an upcoming run or phone channel only on power and while the setting is on', async (t) => {
+  for (const platform of ['darwin', 'win32'])
+    await t.test(platform, async (t) => {
+      let upcoming = { running: [], next: null, channels: [] };
+      let battery = false;
+      const f = await runningDesktop(
+        t,
+        async (url) =>
+          Response.json(new URL(url).pathname === '/api/desktop/status' ? upcoming : { ok: true }),
+        { allowStart: true, onBattery: () => battery, platform },
+      );
+      const awake = (held) => {
+        assert.deepEqual(f.awake(), held ? ['prevent-app-suspension'] : []);
+        assert.equal(f.systemHolds.at(-1) ?? false, platform === 'win32' && held);
+      };
+      f.crash();
+      assert.equal((await f.prepare()).phase, 'ready');
+      await f.checkWaiting();
+      awake(false);
+      upcoming = {
+        running: [],
+        next: { title: 'Synthetic briefing', at: new Date(Date.now() + 3_600_000).toISOString() },
+        channels: [],
+      };
+      await f.checkWaiting();
+      awake(true);
+      battery = true;
+      f.holdAwake();
+      awake(false);
+      battery = false;
+      upcoming = { running: [], next: null, channels: ['telegram'] };
+      await f.checkWaiting();
+      awake(true);
+      f.showEngine();
+      const window = f.windows.at(-1);
+      const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame };
+      await f.handlers.get('nod:preferences:save')(event, { keepAwake: false });
+      assert.equal((await f.storage.reopen().get()).keepAwake, false);
+      awake(false);
+      f.children[0].emit('message', { type: 'nod-working', working: true });
+      awake(true);
+      f.children[0].emit('message', { type: 'nod-working', working: false });
+      await f.handlers.get('nod:preferences:save')(event, { keepAwake: true });
+      awake(true);
+      const quitting = f.quit(async () => {});
+      assert.deepEqual(f.awake(), []);
+      f.crash();
+      await quitting;
+      assert.equal(f.systemHolds.includes('closed'), platform === 'win32');
+      assert.equal(f.systemHolds.filter((hold) => hold !== 'closed').at(-1) ?? false, false);
+    });
+});
+
+test(
+  'Windows keep-awake helper holds a system power request until Nod releases it',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const { createSystemAwake } = await import('../main/system-awake.mjs');
+    const failures = [];
+    const helper = createSystemAwake({ onFailure: (reason) => failures.push(reason) });
+    const reason = 'Nod is keeping this computer awake for its work and schedules';
+    const listed = async () => {
+      const { stdout } = await promisify(execFile)('powercfg.exe', ['/requests']);
+      const system = /SYSTEM:\r?\n([\s\S]*?)(?:\r?\n\r?\n|$)/.exec(stdout)?.[1] ?? '';
+      return system.includes(reason);
+    };
+    const until = async (expected) => {
+      for (let attempt = 0; attempt < 120 && (await listed()) !== expected; attempt++)
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      return listed();
+    };
+    try {
+      helper.set(true);
+      assert.equal(await until(true), true);
+      helper.set(false);
+      assert.equal(await until(false), false);
+      helper.set(true);
+      assert.equal(await until(true), true);
+    } finally {
+      helper.close();
+    }
+    assert.equal(await until(false), false);
+    assert.deepEqual(failures, []);
+  },
+);
+
+test('closing the app leaves Nod on and turning it off names what stops first', async (t) => {
+  const prompts = [];
+  let answer = 1;
+  let upcoming = { running: [], next: null, channels: [] };
+  let unavailable = false;
+  const f = await runningDesktop(
+    t,
+    async (url) =>
+      new URL(url).pathname !== '/api/desktop/status'
+        ? Response.json({ ok: true })
+        : unavailable
+          ? new Response('Synthetic failure', { status: 500 })
+          : Response.json(upcoming),
+    {
+      allowStart: true,
+      prompt: (value) => {
+        prompts.push(value);
+        return { response: answer };
+      },
+    },
+  );
   f.crash();
   assert.equal((await f.prepare()).phase, 'ready');
-  const [stale] = f.children;
-  stale.emit('exit', 1);
-  stale.emit('message', { type: 'nod-1password-open' });
-  assert.equal(f.helpers.length, 0);
+  f.showEngine();
+  const window = f.windows.at(-1);
+  f.closeApp();
+  assert.equal(window.isDestroyed(), true);
+  assert.equal(f.children[0].killed, undefined);
+  assert.equal(f.status().phase, 'ready');
+  upcoming = {
+    running: [{ source: 'schedule', visible: false, task: false }],
+    next: { title: 'Synthetic briefing', at: new Date(Date.now() + 3_600_000).toISOString() },
+    channels: ['telegram'],
+  };
+  await f.turnOff();
+  assert.equal(prompts.length, 1);
+  for (const named of ['a scheduled task', 'Synthetic briefing', 'Telegram'])
+    assert.ok(prompts[0].detail.includes(named), named);
+  assert.equal(f.children[0].killed, undefined);
+  unavailable = true;
+  await f.turnOff();
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[1].detail.includes('could not check'));
+  assert.equal(f.children[0].killed, undefined);
+  unavailable = false;
+  upcoming = { running: [], next: null, channels: [] };
+  answer = 0;
+  await f.turnOff();
+  assert.equal(prompts.length, 2);
+  for (let turn = 0; !f.children[0].killed && turn < 1000; turn++)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(f.children[0].killed, true);
+});
+
+test('a login launch starts a set-up Nod without a window and a second login launch stays hidden', async (t) => {
+  for (const argv of [[], ['--background']]) {
+    const f = await runningDesktop(t, async () => Response.json({ ok: true }), {
+      platform: 'win32',
+      initialState: 'upgrade',
+      allowStart: true,
+      argv,
+    });
+    t.after(() => f.close());
+    const open = () => f.windows.filter((window) => !window.isDestroyed()).length;
+    await f.launch();
+    await f.settle();
+    assert.equal(f.status().phase, 'ready');
+    assert.equal(f.children.length, 1);
+    assert.equal(open(), argv.length ? 0 : 1);
+    f.secondInstance(['--background']);
+    assert.equal(open(), argv.length ? 0 : 1);
+    f.secondInstance([]);
+    assert.equal(open(), 1);
+    await f.close();
+  }
+});
+
+test('a ready update installs by itself only when Nod is idle, closed and no run is due soon', async (t) => {
+  const installs = [];
+  let upcoming = {
+    running: [{ source: 'schedule', visible: false, task: false }],
+    next: null,
+    channels: [],
+  };
+  let unavailable = false;
+  const f = await runningDesktop(
+    t,
+    async (url) =>
+      new URL(url).pathname !== '/api/desktop/status'
+        ? Response.json({ ok: true })
+        : unavailable
+          ? new Response('Synthetic failure', { status: 500 })
+          : Response.json(upcoming),
+    {
+      platform: 'win32',
+      allowStart: true,
+      startWindowsInstall: async (options) => installs.push(options.relaunch),
+    },
+  );
+  t.after(() => f.close());
+  f.crash();
+  assert.equal((await f.prepare()).phase, 'ready');
+  f.setUpdates({ ready: { version: '0.10.2' }, dispose: async () => {} });
+  const idle = async () => {
+    await f.updateWhenIdle(await f.checkWaiting());
+  };
+  await idle();
+  upcoming = {
+    running: [],
+    next: { title: 'Synthetic briefing', at: new Date(Date.now() + 10 * 60_000).toISOString() },
+    channels: [],
+  };
+  await idle();
+  upcoming = {
+    running: [],
+    next: { title: 'Synthetic briefing', at: new Date(Date.now() + 3_600_000).toISOString() },
+    channels: [],
+  };
+  f.showEngine();
+  await idle();
+  assert.deepEqual(installs, []);
+  f.windows.at(-1).close();
+  unavailable = true;
+  await idle();
+  assert.deepEqual(installs, []);
+  unavailable = false;
+  await idle();
+  assert.deepEqual(installs, [true]);
+  const resume = JSON.parse(await readFile(join(f.profileRoot, 'update-resume.json'), 'utf8'));
+  assert.equal(resume.hidden, true);
+  assert.equal(resume.version, '0.10.2');
 });
 
 async function fixture(t, platform = 'win32') {
@@ -4799,6 +5318,11 @@ test('server connections encrypt their token, preserve local keys, and never rev
   ])
     await assert.rejects(f.store.saveConnection({ url, token }));
   assert.equal((await f.store.connection()).url, 'https://assistant.example.test');
+  await f.store.saveConnection({ url: 'https://assistant.example.test', token: `  ${token}\n` });
+  assert.deepEqual(await f.reopen().connection(), { url: 'https://assistant.example.test', token });
+  await assert.rejects(
+    f.store.saveConnection({ url: 'https://assistant.example.test', token: '  ' }),
+  );
   f.encryption.isEncryptionAvailable = () => false;
   await assert.rejects(f.store.saveConnection({ url: 'https://other.example.test', token }));
   await assert.rejects(f.reopen().connection());
@@ -4816,6 +5340,10 @@ test('a fresh desktop connects to a server without creating a local Vault, owner
       Response.json({ user: { id: 'server-owner' }, settings: { onboardingCompleted: true } }),
     {
       initialState: 'fresh',
+      openDatabase: () => {
+        preparations++;
+        throw new Error('Choosing a server must not open a local database.');
+      },
       prepareRuntime: () => {
         preparations++;
         throw new Error('Choosing a server must not prepare a local runtime.');
@@ -4872,8 +5400,9 @@ test('verified server connections use the desktop ID and require both sharing ga
       const token = randomBytes(32).toString('base64url');
       const f = await runningDesktop(
         t,
-        async () =>
-          Response.json({
+        async (_resource, init) => {
+          assert.equal(new Headers(init.headers).get('authorization'), `Bearer ${token}`);
+          return Response.json({
             user: { id: 'server-owner' },
             settings: {
               onboardingCompleted: true,
@@ -4881,7 +5410,8 @@ test('verified server connections use the desktop ID and require both sharing ga
               ...(scenario.olderServer ? {} : { usageDataRevision: '1' }),
             },
             analytics: { enabled: scenario.serverAnalytics },
-          }),
+          });
+        },
         {
           initialState: 'fresh',
           packaged: true,
@@ -4900,7 +5430,8 @@ test('verified server connections use the desktop ID and require both sharing ga
           },
           { attempts: 40, interval: 10 },
         );
-        await f.checkRemoteConnection({ url, token });
+        const connection = await f.checkRemoteConnection({ url, token: `  ${token}\n` });
+        assert.equal(connection.token, token);
         assert.equal(
           f.nativeAnalytics.filter((item) => item.event === 'server_connection_verified').length,
           0,
@@ -5080,7 +5611,7 @@ test('the remote desktop starts without a local runtime and fences tokens to its
     assert.equal(window.url, url);
     assert.match(window.options.webPreferences.partition, /^persist:nod-server-/);
     assert.equal(requests[0].options.headers.Authorization, `Bearer ${token}`);
-    assert.equal(requests[0].options.redirect, 'error');
+    assert.equal(requests[0].options.redirect, 'manual');
     const frame = window.webContents.mainFrame;
     const appSession = f.appSessions.get(window.options.webPreferences.partition);
     assert.equal(typeof appSession.permissionCheck, 'function');
@@ -5699,6 +6230,66 @@ test('server token recovery distinguishes a locked store from unreadable ciphert
     });
 });
 
+test('remote connection verification keeps the cause of a failed connection and never shows the token or address', async (t) => {
+  const token = randomBytes(32).toString('base64url');
+  const failed = (code, message) =>
+    new TypeError('fetch failed', {
+      cause: Object.assign(new Error(message), { code, hostname: 'assistant.example.test' }),
+    });
+  const causes = [
+    [failed('ENOTFOUND', 'getaddrinfo ENOTFOUND assistant.example.test'), 'ENOTFOUND'],
+    [failed('EAI_AGAIN', 'getaddrinfo EAI_AGAIN assistant.example.test'), 'EAI_AGAIN'],
+    [
+      failed(
+        'ERR_TLS_CERT_ALTNAME_INVALID',
+        "Hostname/IP does not match certificate's altnames: Host: assistant.example.test. is not in the cert's altnames",
+      ),
+      'ERR_TLS_CERT_ALTNAME_INVALID',
+    ],
+    [new DOMException('The operation timed out.', 'TimeoutError'), undefined],
+    [failed(`Bearer ${token}`, `assistant.example.test rejected Bearer ${token}`), undefined],
+  ];
+  const seen = new Set();
+  for (const [cause, code] of causes) {
+    const f = await runningDesktop(
+      t,
+      async () => {
+        throw cause;
+      },
+      { initialState: 'fresh' },
+    );
+    const error = await f
+      .checkRemoteConnection({ url: 'https://assistant.example.test', token })
+      .catch((failure) => failure);
+    assert.equal(typeof error?.message, 'string');
+    if (code) assert.ok(error.message.includes(code), error.message);
+    assert.ok(!error.message.includes(token));
+    assert.ok(!error.message.includes('assistant.example.test'));
+    seen.add(error.message);
+    await f.close();
+  }
+  assert.equal(seen.size, causes.length);
+});
+
+test('remote connection verification names the status of a server that answers without a session', async (t) => {
+  const token = randomBytes(32).toString('base64url');
+  const seen = new Set();
+  for (const status of [404, 500, 502]) {
+    const f = await runningDesktop(t, async () => new Response('<html></html>', { status }), {
+      initialState: 'fresh',
+    });
+    const error = await f
+      .checkRemoteConnection({ url: 'https://assistant.example.test', token })
+      .catch((failure) => failure);
+    assert.equal(typeof error?.message, 'string');
+    assert.ok(error.message.includes(String(status)), error.message);
+    assert.ok(!error.message.includes(token));
+    seen.add(error.message);
+    await f.close();
+  }
+  assert.equal(seen.size, 3);
+});
+
 test('remote connection verification rejects redirects before a second server receives the token', async (t) => {
   const { createServer: createHttpServer } = await import('node:http');
   let redirected = 0;
@@ -5720,6 +6311,7 @@ test('remote connection verification rejects redirects before a second server re
   const f = await runningDesktop(t, fetch, { initialState: 'fresh' });
   await assert.rejects(
     f.checkRemoteConnection({ url: `http://127.0.0.1:${source.address().port}`, token }),
+    (error) => error.message.includes('302') && !error.message.includes(token),
   );
   assert.equal(redirected, 0);
   assert.equal(await f.storage.store.connection(), null);
@@ -5835,6 +6427,8 @@ app.whenReady().then(async () => {
     assert.deepEqual(restarted.preferences, {
       launchAtLogin: true,
       notifications: false,
+      notificationSound: false,
+      keepAwake: true,
       theme: 'system',
       zoomFactor: 1,
       onboardingPreferenceStep: 'complete',
@@ -5889,6 +6483,7 @@ test('startup reads preserve older settings for rollback until an owner preferen
   const settings = await store.get();
   assert.equal(settings.theme, 'dark');
   assert.equal(settings.notifications, true);
+  assert.equal(settings.notificationSound, false);
   assert.equal(settings.onboardingPreferenceStep, 'complete');
   assert.equal(await readFile(f.path, 'utf8'), previous);
   const blocked = createSettingsStore(f.path, {
@@ -7038,6 +7633,264 @@ test('public GitHub metadata redirects resolve to verified Mac runtime and Windo
   manifest.runtime.bytes = 700;
   redirect = 'https://github.com/n8n-io/other/releases/download/nod-v0.5.2/release-win32-x64.json';
   await assert.rejects(windows.latest('0.5.0'), /latest desktop release is invalid/);
+});
+
+test('Linux updates read the public release manifest and carry its Flatpak commit', async () => {
+  const base = 'https://github.com/n8n-io/nod/releases';
+  const manifestUrl = `${base}/download/nod-v0.5.2/release-linux-x64.json`;
+  const manifest = {
+    version: '0.5.2',
+    platform: 'linux-x64',
+    source: 'a'.repeat(40),
+    commit: 'b'.repeat(64),
+  };
+  const linux = createUpdateSource({
+    os: 'linux',
+    fetch: async (url) => {
+      if (url === `${base}/latest/download/release-linux-x64.json`)
+        return new Response(null, { status: 302, headers: { location: manifestUrl } });
+      if (url === manifestUrl) return Response.json(manifest);
+      assert.fail(`Unexpected release request ${url}`);
+    },
+  });
+  assert.deepEqual(await linux.latest('0.5.0'), {
+    version: '0.5.2',
+    source: manifest.source,
+    commit: manifest.commit,
+  });
+  assert.equal(await linux.latest('0.5.2'), undefined);
+  manifest.commit = 'invalid';
+  await assert.rejects(linux.latest('0.5.0'), /metadata is incompatible/);
+});
+
+test('Flatpak updates install only the commit the public release describes and retry a failed install', async () => {
+  const commit = 'c'.repeat(64);
+  const installs = [];
+  const restarted = [];
+  let available;
+  let failInstall = true;
+  let closed = false;
+  let candidate = { version: '0.5.2', source: 'a'.repeat(40), commit: 'd'.repeat(64) };
+  const updater = createFlatpakUpdater({
+    connect: async () => ({
+      onAvailable: (handler) => (available = handler),
+      update: async () => {
+        installs.push(commit);
+        if (failInstall) throw new Error('Self update not supported');
+      },
+      close: () => (closed = true),
+    }),
+    source: { latest: async () => candidate },
+    currentVersion: '0.5.0',
+    restart: async (ready) => restarted.push(ready.version),
+  });
+  assert.equal(await updater.check(), undefined);
+  available({ 'remote-commit': commit });
+  assert.equal(await updater.check(), undefined);
+  assert.deepEqual(installs, []);
+  candidate = { ...candidate, commit };
+  await assert.rejects(updater.check(), /Self update not supported/);
+  assert.equal(updater.ready, undefined);
+  failInstall = false;
+  assert.equal((await updater.check()).version, '0.5.2');
+  await updater.check();
+  assert.deepEqual(installs, [commit, commit]);
+  await updater.restart();
+  assert.deepEqual(restarted, ['0.5.2']);
+  await updater.dispose();
+  assert.equal(closed, true);
+  await assert.rejects(updater.restart(), /No desktop update is ready/);
+});
+
+test('disposing a Flatpak updater rejects a stalled connection attempt instead of waiting out the install timeout', async () => {
+  const updater = createFlatpakUpdater({
+    connect: () => new Promise(() => {}),
+    source: { latest: async () => assert.fail('No source request is needed.') },
+    currentVersion: '0.5.0',
+    restart: async () => {},
+    installTimeout: 30 * 60 * 1000,
+  });
+  const checking = updater.check();
+  await new Promise(setImmediate);
+  await updater.dispose();
+  await assert.rejects(checking, /Nod is closing/);
+});
+
+test('a Flatpak update that finds nothing to install succeeds only when the deployed commit already matches the candidate', async () => {
+  const commit = 'c'.repeat(64);
+  for (const matches of [true, false]) {
+    let available;
+    const updater = createFlatpakUpdater({
+      connect: async () => ({
+        onAvailable: (handler) => (available = handler),
+        update: async () => {
+          throw Object.assign(new Error('The Flatpak portal found nothing to install.'), {
+            code: 'FLATPAK_UPDATE_EMPTY',
+          });
+        },
+        close: () => {},
+      }),
+      source: { latest: async () => ({ version: '0.5.2', source: 'a'.repeat(40), commit }) },
+      currentVersion: '0.5.0',
+      restart: async () => {},
+    });
+    assert.equal(await updater.check(), undefined);
+    available({ 'remote-commit': commit, 'local-commit': matches ? commit : 'd'.repeat(64) });
+    if (matches) assert.equal((await updater.check()).version, '0.5.2');
+    else await assert.rejects(updater.check(), /nothing to install/);
+    await updater.dispose();
+  }
+});
+
+test('a Flatpak install that waits on an unanswered desktop prompt stops after its timeout and can be retried', async () => {
+  const commit = 'c'.repeat(64);
+  let answered = false;
+  let available;
+  const updater = createFlatpakUpdater({
+    connect: async () => ({
+      onAvailable: (handler) => (available = handler),
+      update: () => (answered ? Promise.resolve() : new Promise(() => {})),
+      close: () => {},
+    }),
+    source: { latest: async () => ({ version: '0.5.2', source: 'a'.repeat(40), commit }) },
+    currentVersion: '0.5.0',
+    restart: async () => {},
+    installTimeout: 20,
+  });
+  const keepAlive = setInterval(() => {}, 10);
+  try {
+    await updater.check();
+    available({ 'remote-commit': commit });
+    await assert.rejects(updater.check(), /did not finish/);
+    answered = true;
+    assert.equal((await updater.check()).version, '0.5.2');
+  } finally {
+    clearInterval(keepAlive);
+  }
+});
+
+test('RPM updates read their own release manifest and carry no commit', async () => {
+  const base = 'https://github.com/n8n-io/nod/releases';
+  const manifestUrl = `${base}/download/nod-v0.5.2/release-linux-x64-rpm.json`;
+  const manifest = {
+    version: '0.5.2',
+    platform: 'linux-x64-rpm',
+    source: 'a'.repeat(40),
+    rpm: { file: 'nod-linux-x64.rpm', bytes: 100, sha256: 'b'.repeat(64) },
+  };
+  const rpm = createUpdateSource({
+    os: 'linux',
+    packaging: 'rpm',
+    fetch: async (url) => {
+      if (url === `${base}/latest/download/release-linux-x64-rpm.json`)
+        return new Response(null, { status: 302, headers: { location: manifestUrl } });
+      if (url === manifestUrl) return Response.json(manifest);
+      assert.fail(`Unexpected release request ${url}`);
+    },
+  });
+  assert.deepEqual(await rpm.latest('0.5.0'), { version: '0.5.2', source: manifest.source });
+  assert.equal(await rpm.latest('0.5.2'), undefined);
+  manifest.rpm.file = 'other.rpm';
+  await assert.rejects(rpm.latest('0.5.0'), /metadata is incompatible/);
+});
+
+test('the first automatic update check still notifies when saved notification preferences have not been applied in memory yet', async (t) => {
+  const profile = await fixture(t);
+  await profile.store.save({ notifications: true });
+  const updater = createNoticeUpdater({
+    source: { latest: async () => ({ version: '0.5.2', source: 'a'.repeat(40) }) },
+    currentVersion: '0.5.0',
+    command: 'sudo dnf upgrade nod',
+  });
+  t.after(() => updater.dispose());
+  const f = await runningDesktop(t, () => assert.fail('No engine request is needed.'), {
+    notificationsSupported: true,
+    storedProfile: profile,
+  });
+  await f.checkUpdates(updater, false);
+  assert.equal(f.notifications.length, 1);
+  assert.equal(await f.storage.store.announcedPackageVersion(), '0.5.2');
+});
+
+test('an RPM install announces a newer release once across restarts, shows the package command, and never offers a restart', async (t) => {
+  const updater = createNoticeUpdater({
+    source: { latest: async () => ({ version: '0.5.2', source: 'a'.repeat(40) }) },
+    currentVersion: '0.5.0',
+    command: 'sudo dnf upgrade nod',
+  });
+  t.after(() => updater.dispose());
+  const prompts = [];
+  const f = await runningDesktop(t, () => assert.fail('No engine request is needed.'), {
+    notificationsSupported: true,
+    prompt: (options) => {
+      prompts.push(options);
+      return { response: 0 };
+    },
+  });
+  await f.showSettings();
+  const window = f.windows.at(-1);
+  await f.handlers.get('nod:settings:save')(
+    { sender: window.webContents, senderFrame: window.webContents.mainFrame },
+    { notifications: true },
+  );
+  window.minimize();
+  const before = f.notifications.length;
+  await f.checkUpdates(updater, false);
+  await f.checkUpdates(updater, false);
+  assert.equal(f.notifications.length, before + 1);
+  assert.equal(prompts.length, 0);
+  await f.checkUpdates(updater);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0].message, /0\.5\.2 is available/);
+  assert.match(prompts[0].detail, /sudo dnf upgrade nod/);
+  assert.deepEqual(f.clipboardText, ['sudo dnf upgrade nod']);
+  assert.equal(updater.ready, undefined);
+  assert.equal(f.restartMenu.enabled, false);
+  const restarted = await runningDesktop(t, () => assert.fail('No engine request is needed.'), {
+    notificationsSupported: true,
+    storedProfile: f.storage,
+  });
+  await restarted.showSettings();
+  const restartedWindow = restarted.windows.at(-1);
+  await restarted.handlers.get('nod:settings:save')(
+    { sender: restartedWindow.webContents, senderFrame: restartedWindow.webContents.mainFrame },
+    { notifications: true },
+  );
+  restartedWindow.minimize();
+  const restartedBefore = restarted.notifications.length;
+  const sameVersion = createNoticeUpdater({
+    source: { latest: async () => ({ version: '0.5.2', source: 'a'.repeat(40) }) },
+    currentVersion: '0.5.0',
+    command: 'sudo dnf upgrade nod',
+  });
+  t.after(() => sameVersion.dispose());
+  await restarted.checkUpdates(sameVersion, false);
+  assert.equal(restarted.notifications.length, restartedBefore);
+  const newerVersion = createNoticeUpdater({
+    source: { latest: async () => ({ version: '0.5.3', source: 'a'.repeat(40) }) },
+    currentVersion: '0.5.0',
+    command: 'sudo dnf upgrade nod',
+  });
+  t.after(() => newerVersion.dispose());
+  await restarted.checkUpdates(newerVersion, false);
+  assert.equal(restarted.notifications.length, restartedBefore + 1);
+});
+
+test('an RPM updater reports its checking and idle phases so the menu can show progress', async (t) => {
+  const latest = deferred();
+  const phases = [];
+  const updater = createNoticeUpdater({
+    source: { latest: () => latest.promise },
+    currentVersion: '0.5.0',
+    command: 'sudo dnf upgrade nod',
+    onStatus: (phase) => phases.push(phase),
+  });
+  t.after(() => updater.dispose());
+  const checking = updater.check();
+  assert.deepEqual(phases, ['checking']);
+  latest.resolve(undefined);
+  await checking;
+  assert.deepEqual(phases, ['checking', 'idle']);
 });
 
 test(
@@ -8394,9 +9247,10 @@ async function updatePreparation({
       engineRoot: resourcesPath,
       pathToFileURL,
       join,
-      engine: undefined,
+      computerState: undefined,
       closingEngine: false,
       pendingPreload: undefined,
+      chromiumFetch: request,
       updateEvent: async () => {},
       loadRuntime: async (url) =>
         url.endsWith('/windows.mjs')
@@ -8828,7 +9682,7 @@ test('desktop preference steps and completion require the owned normal app and d
     });
 });
 
-test('native readiness notification waits for full runtime readiness and reaches opted-in background users once', async (t) => {
+test('native readiness notification follows the engine without waiting for the computer and reaches opted-in background users once', async (t) => {
   for (const scenario of [
     { enabled: true, focused: false, supported: true, expected: 1 },
     { enabled: false, focused: false, supported: true, expected: 0 },
@@ -8838,15 +9692,18 @@ test('native readiness notification waits for full runtime readiness and reaches
     await t.test(JSON.stringify(scenario), async (t) => {
       const resources = deferred();
       const storage = deferred();
+      const opening = deferred();
       const f = await runningDesktop(t, async () => Response.json({ ok: true }), {
         initialState: 'fresh',
         allowStart: true,
-        prepareRuntime: async ({ onStorageReady }) => {
-          const runtime = { env: {} };
-          await onStorageReady(runtime);
-          storage.resolve();
+        openDatabase: async () => {
+          opening.resolve();
+          await storage.promise;
+          return syntheticDatabase();
+        },
+        prepareRuntime: async () => {
           await resources.promise;
-          return runtime;
+          return { environment: {} };
         },
         notificationsSupported: scenario.supported,
       });
@@ -8854,14 +9711,20 @@ test('native readiness notification waits for full runtime readiness and reaches
         await f.storage.store.save({ notifications: scenario.enabled });
         await f.launch();
         void f.prepare();
-        await storage.promise;
+        await opening.promise;
         const window = f.windows[0];
         window.focused = scenario.focused;
         assert.equal(f.notifications.length, 0);
-        resources.resolve();
+        storage.resolve();
         await f.settle();
         await new Promise(setImmediate);
+        assert.notEqual(f.status().runtime.phase, 'ready');
         assert.equal(f.notifications.length, scenario.expected);
+        resources.resolve();
+        await waitFor(() => assert.equal(f.status().runtime.phase, 'ready'), {
+          attempts: 40,
+          interval: 10,
+        });
         f.notifyReady();
         f.notifyReady();
         await new Promise(setImmediate);
@@ -8872,6 +9735,7 @@ test('native readiness notification waits for full runtime readiness and reaches
           assert.equal(window.focused, true);
         }
       } finally {
+        storage.resolve();
         resources.resolve();
         await f.close();
       }
@@ -9667,7 +10531,8 @@ test('onboarding completion crosses the client and native boundary in each suppo
         }
         const client = await onboardingClient(native.bridge);
         assert.equal(client.desktopRuntimeAvailable(), local);
-        if (local) await client.completeDesktopPreferences();
+        if (local)
+          assert.equal(typeof (await client.completeDesktopPreferences()).launchAtLogin, 'boolean');
         if (remote) {
           assert.equal(native.bridge.localRuntime, undefined);
           assert.equal(native.bridge.prepare, undefined);
@@ -9808,14 +10673,15 @@ const args = process.argv.slice(2);
 const input = fs.readFileSync(0, 'utf8');
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args, input }) + '\\n');
 const answers = ${JSON.stringify(answers)};
-const key = Object.keys(answers).find((prefix) => args.join(' ').startsWith(prefix));
-let answer = key ? answers[key] : { ok: true, data: args[0] === 'snapshot' ? { complete: true, tree: { role: 'window', name: 'Mail' } } : {} };
+const key = Object.keys(answers).filter((prefix) => args.join(' ').startsWith(prefix)).sort((a, b) => b.length - a.length)[0];
+let answer = key ? answers[key] : { ok: true, data: args[0] === 'snapshot' ? { complete: true, tree: { role: 'window', name: 'Mail' } } : args[0] === 'find' ? { matches: [] } : {} };
 if (Array.isArray(answer)) {
   const counter = ${JSON.stringify(log)} + '.' + key.replaceAll(' ', '_');
   const seen = fs.existsSync(counter) ? Number(fs.readFileSync(counter, 'utf8')) : 0;
   fs.writeFileSync(counter, String(seen + 1));
   answer = answer[Math.min(seen, answer.length - 1)];
 }
+if (args[0] === 'screenshot' && answer.ok) fs.writeFileSync(args.at(-1), 'png');
 process.stdout.write(JSON.stringify(answer));
 `,
     { mode: 0o755 },
@@ -9877,7 +10743,11 @@ const mailWindow = {
     },
   ],
 };
-const refused = (code, message) => ({ ok: false, error: { code, message } });
+const refused = (code, message, delivery) => ({
+  ok: false,
+  error: { code, message, ...(delivery ? { disposition: { delivery } } : {}) },
+});
+const fieldRead = (states) => ({ ok: true, data: { tree: { role: 'textfield', states } } });
 
 test('computer use binds current window content and hides password content', async (t) => {
   const window = (value, ref, focused = false) => ({
@@ -9989,14 +10859,372 @@ test('computer use binds a long list only by the rows the step needs', async (t)
   const arrived = await inspect();
   const moved = await inspect();
   assert.equal(first.incomplete, true);
-  assert.match(JSON.stringify(first.tree), /New Message.*Message 7/);
-  assert.doesNotMatch(JSON.stringify(first.tree), /Message 8|Message 499/);
+  assert.match(first.context, /New Message[\s\S]*Message 7/);
+  assert.doesNotMatch(first.context, /Message 8|Message 499/);
   assert.equal(first.state, arrived.state);
   assert.notEqual(first.state, moved.state);
   await assert.rejects(inspect(), /no longer in the window/);
   const compose = await inspect();
   assert.equal(compose.incomplete, false);
-  assert.match(JSON.stringify(compose.tree), /Message 24 value/);
+  assert.match(compose.context, /Message 24 value/);
+});
+
+test('computer use checks a large window only around the control it acts on', async (t) => {
+  const page = (far, to, focused = false, twin = false) => ({
+    ok: true,
+    data: {
+      complete: true,
+      tree: {
+        role: 'window',
+        name: 'Workspace',
+        children: [
+          {
+            role: 'group',
+            name: 'Notes',
+            children: [
+              ...Array.from({ length: 300 }, (_, index) => ({
+                role: 'statictext',
+                name: `${index ? 'Note' : far} ${index} ${'x'.repeat(80)}`,
+              })),
+              ...(twin ? [{ role: 'button', name: 'Send' }] : []),
+            ],
+          },
+          {
+            role: 'group',
+            name: 'Message',
+            children: [
+              { role: 'textfield', name: 'To', value: to },
+              {
+                role: 'textarea',
+                name: 'Body',
+                value: 'See you Friday',
+                states: focused ? ['focused'] : [],
+              },
+              { role: 'button', name: 'Send' },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  const desktop = await fakeDesktop(t, {
+    snapshot: [
+      page('Note', 'ana@example.test'),
+      page('Changed note', 'ana@example.test'),
+      page('Note', 'bo@example.test'),
+      page('Note', 'ana@example.test', true),
+      page('Note', 'ana@example.test', false, true),
+    ],
+  });
+  const inspect = (control) =>
+    desktop.helper.request({ op: 'inspect', app: 'Notes', window: 'w-1', control });
+  const send = { role: 'button', name: 'Send' };
+  const first = await inspect(send);
+  assert.ok(first.context.length <= 12_000);
+  assert.match(first.context, /"Send"/);
+  assert.match(first.context, /"To" = "ana@example.test"/);
+  assert.match(first.context, /"Workspace"/);
+  assert.match(first.context, /more not shown/);
+  assert.match(first.context, /Note 299 /);
+  assert.doesNotMatch(first.context, /Note 0 /);
+  assert.equal(first.incomplete, true);
+  assert.equal((await inspect(send)).state, first.state);
+  assert.notEqual((await inspect(send)).state, first.state);
+  assert.match((await inspect()).context, /"Body" = "See you Friday"/);
+  await assert.rejects(inspect(send), /could not tell which part/);
+});
+
+test('computer use checks a grouped mail list around the row it acts on', async (t) => {
+  const groups = ['Today', 'Yesterday', 'Last week', 'Last month', 'Older'];
+  const inbox = (selectedRows) => ({
+    ok: true,
+    data: {
+      complete: true,
+      tree: {
+        role: 'window',
+        name: 'Inbox - Outlook',
+        children: [
+          { role: 'button', name: 'New mail' },
+          {
+            role: 'table',
+            name: 'Message list',
+            children: groups.map((group, groupIndex) => ({
+              role: 'group',
+              name: group,
+              children: Array.from({ length: 10 }, (_, index) => {
+                const number = groupIndex * 10 + index;
+                return {
+                  role: 'row',
+                  name: `Mail ${number} from sender${number}@example.test ${'preview text '.repeat(30)}`,
+                  states: [
+                    ...(selectedRows.includes(number) ? ['selected'] : []),
+                    ...(number === 37 ? ['focused'] : []),
+                  ],
+                };
+              }),
+            })),
+          },
+        ],
+      },
+    },
+  });
+  const desktop = await fakeDesktop(t, {
+    snapshot: [inbox([37]), inbox([37]), inbox([3, 37])],
+  });
+  const row = (await desktop.helper.request({ op: 'inspect', app: 'Outlook', window: 'w-1' }))
+    .context;
+  assert.ok(row.length <= 12_000);
+  assert.match(row, /Mail 37 from/);
+  const click = await desktop.helper.request({
+    op: 'inspect',
+    app: 'Outlook',
+    window: 'w-1',
+    control: {
+      role: 'row',
+      name: inbox([37]).data.tree.children[1].children[2].children[2].name,
+    },
+  });
+  assert.ok(click.context.length <= 12_000);
+  assert.match(click.context, /Mail 22 from/);
+  const both = (await desktop.helper.request({ op: 'inspect', app: 'Outlook', window: 'w-1' }))
+    .context;
+  assert.match(both, /Mail 3 from/);
+  assert.match(both, /Mail 37 from/);
+});
+
+test('computer use names the inner list as focused when a nested list has focus', async (t) => {
+  const outline = (focused) => ({
+    ok: true,
+    data: {
+      complete: true,
+      tree: {
+        role: 'window',
+        name: 'Projects',
+        children: [
+          {
+            role: 'outline',
+            name: 'Folders',
+            children: ['Inbox', 'Archive'].map((name) => ({
+              role: 'list',
+              name,
+              states: name === focused ? ['focused'] : [],
+              children: [{ role: 'row', name: `${name} item` }],
+            })),
+          },
+        ],
+      },
+    },
+  });
+  const desktop = await fakeDesktop(t, { snapshot: [outline('Inbox'), outline('Archive')] });
+  const inspect = () => desktop.helper.request({ op: 'inspect', app: 'Files', window: 'w-1' });
+  const inbox = await inspect();
+  assert.deepEqual(
+    inbox.focused.map((item) => item.name),
+    ['Inbox'],
+  );
+  assert.notEqual((await inspect()).focus, inbox.focus);
+});
+
+test('computer use treats a list whose cells all report focus as one focused control', async (t) => {
+  const desktop = await fakeDesktop(t, {
+    snapshot: {
+      ok: true,
+      data: {
+        complete: true,
+        tree: {
+          role: 'window',
+          name: 'Inbox',
+          children: [
+            { role: 'textfield', name: 'To', value: '', states: ['focused'] },
+            {
+              role: 'table',
+              name: 'Messages',
+              children: Array.from({ length: 300 }, (_, index) => ({
+                role: 'row',
+                children: [{ role: 'cell', name: `Row ${index}`, states: ['focused'] }],
+              })),
+            },
+          ],
+        },
+      },
+    },
+  });
+  const inspected = await desktop.helper.request({ op: 'inspect', app: 'Mail', window: 'w-1' });
+  assert.deepEqual(
+    inspected.focused.map((item) => item.role),
+    ['textfield', 'table'],
+  );
+  assert.doesNotMatch(inspected.context, /Row 1/);
+});
+
+test('computer use keeps a window binding when another control turns on as the app comes forward', async (t) => {
+  const compose = (tools, send, to = 'ana@example.test') => ({
+    ok: true,
+    data: {
+      complete: true,
+      tree: {
+        role: 'window',
+        name: 'New Message',
+        children: [
+          { role: 'textfield', name: 'To', value: to },
+          { role: 'button', name: 'Writing Tools', states: tools ? [] : ['disabled'] },
+          { role: 'button', name: 'Send', states: send ? [] : ['disabled'] },
+        ],
+      },
+    },
+  });
+  const desktop = await fakeDesktop(t, {
+    snapshot: [
+      compose(false, true),
+      compose(true, true),
+      compose(true, false),
+      compose(true, true, 'bo@example.test'),
+    ],
+  });
+  const send = { role: 'button', name: 'Send' };
+  const inspect = () =>
+    desktop.helper.request({ op: 'inspect', app: 'Mail', window: 'w-1', control: send });
+  const background = await inspect();
+  assert.equal((await inspect()).state, background.state);
+  assert.equal((await inspect()).state, background.state);
+  assert.notEqual((await inspect()).state, background.state);
+});
+
+test('computer use reads a window again in front when its tree is not ready in the background', async (t) => {
+  const desktop = await fakeDesktop(t, {
+    'list-windows': mailWindow,
+    snapshot: [
+      {
+        ok: false,
+        error: {
+          code: 'TIMEOUT',
+          message: 'Operation exceeded its deadline',
+          details: { kind: 'deadline' },
+          disposition: { delivery: 'not_delivered', retry: 'safe' },
+        },
+      },
+      { ok: true, data: { complete: true, tree: { role: 'window', name: 'Inbox' } } },
+    ],
+  });
+  const read = await desktop.helper.request({ op: 'snapshot', app: 'Mail', window: 'w-1' });
+  assert.equal(read.tree.name, 'Inbox');
+  const calls = await desktop.calls();
+  assert.equal(calls.length, 3);
+  assert.match(calls[0], /^snapshot --app Mail --window-id w-1 /);
+  assert.equal(calls[1], 'focus-window --app Mail --window-id w-1');
+  assert.match(calls[2], /^snapshot --app Mail --window-id w-1 /);
+});
+
+test('computer use never repeats an input that timed out after it was delivered', async (t) => {
+  const desktop = await fakeDesktop(t, {
+    'list-windows': mailWindow,
+    click: {
+      ok: false,
+      error: {
+        code: 'TIMEOUT',
+        message: 'Operation exceeded its deadline',
+        details: { kind: 'deadline' },
+        disposition: { delivery: 'delivered_unverified', retry: 'unsafe' },
+      },
+    },
+  });
+  await assert.rejects(
+    desktop.helper.request({ op: 'press', ref: '@s1abcdef:e1', app: 'Mail', window: 'w-1' }),
+    /TIMEOUT/,
+  );
+  assert.deepEqual(await desktop.calls(), ['click @s1abcdef:e1']);
+});
+
+test('computer use brings a window forward when its control stays disabled in the background', async (t) => {
+  const desktop = await fakeDesktop(t, {
+    'list-windows': mailWindow,
+    'click @s1abcdef:e1 --headed': { ok: true, data: {} },
+    click: {
+      ok: false,
+      error: {
+        code: 'TIMEOUT',
+        message: 'Target did not become actionable within the wait budget',
+        details: { kind: 'actionability_timeout' },
+        disposition: { delivery: 'not_delivered', retry: 'safe' },
+      },
+    },
+  });
+  await desktop.helper.request({ op: 'press', ref: '@s1abcdef:e1', app: 'Mail', window: 'w-1' });
+  assert.deepEqual(await desktop.calls(), [
+    'click @s1abcdef:e1',
+    'focus-window --app Mail --window-id w-1',
+    'click @s1abcdef:e1',
+    'click @s1abcdef:e1 --headed',
+  ]);
+});
+
+test('computer use lists hidden and minimized windows it can read and skips ones it cannot', async (t) => {
+  const desktop = await fakeDesktop(t, {
+    'list-windows --app Obsidian': {
+      ok: true,
+      data: [
+        { id: 'w-backdrop', pid: 7, title: 'Untitled', accessible: false, visible: true },
+        { id: 'w-note', pid: 7, title: 'Note', accessible: true, visible: false, minimized: true },
+        { id: 'w-other', pid: 8, title: 'Other', accessible: true, visible: true },
+      ],
+    },
+  });
+  const { windows } = await desktop.helper.request({ op: 'windows', app: 'Obsidian', pid: 7 });
+  assert.deepEqual(windows, [{ id: 'w-note', title: 'Note', hidden: true }]);
+});
+
+test('computer use still lists apps when the frontmost app does not answer accessibility', async (t) => {
+  const desktop = await fakeDesktop(t, {
+    'list-apps': {
+      ok: true,
+      data: {
+        apps: [
+          {
+            pid: 7,
+            bundle_id: 'com.apple.iWork.Numbers',
+            name: 'Numbers',
+            presentation: 'foreground',
+          },
+          {
+            pid: 8,
+            bundle_id: 'com.toggl.daneel',
+            name: 'Toggl Track',
+            presentation: 'foreground',
+          },
+        ],
+      },
+    },
+    'list-windows --app Numbers': {
+      ok: true,
+      data: [{ id: 'w-7', pid: 7, title: 'Budget', accessible: true, visible: true }],
+    },
+    'list-windows': refused('PERM_DENIED', 'Accessibility surface read failed for AXFrontmost'),
+  });
+  const { apps } = await desktop.helper.request({ op: 'apps' });
+  assert.deepEqual(
+    apps.map((app) => app.name),
+    ['Numbers', 'Toggl Track'],
+  );
+});
+
+test('computer use takes a screenshot of a window too large to read completely', async (t) => {
+  const focused = (node) => ({ ok: true, data: { matches: [node], truncated: false } });
+  const desktop = await fakeDesktop(t, {
+    find: [
+      focused({ role: 'textfield', name: 'Search', states: ['focused'], path: ['window'] }),
+      focused({ role: 'textfield', states: ['focused', 'secure'], path: ['window'] }),
+      focused({ role: 'statictext', states: ['focused'], path: ['window', 'securetextfield'] }),
+      refused('TIMEOUT', 'Operation exceeded its deadline'),
+    ],
+    snapshot: { ok: true, data: { complete: false, truncated: true, tree: { role: 'window' } } },
+  });
+  const shoot = () =>
+    desktop.helper.request({ op: 'screenshot', app: 'Mail', window: 'w-1', noSecureFocus: true });
+  assert.ok((await shoot()).image);
+  await assert.rejects(shoot(), /password field has focus/);
+  await assert.rejects(shoot(), /password field has focus/);
+  await assert.rejects(shoot(), /TIMEOUT/);
+  assert.equal((await desktop.calls()).filter((call) => call.startsWith('screenshot')).length, 1);
 });
 
 test('computer use can create a first document without exposing the Apple or app menu', async (t) => {
@@ -10118,12 +11346,18 @@ test('computer use refuses a password focus or renamed control at delivery', asy
 test('computer use refuses a changed keyboard target even when window content stays the same', async (t) => {
   const tree = (selected) => ({
     role: 'window',
-    children: ['First', 'Second'].map((name, index) => ({
-      role: 'textfield',
-      name,
-      value: '',
-      states: index === selected ? ['focused'] : [],
-    })),
+    children: [
+      {
+        role: 'list',
+        name: 'Fields',
+        children: ['First', 'Second'].map((name, index) => ({
+          role: 'textfield',
+          name,
+          value: '',
+          states: index === selected ? ['focused'] : [],
+        })),
+      },
+    ],
   });
   const desktop = await fakeDesktop(
     t,
@@ -10307,10 +11541,208 @@ test('computer use pastes into a message body in front and restores the owner cl
   assert.deepEqual(await desktop.calls(), [
     'focus-window --app Mail --window-id w-1',
     'focus @s1abcdef:e1',
-    'snapshot --app Mail --window-id w-1 --max-depth 50',
+    'find --app Mail --window-id w-1 --state focused --limit 0 --timeout-ms 25000',
     'press cmd+v --app Mail --window-id w-1 --headed',
   ]);
   assert.equal(desktop.clipboard(), 'owner copied this');
+});
+
+test('computer use clicks a field that ignores accessibility focus and types or pastes only once it has focus', async (t) => {
+  const answers = (focused, extra = {}) => ({
+    'list-windows': mailWindow,
+    'type @s1abcdef:e1 --stdin --headed': { ok: true, data: {} },
+    type: refused('POLICY_DENIED', 'semantic action is unavailable and focus fallback is denied'),
+    'focus @s1abcdef:e1': { ok: true, data: { disposition: { delivery: 'delivered_unverified' } } },
+    'snapshot --root @s1abcdef:e1 --max-depth 0': [
+      fieldRead([]),
+      fieldRead([]),
+      fieldRead(focused ? ['focused'] : []),
+    ],
+    ...extra,
+  });
+  const request = {
+    op: 'type',
+    ref: '@s1abcdef:e1',
+    app: 'Mail',
+    window: 'w-1',
+    role: 'textfield',
+    text: 'Hi Toni',
+  };
+  const focusRead = 'snapshot --root @s1abcdef:e1 --max-depth 0 --timeout-ms 25000';
+  const typed = await fakeDesktop(t, answers(true));
+  await typed.helper.request(request);
+  assert.deepEqual(await typed.calls(), [
+    'type @s1abcdef:e1 --stdin',
+    'focus-window --app Mail --window-id w-1',
+    'type @s1abcdef:e1 --stdin',
+    focusRead,
+    'focus @s1abcdef:e1',
+    focusRead,
+    'click @s1abcdef:e1 --headed',
+    focusRead,
+    'find --app Mail --window-id w-1 --state focused --limit 0 --timeout-ms 25000',
+    'type @s1abcdef:e1 --stdin --headed',
+  ]);
+
+  const keptFocus = await fakeDesktop(
+    t,
+    answers(true, { 'snapshot --root @s1abcdef:e1 --max-depth 0': fieldRead(['focused']) }),
+  );
+  await keptFocus.helper.request(request);
+  assert.ok(!(await keptFocus.calls()).some((call) => /^(focus|click) @s1abcdef:e1/.test(call)));
+
+  const changedWindow = await fakeDesktop(
+    t,
+    answers(true, { 'snapshot --root @s1abcdef:e1 --max-depth 0': fieldRead(['focused']) }),
+  );
+  await assert.rejects(
+    changedWindow.helper.request({ ...request, settable: false, expected: 'checked-state' }),
+  );
+  assert.ok(!(await changedWindow.calls()).some((call) => call.startsWith('press cmd+v')));
+
+  const lostFocus = await fakeDesktop(t, answers(true));
+  await assert.rejects(
+    lostFocus.helper.request({ ...request, keepFocus: true }),
+    /lost keyboard focus/,
+  );
+  assert.ok(!(await lostFocus.calls()).some((call) => /^(focus|click) @s1abcdef:e1/.test(call)));
+  assert.ok(!(await lostFocus.calls()).includes('type @s1abcdef:e1 --stdin --headed'));
+
+  const unfocused = await fakeDesktop(t, answers(false));
+  await assert.rejects(unfocused.helper.request(request), /did not take keyboard focus/);
+  assert.ok(!(await unfocused.calls()).includes('type @s1abcdef:e1 --stdin --headed'));
+
+  const readOnly = { ...request, settable: false };
+  const pasted = await fakeDesktop(t, answers(true));
+  await pasted.helper.request(readOnly);
+  assert.deepEqual(await pasted.calls(), [
+    'focus-window --app Mail --window-id w-1',
+    focusRead,
+    'focus @s1abcdef:e1',
+    focusRead,
+    'click @s1abcdef:e1 --headed',
+    focusRead,
+    'find --app Mail --window-id w-1 --state focused --limit 0 --timeout-ms 25000',
+    'press cmd+v --app Mail --window-id w-1 --headed',
+  ]);
+  assert.equal(pasted.clipboard(), 'owner copied this');
+
+  const notPasted = await fakeDesktop(t, answers(false));
+  await assert.rejects(notPasted.helper.request(readOnly), /did not take keyboard focus/);
+  assert.ok(!(await notPasted.calls()).some((call) => call.startsWith('press cmd+v')));
+
+  const unfocusable = {
+    'type @s1abcdef:e1 --stdin --headed': [
+      refused(
+        'ACTION_FAILED',
+        'Target element lost focus before physical input delivery',
+        'not_delivered',
+      ),
+      { ok: true, data: {} },
+    ],
+    'focus @s1abcdef:e1 --headed': refused(
+      'ACTION_FAILED',
+      'SetFocus is not available on this element',
+      'not_delivered',
+    ),
+    'focus @s1abcdef:e1': refused(
+      'POLICY_DENIED',
+      'SetFocus moves the desktop foreground window on Windows',
+      'not_delivered',
+    ),
+  };
+  const windows = await fakeDesktop(t, answers(true, unfocusable), { platform: 'win32' });
+  await windows.helper.request(request);
+  assert.deepEqual(await windows.calls(), [
+    'focus-window --app Mail --window-id w-1',
+    'type @s1abcdef:e1 --stdin --headed',
+    focusRead,
+    'focus @s1abcdef:e1 --headed',
+    focusRead,
+    'click @s1abcdef:e1 --headed',
+    focusRead,
+    'find --app Mail --window-id w-1 --state focused --limit 0 --timeout-ms 25000',
+    'type @s1abcdef:e1 --stdin --headed',
+  ]);
+
+  const gone = await fakeDesktop(t, {
+    ...answers(true),
+    'focus @s1abcdef:e1': refused('STALE_REF', 'Element no longer exists', 'not_delivered'),
+  });
+  await assert.rejects(gone.helper.request(request), /STALE_REF: Element no longer exists/);
+  assert.ok(!(await gone.calls()).some((call) => call.startsWith('click')));
+
+  const button = { ...request, role: 'button', settable: false };
+  const pressed = await fakeDesktop(t, answers(true));
+  await pressed.helper.request(button);
+  const onWindows = await fakeDesktop(t, answers(true, unfocusable), { platform: 'win32' });
+  await assert.rejects(onWindows.helper.request(button), /lost focus/);
+  for (const desktop of [pressed, onWindows])
+    assert.ok(!(await desktop.calls()).some((call) => /^(focus|click|press) /.test(call)));
+});
+
+test('computer use checks the window before its first input of a typing step, not after its own click', async (t) => {
+  const field = { role: 'textfield', name: 'Search', ref_id: '@s1abcdef:e1' };
+  const plain = {
+    ok: true,
+    data: { complete: true, tree: { role: 'window', name: 'Mail', children: [field] } },
+  };
+  const opened = {
+    ok: true,
+    data: {
+      complete: true,
+      tree: {
+        role: 'window',
+        name: 'Mail',
+        children: [field, { role: 'button', name: 'Close search' }],
+      },
+    },
+  };
+  const bound = (windowReads) => ({
+    'list-windows': mailWindow,
+    'type @s1abcdef:e1 --stdin --headed': [
+      refused(
+        'ACTION_FAILED',
+        'Target element lost focus before physical input delivery',
+        'not_delivered',
+      ),
+      { ok: true, data: {} },
+    ],
+    'focus @s1abcdef:e1': { ok: true, data: { disposition: { delivery: 'delivered_unverified' } } },
+    'snapshot --root @s1abcdef:e1 --max-depth 0': [fieldRead([]), fieldRead(['focused'])],
+    'snapshot --root @s1abcdef:e1 --max-depth 50': {
+      ok: true,
+      data: { complete: true, tree: field },
+    },
+    'snapshot --app Mail': windowReads,
+  });
+  const control = { role: 'textfield', name: 'Search' };
+  const step = async (desktop) => {
+    const { state } = await desktop.helper.request({
+      op: 'inspect',
+      app: 'Mail',
+      window: 'w-1',
+      control,
+    });
+    return desktop.helper.request({
+      op: 'type',
+      ref: '@s1abcdef:e1',
+      app: 'Mail',
+      window: 'w-1',
+      role: 'textfield',
+      control,
+      expected: state,
+      text: 'Ada',
+    });
+  };
+
+  const typed = await fakeDesktop(t, bound([plain, plain, plain, opened]), { platform: 'win32' });
+  await step(typed);
+  assert.ok((await typed.calls()).includes('type @s1abcdef:e1 --stdin --headed'));
+
+  const changed = await fakeDesktop(t, bound([plain, opened]), { platform: 'win32' });
+  await assert.rejects(step(changed), /STALE_REF: That window changed/);
+  assert.ok(!(await changed.calls()).some((call) => /^(focus|click|type) /.test(call)));
 });
 
 test('computer use shows Nod working in an app during background steps, then hides it', async (t) => {
@@ -10328,7 +11760,19 @@ test('computer use shows Nod working in an app during background steps, then hid
 });
 
 test('computer use pastes with ctrl+v on Linux and Windows, and types from the front on Windows', async (t) => {
-  const linux = await fakeDesktop(t, { 'list-windows': mailWindow }, { platform: 'linux' });
+  const linux = await fakeDesktop(
+    t,
+    {
+      'list-windows': mailWindow,
+      'focus @s1abcdef:e1 --headed': { ok: true, data: {} },
+      'focus @s1abcdef:e1': refused(
+        'POLICY_DENIED',
+        'Focusing an element moves the keyboard focus of the application',
+        'not_delivered',
+      ),
+    },
+    { platform: 'linux' },
+  );
   await linux.helper.request({
     op: 'type',
     ref: '@s1abcdef:e1',
@@ -10460,6 +11904,27 @@ test('computer use on Windows starts only windowed programs', async (t) => {
   );
   assert.deepEqual(await desktop.helper.request({ op: 'open', bundle: 'notepad' }), { pid: 9 });
   assert.deepEqual(await desktop.calls(), [`launch ${join(root, 'System32', 'notepad.exe')}`]);
+});
+
+test('computer use on macOS reaches an app by bundle ID when helper processes share its name', async (t) => {
+  const desktop = await fakeDesktop(t, {
+    status: { ok: true, data: { supported_surfaces: ['window', 'menubar'] } },
+    'snapshot --app Thunderbird': refused(
+      'AMBIGUOUS_TARGET',
+      "Multiple application instances matched 'Thunderbird'",
+    ),
+    'snapshot --app org.mozilla.thunderbird': {
+      ok: true,
+      data: { tree: { role: 'menubar', children: [{ role: 'menu', name: 'File' }] } },
+    },
+  });
+  const read = await desktop.helper.request({
+    op: 'snapshot',
+    app: 'Thunderbird',
+    bundle: 'org.mozilla.thunderbird',
+    menu: true,
+  });
+  assert.equal(read.tree.children[0].name, 'File');
 });
 
 test('computer use keeps no focus session when the window cannot come to the front', async (t) => {
@@ -11347,7 +12812,7 @@ test('startup report facts survive retry and disk failure without keeping diagno
     packaged: true,
     resourcesPath: '/Applications/Synthetic Owner/Nod.app/Contents/Resources',
     allowStart: true,
-    prepareRuntime: async () => {
+    openDatabase: async () => {
       attempts++;
       if (attempts === 2) retryFailure = startupStatusFacts(f.status()).failure;
       throw Object.assign(new Error(privateText), { code: 'EACCES', syscall: 'open' });
@@ -11514,7 +12979,7 @@ test('startup status hides environment credentials before preparation errors and
         initialState: 'idle',
         allowStart: true,
         environment: { [key]: value },
-        prepareRuntime: async () => {
+        openDatabase: async () => {
           throw new Error(prefix + secret + ' end');
         },
         startupFeedbackAction: async (message) => {
@@ -11588,7 +13053,7 @@ test('startup status masks overlapping credentials and private roots in one pass
       CROSS_OTHER_API_KEY: 'ABCsynthetic-private-cross-tail',
       PATH_CROSS_API_KEY: 'engine/synthetic-private-path-tail',
     },
-    prepareRuntime: async () => {
+    openDatabase: async () => {
       throw new Error(
         `Synthetic failure ${secret} ${engineRoot.replaceAll('\\', '/')}/worker ${f.profileRoot.replaceAll('\\', '/')}/worker`,
       );

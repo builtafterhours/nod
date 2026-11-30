@@ -209,7 +209,7 @@ const blockedApps: Array<[RegExp, string]> = [
 ];
 const viewOnlyApps: Array<[RegExp, string]> = [
   [
-    /^(com\.google\.chrome.*|com\.apple\.safari.*|company\.thebrowser\..*|org\.mozilla\..*|com\.microsoft\.edge.*|com\.brave\.browser.*|com\.operasoftware\..*|com\.vivaldi\..*|app\.zen-browser\..*|com\.kagi\..*|ai\.perplexity\..*|com\.openai\.atlas.*|org\.chromium\..*|chrome|google-chrome(-stable|-beta)?|chromium(-browser)?|msedge|microsoft-edge(-stable)?|firefox(-esr)?|brave(-browser)?|opera|vivaldi(-stable)?|arc|librewolf|zen|org\.gnome\.epiphany|epiphany)$/,
+    /^(com\.google\.chrome.*|com\.apple\.safari.*|company\.thebrowser\..*|org\.mozilla\.(?!thunderbird).*|com\.microsoft\.edge.*|com\.brave\.browser.*|com\.operasoftware\..*|com\.vivaldi\..*|app\.zen-browser\..*|com\.kagi\..*|ai\.perplexity\..*|com\.openai\.atlas.*|org\.chromium\..*|chrome|google-chrome(-stable|-beta)?|chromium(-browser)?|msedge|microsoft-edge(-stable)?|firefox(-esr)?|brave(-browser)?|opera|vivaldi(-stable)?|arc|librewolf|zen|org\.gnome\.epiphany|epiphany)$/,
     "a web browser; use Nod's own browser for websites",
   ],
   [
@@ -218,8 +218,15 @@ const viewOnlyApps: Array<[RegExp, string]> = [
   ],
 ];
 
-type Window = { id: string; title: string };
-type App = { pid: number; bundle: string; program?: string; name: string; windows?: Window[] };
+type Window = { id: string; title: string; hidden?: boolean };
+type App = {
+  pid: number;
+  bundle: string;
+  program?: string;
+  name: string;
+  windows?: Window[];
+  windowsError?: string;
+};
 type Identity = { bundle: string; program?: string; name: string; pid?: number };
 type Node = {
   role?: string;
@@ -227,6 +234,7 @@ type Node = {
   value?: string | null;
   ref_id?: string;
   states?: string[];
+  available_actions?: string[];
   children?: Node[];
   children_count?: number;
 };
@@ -271,15 +279,15 @@ export function computerAppRule(bundleId: string, keptOut: string[] = []) {
   return { kind: 'use' as const };
 }
 
-function secureFocused(node: Node | undefined): boolean {
-  return Boolean(
-    node &&
-    ((secure(node) && node.states?.includes('focused')) || node.children?.some(secureFocused)),
-  );
+function shownWindow(app: App) {
+  return app.windows?.find((window) => !window.hidden) ?? app.windows?.[0];
 }
 
-function holdsText(node: Node) {
-  return node.value !== '';
+function replacesText(action: Action, node: Node, selectedByNod: boolean) {
+  return (
+    node.value !== '' &&
+    (action === 'COMPUTER_SET_VALUE' || selectedByNod || !node.states?.includes('focused'))
+  );
 }
 
 function secure(node: Node) {
@@ -335,6 +343,7 @@ export function createComputerUse(
     [...(grants.get(root)?.values() ?? [])].some((ids) => ids.includes(identity(app)));
   const grants = new Map<string, Map<string, string[]>>();
   const controls = new Map<string, Map<string, Control>>();
+  const selecting = new Map<string, Set<string>>();
   let access = new AbortController();
   let listing: { at: number; apps: Promise<App[]> } | undefined;
 
@@ -362,7 +371,11 @@ export function createComputerUse(
   async function ask(request: Record<string, unknown>, signal?: AbortSignal) {
     signal?.throwIfAborted();
     if (!desktop) throw unavailable();
-    if (!['apps', 'locate', 'snapshot', 'inspect', 'screenshot'].includes(String(request.op)))
+    if (
+      !['apps', 'windows', 'locate', 'snapshot', 'inspect', 'screenshot'].includes(
+        String(request.op),
+      )
+    )
       listing = undefined;
     try {
       const result = await desktop.request(request as { op: string }, signal);
@@ -434,6 +447,28 @@ export function createComputerUse(
     );
   }
 
+  function selectedByNod(root: string, bundle: string) {
+    return selecting.get(root)?.has(appKey(bundle)) ?? false;
+  }
+
+  function tracked(root: string, bundle: string, action: Action) {
+    const mark = (selects: boolean) => {
+      const apps = forRoot(selecting, root, () => new Set<string>());
+      if (selects) apps.add(appKey(bundle));
+      else apps.delete(appKey(bundle));
+    };
+    return [
+      (result: Record<string, unknown>) => {
+        mark(action !== 'COMPUTER_TYPE' && action !== 'COMPUTER_SET_VALUE');
+        return result;
+      },
+      (error: unknown) => {
+        if (!(error instanceof Error && beforeDelivery.test(error.message))) mark(true);
+        throw error;
+      },
+    ] as const;
+  }
+
   function remember(root: string, entries: Array<[string, Control]>) {
     const current = forRoot(controls, root, () => new Map<string, Control>());
     for (const [key, value] of entries) current.set(key, value);
@@ -448,6 +483,7 @@ export function createComputerUse(
       {
         op: 'snapshot',
         app: found.app,
+        bundle: found.bundle,
         ref,
         ...(found.windowId ? { window: found.windowId } : {}),
       },
@@ -461,7 +497,7 @@ export function createComputerUse(
   }
 
   async function windowContext(
-    app: string,
+    app: Identity,
     window: string | undefined,
     signal?: AbortSignal,
     focus = false,
@@ -471,7 +507,8 @@ export function createComputerUse(
     const result = await ask(
       {
         op: 'inspect',
-        app,
+        app: app.name,
+        bundle: app.bundle,
         ...(window ? { window } : {}),
         ...(focus ? { focus: true } : {}),
         ...(menu ? { menu: true } : {}),
@@ -479,12 +516,11 @@ export function createComputerUse(
       },
       signal,
     );
-    const text = JSON.stringify(
-      focus ? { tree: result.tree, focused: result.focused } : result.tree,
-    );
+    const context = typeof result.context === 'string' ? result.context : '';
+    const text =
+      focus && context ? `${context}\n\nFocused: ${JSON.stringify(result.focused)}` : context;
     if (
       !text ||
-      !result.tree ||
       typeof result.state !== 'string' ||
       !/^[a-f0-9]{64}$/.test(result.state) ||
       (focus && (typeof result.focus !== 'string' || !/^[a-f0-9]{64}$/.test(result.focus))) ||
@@ -507,32 +543,28 @@ export function createComputerUse(
     };
   }
 
-  async function unchangedWindow(prepared: ComputerPrepared, signal?: AbortSignal) {
-    const binding = prepared.windowBinding;
-    if (!binding)
+  function checkedWindow(prepared: ComputerPrepared) {
+    if (!prepared.windowBinding)
       throw new IntegrationError('This step has no checked window. Take a new snapshot.', 409);
-    const current = await windowContext(
-      prepared.app!.name,
-      binding.window,
-      signal,
-      Boolean(binding.focus),
-      Boolean(binding.menu),
-      binding.target,
-    );
-    if (
-      current.windowBinding.state !== binding.state ||
-      current.windowBinding.focus !== binding.focus
-    )
-      throw new IntegrationError('That window changed since this step was checked.', 409);
   }
 
-  async function noSecureFocus(
-    scope: { app: string; window?: unknown },
-    refusal: string,
-    signal?: AbortSignal,
-  ) {
-    const current = (await ask({ op: 'snapshot', ...scope }, signal)) as { tree?: Node };
-    if (!current.tree || secureFocused(current.tree)) throw new IntegrationError(refusal, 403);
+  async function windowsOf(app: App, signal?: AbortSignal): Promise<App> {
+    const { windows } = await ask(
+      { op: 'windows', app: app.name, bundle: app.bundle, pid: app.pid },
+      signal,
+    );
+    return { ...app, windows: (windows as Window[]) ?? [] };
+  }
+
+  async function windowsOrReason(app: App, signal?: AbortSignal): Promise<App> {
+    try {
+      return await windowsOf(app, signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.startsWith('STOPPED:')) throw error;
+      return { ...app, windowsError: message };
+    }
   }
 
   function shown(root: string, refId: string) {
@@ -567,14 +599,16 @@ export function createComputerUse(
       throw new IntegrationError(`No running app has pid ${processId}. List apps again.`, 404);
     allowed(app, keptOut, acting);
     granted(root, app);
-    unique(apps, app.name);
-    return app;
+    unique(apps, app);
+    return windowsOf(app, signal);
   }
 
-  function unique(apps: App[], name: string) {
-    if (apps.filter((item) => item.name === name).length > 1)
+  function unique(apps: App[], app: Identity) {
+    const same = (item: App) =>
+      mac ? sameApp(item, app) || item.name === app.bundle : item.name === app.name;
+    if (apps.filter(same).length > 1)
       throw new IntegrationError(
-        `More than one running app is named ${name}, so Nod can't tell them apart.`,
+        `More than one running app matches ${app.name}, so Nod can't tell them apart.`,
         409,
       );
   }
@@ -631,7 +665,7 @@ export function createComputerUse(
       const found = targetOf(root, input.ref!, keptOut);
       const node = await live(found, input.ref!, signal);
       const app = await appFor(root, found.pid!, keptOut, true, signal);
-      const chosen = found.windowId ?? app.windows?.[0]?.id;
+      const chosen = found.menu ? undefined : (found.windowId ?? shownWindow(app)?.id);
       if (!chosen && !found.menu)
         throw new IntegrationError(`${found.app} has no open window.`, 409);
       return {
@@ -639,10 +673,10 @@ export function createComputerUse(
         app: { bundle: found.bundle, name: found.app },
         control: { role: found.role, name: found.name, window: found.window },
         ...(['COMPUTER_SET_VALUE', 'COMPUTER_TYPE'].includes(action)
-          ? { replacesText: holdsText(node) }
+          ? { replacesText: replacesText(action, node, selectedByNod(root, found.bundle)) }
           : {}),
         ...(action !== 'COMPUTER_FOCUS'
-          ? await windowContext(found.app, chosen, signal, false, !chosen && found.menu, {
+          ? await windowContext(app, chosen, signal, false, !chosen && found.menu, {
               role: found.role,
               name: found.name,
             })
@@ -670,7 +704,7 @@ export function createComputerUse(
     if (input.menu) return { ...base, menu: true, windowTitle: 'menu bar' };
     const chosen = input.window
       ? app.windows?.find((item) => item.id === input.window)
-      : app.windows?.[0];
+      : shownWindow(app);
     if (!chosen)
       throw new IntegrationError(
         input.window
@@ -683,7 +717,7 @@ export function createComputerUse(
       menu: false,
       window: chosen.id,
       windowTitle: chosen.title,
-      ...(action === 'COMPUTER_KEY' ? await windowContext(app.name, chosen.id, signal, true) : {}),
+      ...(action === 'COMPUTER_KEY' ? await windowContext(app, chosen.id, signal, true) : {}),
     };
   }
 
@@ -708,6 +742,7 @@ export function createComputerUse(
     const request = {
       op: 'snapshot',
       app: app.name,
+      bundle: app.bundle,
       ...(prepared.window ? { window: prepared.window } : {}),
       ...(prepared.ref ? { ref: prepared.ref } : {}),
       ...(menu && !prepared.ref ? { menu: true } : {}),
@@ -754,6 +789,7 @@ export function createComputerUse(
       {
         op: 'find',
         app: app.name,
+        bundle: app.bundle,
         ...(prepared.window ? { window: prepared.window } : {}),
         ...(prepared.text ? { text: prepared.text } : {}),
         ...(prepared.role ? { role: prepared.role } : {}),
@@ -789,7 +825,13 @@ export function createComputerUse(
     signal?.throwIfAborted();
     const { root, keptOut } = await ready(turn);
     if (action === 'COMPUTER_APPS') {
-      const apps = await running(signal);
+      const apps = await Promise.all(
+        (await running(signal)).map((app) =>
+          ruleFor(app, keptOut).kind !== 'blocked' && isGranted(root, app)
+            ? windowsOrReason(app, signal)
+            : app,
+        ),
+      );
       return async () => ({
         apps: apps.map((app) => {
           const rule = ruleFor(app, keptOut);
@@ -802,7 +844,12 @@ export function createComputerUse(
               : {
                   ...(rule.kind === 'view' ? { viewOnly: rule.why } : {}),
                   ...(isGranted(root, app)
-                    ? { opened: true, windows: app.windows }
+                    ? {
+                        opened: true,
+                        ...(app.windowsError
+                          ? { windowsError: app.windowsError }
+                          : { windows: app.windows }),
+                      }
                     : { opened: false }),
                 }),
           };
@@ -816,7 +863,7 @@ export function createComputerUse(
         listing = undefined;
         const before = await running(signal);
         const already = before.find((item) => sameApp(item, target));
-        if (already) unique(before, already.name);
+        if (already) unique(before, already);
         let pid = already?.pid;
         if (pid === undefined)
           try {
@@ -833,13 +880,17 @@ export function createComputerUse(
         const after = await running(signal);
         const app =
           after.find((item) => item.pid === pid) ?? after.find((item) => sameApp(item, target));
-        if (app) unique(after, app.name);
+        if (app) unique(after, app);
         grant(root, target, app);
         return {
           pid: app?.pid ?? pid,
           bundle: target.bundle,
           name: target.name,
-          windows: app?.windows ?? [],
+          ...(app
+            ? await windowsOrReason(app, signal).then((read) =>
+                read.windowsError ? { windowsError: read.windowsError } : { windows: read.windows },
+              )
+            : { windows: [] }),
         };
       };
     }
@@ -851,15 +902,29 @@ export function createComputerUse(
         found.window !== prepared.control?.window
       )
         throw new IntegrationError('That control changed since this step was checked.', 409);
-      unique(await running(signal), found.app);
-      await live(found, String(prepared.ref), signal);
-      if (needsCheck(action)) await unchangedWindow(prepared, signal);
+      unique(await running(signal), { bundle: found.bundle, name: found.app });
+      const current = await live(found, String(prepared.ref), signal);
+      const unsettable =
+        action === 'COMPUTER_TYPE' &&
+        current.role === 'textfield' &&
+        current.available_actions &&
+        !current.available_actions.some((name) => ['SetValue', 'TypeText'].includes(name)) &&
+        !current.states?.includes('readonly');
+      if (needsCheck(action)) checkedWindow(prepared);
+      const appending =
+        action === 'COMPUTER_TYPE' && prepared.replacesText === false && current.value !== '';
+      if (appending && replacesText(action, current, selectedByNod(root, found.bundle)))
+        throw new IntegrationError(
+          "That field's text or keyboard focus changed since this step was checked, so Nod typed nothing.",
+          409,
+        );
       return async () => {
         const result = (await ask(
           {
             op: step(action),
             ref: prepared.ref,
             app: found.app,
+            bundle: found.bundle,
             role: found.role,
             control: { role: found.role, name: found.name },
             ...(prepared.windowBinding
@@ -874,10 +939,12 @@ export function createComputerUse(
                 ? { window: found.windowId }
                 : {}),
             ...(prepared.text !== undefined ? { text: prepared.text } : {}),
+            ...(unsettable ? { settable: false } : {}),
+            ...(appending ? { keepFocus: true } : {}),
             ...(prepared.option !== undefined ? { option: prepared.option } : {}),
           },
           signal,
-        )) as { disposition?: { delivery?: string } };
+        ).then(...tracked(root, found.bundle, action))) as { disposition?: { delivery?: string } };
         return {
           done: true,
           ...(result.disposition?.delivery ? { delivery: result.disposition.delivery } : {}),
@@ -889,22 +956,10 @@ export function createComputerUse(
       throw new IntegrationError('That app closed or changed since this step was checked.', 409);
     if (action === 'COMPUTER_SNAPSHOT') return () => snapshot(root, app, prepared, signal);
     if (action === 'COMPUTER_FIND') return () => find(root, app, prepared, signal);
-    const scope = { app: app.name, window: prepared.window };
+    const scope = { app: app.name, bundle: app.bundle, window: prepared.window };
     if (action === 'COMPUTER_SCREENSHOT')
-      return async () => {
-        await noSecureFocus(
-          scope,
-          'A password field has focus in this window, so Nod took no screenshot.',
-          signal,
-        );
-        return ask({ op: 'screenshot', ...scope, noSecureFocus: true }, signal);
-      };
-    await unchangedWindow(prepared, signal);
-    await noSecureFocus(
-      scope,
-      'A password field has focus in this window, so Nod sent no keys.',
-      signal,
-    );
+      return () => ask({ op: 'screenshot', ...scope, noSecureFocus: true }, signal);
+    checkedWindow(prepared);
     return async () => {
       await ask(
         {
@@ -916,7 +971,7 @@ export function createComputerUse(
           noSecureFocus: true,
         },
         signal,
-      );
+      ).then(...tracked(root, app.bundle, action));
       return { done: true };
     };
   }

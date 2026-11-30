@@ -1,6 +1,7 @@
 import { presentationSchema, presentationText } from '../shared/presentation.ts';
 import {
   answerChoicesSchema,
+  choiceAnswerText,
   questionAnswerSchema,
   writtenAnswer,
   type AnswerChoice,
@@ -16,7 +17,7 @@ import { messageInput, registerAudioMessages } from './audio-messages.ts';
 import { messageTooLongError } from '../shared/message-limits.ts';
 import type { ServerResponse } from 'node:http';
 import { z } from 'zod';
-import { pool } from './db.ts';
+import { cancellationTransaction, pool } from './db.ts';
 import {
   accessOrigin,
   authToken,
@@ -26,12 +27,16 @@ import {
   ownerId,
   port,
 } from './config.ts';
-import { events, type ServerEvent } from './events.ts';
+import { events, refresh, type ServerEvent } from './events.ts';
+import { afterCommit, transaction } from './transaction.ts';
 import { artifactView, localArtifacts, type ArtifactService } from './artifacts.ts';
 import {
+  abortTurns,
   activeHandoffSql,
   activeThread,
+  cancelTurns,
   chatRecovery,
+  lockThread,
   ownerStarted,
   pendingAnswerChoicesSql,
   reactToAssistantMessage,
@@ -45,11 +50,13 @@ import {
   submitUserMessage,
 } from './thread.ts';
 import { reactionReplySql } from './turn-chain.ts';
+import { VaultError } from './vault.ts';
+import { loopbackHost } from '../shared/loopback.ts';
 import { isMessageReaction } from '../shared/emoji.ts';
 import { accessKey, registerLocalAccess } from './access.ts';
 import { logFailure, withFailureLog, type FailureLogSink } from './failure-log.ts';
 import { fileBytes } from '../shared/files.ts';
-import { BrowserActionError, type Computer } from '../ports/computer.ts';
+import { BrowserActionError, type BrowserViewFrame, type Computer } from '../ports/computer.ts';
 import { browserErrorMessage } from '../shared/browser-errors.ts';
 import { browserHandoffInputs } from '../shared/browser-handoff.ts';
 import type {
@@ -59,26 +66,59 @@ import type {
   Message,
   MessageHistoryPage,
   MessageReaction,
+  PhoneOffer,
   Turn,
 } from '../shared/contracts.ts';
 import type { createChatVerification } from './chat-verification.ts';
 import { registerWorkAdmission, type WorkAdmission } from './work-admission.ts';
 import { registerAnalyticsRoutes, snapshotAnalytics, type CaptureAnalytics } from './analytics.ts';
 import { messagePreview } from './message-preview.ts';
+import { validateRequestText } from './request-text.ts';
+import { confirmationChangedEvent } from './approvals.ts';
+import { createCardInteractions } from './card-interactions.ts';
 
 const messageFields = `m.id,m.role,m.text,CASE WHEN m.role='user' THEN m.display_text END AS "displayText",m.audio_caption AS "audioCaption",m.turn_id AS "turnId",m.created_at AS "createdAt",m.attachments,m.stream_id AS "streamId",m.reaction,m.assistant_reaction AS "assistantReaction",m.reply_to_message_id AS "replyToMessageId",m.suggestions,m.presentation,m.answer_choices AS "answerChoices",(${pendingAnswerChoicesSql}) AS "answerChoicesPending",
  (m.role='user' AND (m.approval_answer IS NOT NULL OR (m.question_answer IS NOT NULL AND m.text<>'' AND jsonb_array_length(m.attachments)=0))) AS "cardAnswer",
+ (m.role='user' AND m.card_choice) AS "cardChoice",
  CASE WHEN m.role='assistant' AND m.answer_choices IS NOT NULL THEN (SELECT json_build_object('answer',a.question_answer,'text',a.text) FROM messages a
    WHERE a.reply_to_message_id=m.id AND a.owner_id=m.owner_id AND a.role='user' AND a.question_answer IS NOT NULL AND a.text<>'' AND jsonb_array_length(a.attachments)=0 ORDER BY a.created_at,a.id LIMIT 1) END AS "choiceAnswer",
- CASE WHEN m.role='assistant' THEN (SELECT json_build_object('id',a.id,'status',a.status,'action',a.action,'title',a.title,'args',a.args,'completeMessageReview',a.details->'completeMessageReview','failure',CASE WHEN a.status IN ('expired','uncertain') AND jsonb_typeof(a.result->'error')='string' THEN a.result->>'error' END,'active',u.status IN ('running','waiting'),'executionActive',e.status IN ('queued','running','waiting')) FROM approvals a
+ CASE WHEN m.role='assistant' THEN (SELECT json_build_object('id',ci.id,'status',ci.status,'selectedOptionIds',ci.selected_option_ids,'validUntil',ci.valid_until) FROM card_interactions ci
+   WHERE ci.message_id=m.id AND ci.owner_id=m.owner_id ORDER BY ci.created_at DESC LIMIT 1) END AS "interaction",
+ (m.role='assistant' AND m.stream_id LIKE 'failure:%' AND EXISTS (
+   WITH RECURSIVE chain(id,next,thread_id) AS (
+     SELECT u.id,u.parent_turn_id,u.thread_id FROM turns u WHERE u.id=m.turn_id AND u.owner_id=m.owner_id AND u.thread_id=m.thread_id
+     UNION
+     SELECT u.id,u.parent_turn_id,u.thread_id FROM chain c
+     JOIN turns u ON u.id=c.next AND u.owner_id=m.owner_id AND u.thread_id=c.thread_id
+   )
+   SELECT 1 FROM turns u WHERE u.id=m.turn_id AND u.owner_id=m.owner_id
+     AND u.status='failed' AND u.outside_action_at IS NULL
+     AND NOT EXISTS (SELECT 1 FROM turns x JOIN chain c ON c.id=x.id WHERE x.outside_action_at IS NOT NULL)
+     AND NOT EXISTS (SELECT 1 FROM approvals a JOIN chain c ON c.id IN (a.turn_id,a.execution_turn_id)
+       WHERE a.owner_id=u.owner_id AND a.status IN ('confirmed','executing','uncertain','completed'))
+ )) AS "retryable",
+ CASE WHEN m.role='assistant' THEN (SELECT json_build_object('id',a.id,'status',a.status,'action',a.action,'title',a.title,'decline',a.decline,'cardQuestion',a.card_question,'args',a.args,'failure',CASE WHEN a.status IN ('expired','uncertain') AND jsonb_typeof(a.result->'error')='string' THEN a.result->>'error' END,'active',u.status IN ('running','waiting'),'executionActive',e.status IN ('queued','running','waiting')) FROM approvals a
    JOIN turns u ON u.id=a.turn_id AND u.owner_id=a.owner_id LEFT JOIN turns e ON e.id=a.execution_turn_id AND e.owner_id=a.owner_id
    WHERE a.confirmation_message_id=m.id AND a.owner_id=m.owner_id LIMIT 1) END AS "approval",
  CASE WHEN m.role='assistant' AND (m.answer_choices IS NOT NULL OR EXISTS (SELECT 1 FROM approvals a WHERE a.confirmation_message_id=m.id AND a.owner_id=m.owner_id))
    THEN (SELECT COALESCE(
      (SELECT json_build_object('kind','task','id',k.id,'title',k.title) FROM tasks k WHERE k.owner_id=m.owner_id AND k.session_id=w.session_id ORDER BY k.created_at DESC LIMIT 1),
      (SELECT json_build_object('kind','schedule','id',r.id,'title',r.title) FROM schedule_runs r WHERE r.owner_id=m.owner_id AND r.turn_id=w.session_id LIMIT 1))
-     FROM turns w WHERE w.id=m.turn_id AND w.owner_id=m.owner_id) END AS "work",
- CASE WHEN target.id IS NULL OR ${reactionReplySql('target')} THEN NULL ELSE json_build_object('id',target.id,'role',target.role,'text',COALESCE(m.reply_quote,''),'isQuote',m.reply_quote IS NOT NULL) END AS "replyTo"`;
+     FROM turns w WHERE w.id=m.turn_id AND w.owner_id=m.owner_id)
+   WHEN m.role='user' THEN (SELECT json_build_object('kind','task','id',k.id,'title',k.title,'turnId',d.id) FROM turns d
+     JOIN tasks k ON k.id=d.task_id AND k.owner_id=d.owner_id
+     WHERE d.owner_id=m.owner_id AND d.message_id=m.id AND d.task_id IS NOT NULL AND d.task_revision>1
+     ORDER BY d.created_at DESC,d.id DESC LIMIT 1) END AS "work",
+ CASE WHEN target.id IS NULL OR ${reactionReplySql('target')} THEN NULL ELSE COALESCE(
+   CASE WHEN m.role='assistant' AND target.role='assistant' THEN (SELECT json_build_object('id',o.id,'role','user','text','','isQuote',false)
+     FROM tasks k JOIN messages o ON o.owner_id=k.owner_id AND o.role='user' AND o.hidden_at IS NULL AND o.id=COALESCE(
+       (SELECT d.message_id FROM turns d WHERE d.owner_id=k.owner_id AND d.task_id=k.id AND d.task_revision>1
+         AND d.message_id IS NOT NULL AND COALESCE(d.started_at,d.finished_at)<=m.created_at
+         AND NOT starts_with(COALESCE(d.source_id,''),'reaction-reply:')
+         ORDER BY COALESCE(d.started_at,d.finished_at) DESC,d.id DESC LIMIT 1),
+       k.source_message_id)
+     WHERE k.owner_id=m.owner_id AND k.message_id=target.id LIMIT 1) END,
+   json_build_object('id',target.id,'role',target.role,'text',COALESCE(m.reply_quote,''),'isQuote',m.reply_quote IS NOT NULL)) END AS "replyTo"`;
 const chatMessageSql = `NOT ${reactionReplySql('m')}`;
 const textMessageOptions = {
   bodyLimit: 8 * 1024 * 1024,
@@ -95,7 +135,8 @@ type ApprovalRow = {
   action: string;
   args: unknown;
   title?: string | null;
-  completeMessageReview?: boolean | null;
+  decline?: string | null;
+  cardQuestion?: string | null;
   active: boolean;
   executionActive: boolean | null;
   failure?: string | null;
@@ -125,12 +166,25 @@ function choiceAnswerView(options: AnswerChoice[], row: ChoiceAnswerRow | null |
   return { choiceIds, ...(text ? { text } : {}) };
 }
 
-type MessageRow = Omit<Message, 'approval' | 'choiceAnswer' | 'cardAnswer' | 'work'> & {
+type InteractionRow = {
+  id: string;
+  status: 'open' | 'selected' | 'fulfilled' | 'superseded' | 'expired' | 'cancelled';
+  selectedOptionIds?: string[] | null;
+  validUntil?: string | null;
+};
+
+type MessageRow = Omit<
+  Message,
+  'approval' | 'choiceAnswer' | 'cardAnswer' | 'cardChoice' | 'work' | 'interaction'
+> & {
   work?: Message['work'] | null;
   assistantReaction?: MessageReaction | null;
   approval?: ApprovalRow | null;
   choiceAnswer?: ChoiceAnswerRow | null;
+  interaction?: InteractionRow | null;
   cardAnswer?: boolean | null;
+  cardChoice?: boolean | null;
+  retryable?: boolean | null;
 };
 
 function messageView(row: MessageRow): Message {
@@ -143,7 +197,10 @@ function messageView(row: MessageRow): Message {
     answerChoicesPending,
     approval,
     choiceAnswer,
+    interaction,
     cardAnswer,
+    cardChoice,
+    retryable,
     work,
     ...message
   } = row;
@@ -163,6 +220,18 @@ function messageView(row: MessageRow): Message {
       ? { answerChoices: choices.data, answerChoicesPending: answerChoicesPending === true }
       : {}),
     ...(answered ? { choiceAnswer: answered } : {}),
+    ...(interaction
+      ? {
+          interaction: {
+            id: interaction.id,
+            status: interaction.status,
+            ...(Array.isArray(interaction.selectedOptionIds)
+              ? { selectedOptionIds: interaction.selectedOptionIds }
+              : {}),
+            ...(interaction.validUntil ? { validUntil: interaction.validUntil } : {}),
+          },
+        }
+      : {}),
     ...(approval
       ? {
           approval: {
@@ -171,15 +240,15 @@ function messageView(row: MessageRow): Message {
             ...(approval.failure ? { failure: approval.failure } : {}),
             ...approvalTitle(approval.action),
             ...(approval.title ? { title: approval.title } : {}),
-            ...approvalContent(
-              approval.action,
-              approval.args,
-              approval.completeMessageReview === true,
-            ),
+            ...(approval.decline ? { decline: approval.decline } : {}),
+            ...approvalContent(approval.action, approval.args),
+            ...(approval.cardQuestion ? { cardQuestion: approval.cardQuestion } : {}),
           },
         }
       : {}),
     ...(cardAnswer ? { cardAnswer: true as const } : {}),
+    ...(cardChoice ? { cardChoice: true as const } : {}),
+    ...(retryable ? { retryable: true } : {}),
     ...(work ? { work } : {}),
     reactions: [
       ...(message.reaction ? [{ actor: 'user' as const, reaction: message.reaction }] : []),
@@ -205,13 +274,22 @@ export interface AppDependencies {
   verification?: Awaited<ReturnType<typeof createChatVerification>>;
   computer?: Pick<
     Computer,
-    'act' | 'screenshot' | 'control' | 'view' | 'screenStatus' | 'clear' | 'discard'
+    'act' | 'screenshot' | 'control' | 'view' | 'typedLogin' | 'screenStatus' | 'clear' | 'discard'
   >;
+  saveLogin?: (login: {
+    origin: string;
+    label: string;
+    username: string;
+    password: string;
+  }) => Promise<unknown>;
   configuration?: () => Configuration;
   onboard?: (timeZone?: string, threadId?: string) => Promise<unknown>;
+  forgetLearned?: () => Promise<void>;
   taskLedger?: () => Promise<import('../shared/contracts.ts').Task[]>;
   activity?: () => Promise<Activity[]>;
   planningTasks?: () => string | undefined;
+  phoneOffer?: () => Promise<PhoneOffer | undefined>;
+  rateLimit?: boolean;
 }
 
 export async function createApp(dependencies: AppDependencies = {}) {
@@ -260,7 +338,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
   const streams = new Set<ServerResponse>();
   const browserFrameAcks = new Map<
     string,
-    { turnId: string; browserId: string; acknowledge(): void }
+    { turnId: string; browserId: string; origin?: string; acknowledge(): void }
   >();
   if (dependencies.failureLog)
     app.addHook('onRequest', (_request, _reply, done) =>
@@ -281,6 +359,9 @@ export async function createApp(dependencies: AppDependencies = {}) {
           bearer: authToken !== undefined,
         },
   );
+  app.addHook('preValidation', async (request) => {
+    validateRequestText([request.body, request.query, request.params]);
+  });
   if (desktopAccess && dependencies.admission) registerWorkAdmission(app, dependencies.admission);
   app.setErrorHandler((error, request, reply) => {
     const known =
@@ -321,6 +402,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
   await app.register(rateLimit, {
     global: false,
     keyGenerator: () => ownerId,
+    allowList: () => dependencies.rateLimit === false,
   });
   await app.register(multipart, { limits: { fileSize: fileBytes, files: 1, fields: 5 } });
   const audioMessages = registerAudioMessages(app, dependencies);
@@ -335,7 +417,33 @@ export async function createApp(dependencies: AppDependencies = {}) {
          FROM turns u WHERE u.owner_id=$1 AND u.status='running'`,
         [ownerId],
       );
-      return { running: result.rows };
+      const tables = (
+        await pool.query<{ schedules: boolean; channels: boolean }>(
+          `SELECT to_regclass('schedules') IS NOT NULL AS schedules,to_regclass('channel_settings') IS NOT NULL AS channels`,
+        )
+      ).rows[0]!;
+      const next = tables.schedules
+        ? (
+            await pool.query<{ title: string; at: Date }>(
+              `SELECT title,next_run_at AS at FROM schedules
+               WHERE owner_id=$1 AND enabled AND next_run_at > now() ORDER BY next_run_at LIMIT 1`,
+              [ownerId],
+            )
+          ).rows[0]
+        : undefined;
+      const channels = tables.channels
+        ? (
+            await pool.query<{ provider: string }>(
+              'SELECT provider FROM channel_settings WHERE owner_id=$1 AND enabled ORDER BY provider',
+              [ownerId],
+            )
+          ).rows.map((row) => row.provider)
+        : [];
+      return {
+        running: result.rows,
+        next: next ? { title: next.title, at: next.at.toISOString() } : null,
+        channels,
+      };
     });
   const turnFields = `u.id,u.status,u.source,u.error,u.created_at AS "createdAt",u.finished_at AS "finishedAt",
     CASE WHEN ${activeHandoffSql}
@@ -381,6 +489,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       verificationRequests,
       activity,
       recovery,
+      phoneOffer,
     ] = await Promise.all([
       messageRows,
       hiddenMetadata,
@@ -401,6 +510,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       dependencies.verification?.pending() ?? [],
       dependencies.activity?.() ?? [],
       chatRecovery(thread.id),
+      dependencies.phoneOffer?.(),
     ]);
     const hasEarlierMessages = messages.rows.length > 150;
     const visibleIds = new Set(hiddenMessages.rows[0]!.visibleIds);
@@ -428,6 +538,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       verificationRequests,
       planningTasks: planning !== undefined,
       ...(planning ? { planningStep: planning } : {}),
+      ...(phoneOffer ? { phoneOffer } : {}),
       configuration: publicConfiguration(),
     };
   });
@@ -535,13 +646,191 @@ export async function createApp(dependencies: AppDependencies = {}) {
     const capture = snapshotAnalytics(dependencies.analytics);
     if (!configuration().conversationResetEnabled)
       return reply.code(404).send({ error: 'Not found.' });
-    const { threadId } = z.object({ threadId: z.uuid() }).strict().parse(request.body);
+    const { threadId, forget } = z
+      .object({ threadId: z.uuid(), forget: z.boolean().default(false) })
+      .strict()
+      .parse(request.body);
+    if (forget && !dependencies.forgetLearned) return reply.code(404).send({ error: 'Not found.' });
     return audioMessages.pause(async () => {
+      if (forget) await dependencies.forgetLearned!();
       const { previousThreadId, browsers, ...reset } = await resetThread(threadId, capture);
       for (const id of [previousThreadId, ...browsers])
         void dependencies.computer?.discard(id).catch(() => {});
       return reset;
     }, threadId);
+  });
+  const cardInteractions = createCardInteractions(pool, ownerId);
+  app.post('/api/interactions/:id/select', async (request, reply) => {
+    const { id } = z.object({ id: z.uuid() }).parse(request.params);
+    const { optionIds } = z
+      .object({ optionIds: z.array(z.string().min(1)).min(1).max(6) })
+      .strict()
+      .parse(request.body);
+    if (!publicConfiguration().llmReady)
+      return reply.code(503).send({
+        error: 'Choose a model in Models before sending a message.',
+        code: 'model_required',
+      });
+    const result = await transaction(async (client) => {
+      await lockThread(client);
+      const outcome = await cardInteractions.selectInteraction(client, id, optionIds);
+      if (!outcome.ok) return outcome;
+      if (outcome.alreadySelected) return outcome;
+      const text = choiceAnswerText(outcome.selected);
+      const submitted = await (dependencies.submitMessage ?? submitUserMessage)(text, [], {
+        replyToMessageId: outcome.interaction.messageId,
+        questionAnswer: { choiceIds: outcome.selected.map((opt) => opt.id) },
+        channel: 'web',
+        client,
+      });
+      return { ...outcome, submitted };
+    }, pool);
+    if (!result.ok) {
+      const status =
+        result.code === 'not_found' ? 404 : result.code === 'invalid_option' ? 400 : 409;
+      return reply.code(status).send({
+        error:
+          result.code === 'expired'
+            ? 'This card option has expired.'
+            : result.code === 'closed'
+              ? 'This card is no longer open for selection.'
+              : result.code === 'invalid_option'
+                ? 'Choose an available option.'
+                : 'Interaction not found.',
+        code: `interaction_${result.code}`,
+        status: result.status,
+      });
+    }
+    refresh();
+    return {
+      interactionId: result.interaction.id,
+      status: result.interaction.status,
+      selectedOptionIds: result.interaction.selectedOptionIds,
+      alreadySelected: result.alreadySelected,
+      ...('submitted' in result ? { submitted: result.submitted } : {}),
+    };
+  });
+  async function cancelDismissedSession(
+    client: PoolClient,
+    threadId: string,
+    sessionId: string,
+    capture: CaptureAnalytics | undefined,
+  ) {
+    const expired = await client.query<{ action: string; source: string }>(
+      `UPDATE approvals a SET status='expired' FROM turns u
+       WHERE u.id=a.turn_id AND u.owner_id=a.owner_id AND a.owner_id=$1 AND u.session_id=$2 AND a.status='pending'
+       RETURNING a.action,u.source`,
+      [ownerId, sessionId],
+    );
+    if (expired.rows.length) {
+      afterCommit(client, () => {
+        for (const row of expired.rows) {
+          const event = confirmationChangedEvent('expired', row.action, row.source);
+          if (event) capture?.(event);
+        }
+      });
+    }
+    return cancelTurns(
+      client,
+      threadId,
+      { sessionId, withdrawRequest: true, withdrawWholeRequest: false },
+      capture,
+      'owner',
+    );
+  }
+  app.post('/api/messages/:id/dismiss', async (request, reply) => {
+    const { id } = z.object({ id: z.uuid() }).parse(request.params);
+    const capture = snapshotAnalytics(dependencies.analytics);
+    const result = await cancellationTransaction(async (client) => {
+      const thread = await lockThread(client);
+      const found = await client.query<{
+        id: string;
+        session_id: string | null;
+        pending: boolean;
+      }>(
+        `SELECT m.id,u.session_id,(${pendingAnswerChoicesSql}) AS pending
+         FROM messages m
+         LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id
+         WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3 AND m.role='assistant' AND m.answer_choices IS NOT NULL`,
+        [id, ownerId, thread.id],
+      );
+      const row = found.rows[0];
+      if (!row) return { ok: false as const, code: 'not_found' as const };
+      if (!row.pending || !row.session_id)
+        return { ok: false as const, code: 'unavailable' as const };
+      await client.query(
+        "UPDATE card_interactions SET status='cancelled',updated_at=now() WHERE message_id=$1 AND owner_id=$2 AND status='open'",
+        [id, ownerId],
+      );
+      const cancelled = await cancelDismissedSession(client, thread.id, row.session_id, capture);
+      return { ok: true as const, cancelled };
+    }, pool);
+    if (!result.ok) {
+      const status = result.code === 'not_found' ? 404 : 409;
+      return reply.code(status).send({
+        error:
+          result.code === 'unavailable'
+            ? 'This question is no longer open.'
+            : 'Question not found.',
+        code: result.code === 'unavailable' ? 'question_unavailable' : 'question_not_found',
+      });
+    }
+    abortTurns(result.cancelled.ids);
+    await Promise.allSettled(
+      result.cancelled.browsers.map((browserId) => dependencies.computer?.clear(browserId)),
+    );
+    refresh();
+    return { messageId: id, status: 'cancelled' };
+  });
+  app.post('/api/interactions/:id/dismiss', async (request, reply) => {
+    const { id } = z.object({ id: z.uuid() }).parse(request.params);
+    const capture = snapshotAnalytics(dependencies.analytics);
+    const result = await cancellationTransaction(async (client) => {
+      const thread = await lockThread(client);
+      const cancelledInteraction = await cardInteractions.cancelInteraction(client, id);
+      if (!cancelledInteraction.ok || cancelledInteraction.alreadyCancelled) {
+        return { cancelledInteraction, cancelled: null };
+      }
+      const pending = await client.query<{ pending: boolean }>(
+        `SELECT (${pendingAnswerChoicesSql}) AS pending
+         FROM messages m
+         WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3`,
+        [cancelledInteraction.interaction.messageId, ownerId, thread.id],
+      );
+      if (!pending.rows[0]?.pending) {
+        return { cancelledInteraction, cancelled: null };
+      }
+      const cancelled = await cancelDismissedSession(
+        client,
+        thread.id,
+        cancelledInteraction.interaction.sessionId,
+        capture,
+      );
+      return { cancelledInteraction, cancelled };
+    }, pool);
+    if (!result.cancelledInteraction.ok) {
+      const status = result.cancelledInteraction.code === 'not_found' ? 404 : 409;
+      return reply.code(status).send({
+        error:
+          result.cancelledInteraction.code === 'closed'
+            ? 'This card is no longer open.'
+            : 'Interaction not found.',
+        code: `interaction_${result.cancelledInteraction.code}`,
+        status: result.cancelledInteraction.status,
+      });
+    }
+    if (result.cancelled) {
+      abortTurns(result.cancelled.ids);
+      await Promise.allSettled(
+        result.cancelled.browsers.map((browserId) => dependencies.computer?.clear(browserId)),
+      );
+    }
+    refresh();
+    return {
+      interactionId: result.cancelledInteraction.interaction.id,
+      status: result.cancelledInteraction.interaction.status,
+      alreadyCancelled: result.cancelledInteraction.alreadyCancelled,
+    };
   });
   app.post('/api/conversation/restart-context', async (request) => {
     const { threadId, turnId } = z
@@ -564,6 +853,15 @@ export async function createApp(dependencies: AppDependencies = {}) {
           !value.approvalAnswer ||
           (Boolean(value.replyToMessageId) &&
             !value.questionAnswer &&
+            !value.verificationRequestId &&
+            value.attachmentIds.length === 0),
+      )
+      .refine(
+        (value) =>
+          !value.cardChoice ||
+          (Boolean(value.replyToMessageId) &&
+            !value.questionAnswer &&
+            !value.approvalAnswer &&
             !value.verificationRequestId &&
             value.attachmentIds.length === 0),
       )
@@ -623,6 +921,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
         chatClearedAt: input.chatClearedAt,
         clientMessageId,
         questionAnswer: input.questionAnswer,
+        cardChoice: input.cardChoice,
         approvalAnswer: input.approvalAnswer,
         stopSignal: arrival,
       },
@@ -664,7 +963,9 @@ export async function createApp(dependencies: AppDependencies = {}) {
                   streamId: event.streamId,
                   done: event.done,
                 }
-              : undefined;
+              : event.type === 'trace' && event.ownerId === ownerId
+                ? { type: 'trace', turnId: event.turnId }
+                : undefined;
       if (payload && !reply.raw.destroyed) reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
     send({ type: 'refresh' });
@@ -745,27 +1046,27 @@ export async function createApp(dependencies: AppDependencies = {}) {
   async function readCurrentBrowser() {
     const thread = await activeThread(pool);
     const latest = await pool.query(
-      `SELECT left(COALESCE(m.text,u.prompt),100) AS title,u.status,COALESCE(e.created_at,u.created_at) AS "lastActivityAt"
+      `SELECT u.session_id AS "browserId",left(COALESCE(m.text,u.prompt),100) AS title,u.status,COALESCE(e.created_at,u.created_at) AS "lastActivityAt"
        FROM turns u LEFT JOIN messages m ON m.id=u.message_id
-       LEFT JOIN LATERAL (SELECT created_at FROM turn_events WHERE turn_id=u.id AND type IN ('tool_start','tool_complete') AND (summary='browser' OR summary LIKE 'browser %') ORDER BY created_at DESC LIMIT 1) e ON true
-       WHERE u.owner_id=$1 AND u.thread_id=$2 AND u.session_id=$2 AND e.created_at IS NOT NULL
+       LEFT JOIN LATERAL (SELECT created_at FROM turn_events WHERE turn_id=u.id AND type IN ('tool_start','tool_complete') AND (summary='browser' OR summary='browser run' OR summary LIKE 'browser %') ORDER BY created_at DESC LIMIT 1) e ON true
+       WHERE u.owner_id=$1 AND u.thread_id=$2 AND e.created_at IS NOT NULL
        ORDER BY e.created_at IS NULL,COALESCE(e.created_at,u.created_at) DESC LIMIT 1`,
       [ownerId, thread.id],
     );
     const row = latest.rows[0];
     if (!row) return undefined;
     return {
-      threadId: thread.id,
+      browserId: row.browserId as string,
       title: row.title,
       status: row.status,
       lastActivityAt: row.lastActivityAt,
     };
   }
   app.get('/api/browser', async () => ({ currentBrowser: (await readCurrentBrowser()) ?? null }));
-  async function credentialEntryOpen(threadId: string) {
+  async function credentialEntryOpen(threadId: string, sessionId: string) {
     const latest = await pool.query(
-      "SELECT status,waiting_reason FROM turns WHERE owner_id=$1 AND thread_id=$2 AND session_id=$2 AND status<>'queued' ORDER BY created_at DESC,id DESC LIMIT 1",
-      [ownerId, threadId],
+      "SELECT status,waiting_reason FROM turns WHERE owner_id=$1 AND thread_id=$2 AND session_id=$3 AND status<>'queued' ORDER BY created_at DESC,id DESC LIMIT 1",
+      [ownerId, threadId, sessionId],
     );
     return latest.rows[0]?.status === 'waiting' && latest.rows[0].waiting_reason === 'credentials';
   }
@@ -779,14 +1080,28 @@ export async function createApp(dependencies: AppDependencies = {}) {
     return latest.rows[0]?.handoff_browser_id as string | undefined;
   }
   const handoffClosed = 'The browser opens here when Nod hands it to you.';
+  const savableLogins = new Map<string, { origin: string; username: string; password: string }>();
+  async function typedHandoffLogin(turnId: string) {
+    const typedLogin = dependencies.computer?.typedLogin;
+    if (!typedLogin) return undefined;
+    const { rows } = await pool.query<{ browser: string; since: Date }>(
+      `SELECT u.handoff_browser_id AS browser,u.finished_at AS since FROM turns u
+       JOIN threads th ON th.id=u.thread_id AND th.owner_id=u.owner_id
+       WHERE u.owner_id=$1 AND u.id=$2 AND th.archived_at IS NULL
+       AND u.handoff_browser_id IS NOT NULL AND u.finished_at IS NOT NULL`,
+      [ownerId, turnId],
+    );
+    return rows[0] ? typedLogin(rows[0].browser, rows[0].since.getTime()) : undefined;
+  }
   async function readBrowserScreen(reply: FastifyReply) {
     const thread = await activeThread(pool);
-    const blocked = () => credentialEntryOpen(thread.id);
+    const browserId = (await readCurrentBrowser())?.browserId ?? thread.id;
+    const blocked = () => credentialEntryOpen(thread.id, browserId);
     const paused = 'Browser observations are paused during credential entry.';
     if (await blocked()) return reply.code(423).send({ error: paused });
     let screen: Buffer | null | undefined;
     try {
-      screen = await dependencies.computer?.screenshot(thread.id);
+      screen = await dependencies.computer?.screenshot(browserId);
     } catch (error) {
       const message =
         error instanceof BrowserActionError ? browserErrorMessage(error.code) : undefined;
@@ -799,7 +1114,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       return reply.code(409).send({ error: 'The browser session changed. Request a new view.' });
     if (await blocked()) return reply.code(423).send({ error: paused });
     if (!screen) return reply.code(404).send({ error: 'There is no browser screen yet.' });
-    const screenStatus = dependencies.computer?.screenStatus(thread.id);
+    const screenStatus = dependencies.computer?.screenStatus(browserId);
     reply.header('X-Screen-State', screenStatus?.state ?? 'live');
     if (screenStatus?.capturedAt) reply.header('X-Screen-Captured-At', screenStatus.capturedAt);
     return reply.type('image/png').send(screen);
@@ -839,7 +1154,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       let abortOpening = () => {};
       try {
         return await Promise.race([
-          new Promise<IteratorResult<Buffer>>((resolve) => {
+          new Promise<IteratorResult<BrowserViewFrame>>((resolve) => {
             abortOpening = () => resolve({ done: true, value: undefined });
             controller.signal.addEventListener('abort', abortOpening, { once: true });
             if (controller.signal.aborted) abortOpening();
@@ -874,7 +1189,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
       });
       while (!next.done && !controller.signal.aborted) {
         const length = Buffer.alloc(4);
-        length.writeUInt32BE(next.value.length);
+        length.writeUInt32BE(next.value.image.length);
         let acknowledge: Promise<void> | undefined;
         if (viewId) {
           acknowledge = new Promise<void>((resolve) => {
@@ -884,16 +1199,29 @@ export async function createApp(dependencies: AppDependencies = {}) {
               controller.signal.removeEventListener('abort', finish);
               resolve();
             };
-            browserFrameAcks.set(viewId, { turnId, browserId, acknowledge: finish });
+            browserFrameAcks.set(viewId, {
+              turnId,
+              browserId,
+              origin: next.value.origin,
+              acknowledge: finish,
+            });
             controller.signal.addEventListener('abort', finish, { once: true });
             if (controller.signal.aborted) finish();
           });
         }
         reply.raw.write(length);
-        if (!reply.raw.write(next.value))
-          await new Promise((resolve) => {
-            reply.raw.once('drain', resolve);
-            reply.raw.once('close', resolve);
+        if (!reply.raw.write(next.value.image) && !controller.signal.aborted)
+          await new Promise<void>((resolve) => {
+            const done = () => {
+              reply.raw.off('drain', done);
+              reply.raw.off('close', done);
+              controller.signal.removeEventListener('abort', done);
+              resolve();
+            };
+            reply.raw.once('drain', done);
+            reply.raw.once('close', done);
+            controller.signal.addEventListener('abort', done, { once: true });
+            if (controller.signal.aborted) done();
           });
         await acknowledge;
         if (controller.signal.aborted) break;
@@ -923,7 +1251,7 @@ export async function createApp(dependencies: AppDependencies = {}) {
     if ((await handoffBrowser(turnId)) !== pending.browserId)
       return reply.code(423).send({ error: handoffClosed });
     pending.acknowledge();
-    return { ok: true };
+    return { ok: true, ...(pending.origin ? { origin: pending.origin } : {}) };
   });
   app.post('/api/browser-handoff', async (request, reply) => {
     const body = z
@@ -959,8 +1287,44 @@ export async function createApp(dependencies: AppDependencies = {}) {
   app.post('/api/browser-handoff/done', async (request, reply) => {
     const body = z.object({ turnId: z.uuid() }).strict().safeParse(request.body);
     if (!body.success) return reply.code(400).send({ error: 'Choose a browser handoff.' });
+    const typed = dependencies.saveLogin
+      ? await typedHandoffLogin(body.data.turnId).catch(() => undefined)
+      : undefined;
+    const login =
+      typed &&
+      (new URL(typed.origin).protocol === 'https:' || loopbackHost(new URL(typed.origin).hostname))
+        ? typed
+        : undefined;
     if (!(await resumeAfterHandoff(body.data.turnId)))
       return reply.code(423).send({ error: handoffClosed });
+    if (!login) return { ok: true };
+    savableLogins.set(body.data.turnId, login);
+    setTimeout(() => savableLogins.delete(body.data.turnId), 10 * 60_000).unref();
+    return { ok: true, savableLogin: { host: new URL(login.origin).host } };
+  });
+  app.post('/api/browser-handoff/save-login', async (request, reply) => {
+    const body = z.object({ turnId: z.uuid() }).strict().safeParse(request.body);
+    if (!body.success) return reply.code(400).send({ error: 'Choose a browser handoff.' });
+    if (!dependencies.saveLogin) return reply.code(404).send({ error: 'Vault is unavailable.' });
+    const login = savableLogins.get(body.data.turnId);
+    if (!login)
+      return reply.code(409).send({
+        error:
+          'This login is no longer available to save. Sign in again and save it right after you return.',
+      });
+    try {
+      await dependencies.saveLogin({
+        origin: login.origin,
+        label: new URL(login.origin).hostname.slice(0, 100),
+        username: login.username,
+        password: login.password,
+      });
+    } catch (error) {
+      if (error instanceof VaultError)
+        return reply.code(error.statusCode).send({ error: error.message });
+      throw error;
+    }
+    savableLogins.delete(body.data.turnId);
     return { ok: true };
   });
   app.post('/api/browser-handoff/navigate', async (request, reply) => {

@@ -1,6 +1,7 @@
 import {
   InMemoryCredentialStore,
   getSupportedThinkingLevels,
+  isRetryableAssistantError,
   type Api,
   type AssistantMessage,
   type Context,
@@ -8,13 +9,14 @@ import {
 } from '@earendil-works/pi-ai';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { retryAssistantCall } from '@earendil-works/pi-ai/utils/retry';
-import { createPiModelRuntime, localModelSilenceMs } from './models.ts';
+import { createPiModelRuntime } from './models.ts';
+import { failedBeforeAnswer } from './fallback.ts';
 import type { ModelAccess } from '../../ports/models.ts';
 import { lightestEffort, modelPricingSignature } from '../../shared/models.ts';
 import type { MemoryCurator } from '../../ports/memory-curator.ts';
 import { agentModels, memoryModels } from '../../shared/model-defaults.ts';
 import { piUsageMetrics } from './usage.ts';
-import { piModelTrace } from './traces.ts';
+import { capturePiModelCall, piModelTrace } from './traces.ts';
 import type { ProviderUsageEvent } from '../../ports/provider-usage.ts';
 import type { ModelTraces } from '../../ports/traces.ts';
 
@@ -27,6 +29,7 @@ const untraced = new Set([
   'review',
   'style',
   'skill',
+  'ideas',
   'classify',
   'check',
 ]);
@@ -79,7 +82,8 @@ function json(text: string) {
 
 export function createPiMemoryCurator(options: {
   provider: string;
-  resolve?: () => Promise<ModelAccess | undefined>;
+  resolve?: () => Promise<ModelAccess | ModelAccess[] | undefined>;
+  retry?: boolean;
   configured?: () => boolean;
   model?: string;
   lightest?: boolean;
@@ -89,8 +93,8 @@ export function createPiMemoryCurator(options: {
   estimateAnthropicRequestUsd?: (model: Model<Api>, body: RequestInit['body']) => number | null;
 }): MemoryCurator {
   let loaded: ReturnType<typeof load> | undefined;
-  async function load(automatic: boolean) {
-    const access = await options.resolve?.();
+  async function load(automatic: boolean, resolved: ModelAccess | ModelAccess[] | undefined) {
+    const access = [resolved ?? []].flat()[0];
     if (options.resolve && !access) throw new Error('The selected model is unavailable.');
     if (access)
       await access.prepareRequest?.(
@@ -101,6 +105,7 @@ export function createPiMemoryCurator(options: {
       return {
         ...(await createPiModelRuntime(access, { automatic })),
         effort: access.effort,
+        hasTextCompanion: Boolean(access.textModel),
         subscription: access.method === 'subscription',
       };
     const runtime =
@@ -125,28 +130,17 @@ export function createPiMemoryCurator(options: {
       runtime,
       model,
       effort: options.lightest ? lightestEffort(getSupportedThinkingLevels(model)) : undefined,
+      hasTextCompanion: false,
       subscription: false,
       requestFacts: undefined,
     };
   }
-  const curator: MemoryCurator = {
+  return {
     get id() {
       return options.provider;
     },
     get configured() {
       return options.configured?.() ?? Boolean(options.apiKey);
-    },
-    async select(signal) {
-      signal?.throwIfAborted();
-      if (!curator.configured || !options.resolve) return curator;
-      const access = await options.resolve();
-      signal?.throwIfAborted();
-      if (!access) throw new Error('The selected model is unavailable.');
-      return createPiMemoryCurator({
-        ...options,
-        provider: access.provider,
-        resolve: async () => access,
-      });
     },
     async curate(
       { task, instructions, input, responseSchema, images, automatic = true },
@@ -154,22 +148,42 @@ export function createPiMemoryCurator(options: {
       report,
     ) {
       signal?.throwIfAborted();
+      const candidates = await options.resolve?.();
+      if (Array.isArray(candidates) && candidates.length > 1)
+        for (const [index, access] of candidates.entries()) {
+          const last = index === candidates.length - 1;
+          try {
+            return await createPiMemoryCurator({
+              ...options,
+              resolve: async () => access,
+              retry: last,
+            }).curate(
+              { task, instructions, input, responseSchema, images, automatic },
+              signal,
+              report,
+            );
+          } catch (error) {
+            if (last || signal?.aborted || (error as { movesOn?: boolean }).movesOn === false)
+              throw error;
+          }
+        }
       const traceTurnId = crypto.randomUUID();
-      const bounded = task === 'classify' || task === 'attention' || task === 'check';
+      const bounded = task === 'classify' || task === 'attention' || task === 'activity';
       const turnBound =
         signal !== undefined && ['review', 'access', 'skill', 'remember'].includes(task);
       if (options.resolve) loaded = undefined;
-      loaded ??= load(automatic).catch((error) => {
+      loaded ??= load(automatic, candidates).catch((error) => {
         loaded = undefined;
         throw error;
       });
-      const { runtime, model, effort, subscription, requestFacts } = await loaded;
+      const { runtime, model, effort, hasTextCompanion, subscription, requestFacts } = await loaded;
       const sessionId = ['opencode', 'opencode-go'].includes(model.provider)
         ? crypto.randomUUID()
         : undefined;
       let attempt = 0;
-      const complete = async () => {
+      const complete = async (overrideEffort?: typeof effort) => {
         attempt++;
+        const activeEffort = overrideEffort ?? effort;
         const context: Context = {
           systemPrompt: instructions,
           messages: [
@@ -246,13 +260,10 @@ export function createPiMemoryCurator(options: {
                   AbortSignal.timeout(bounded ? 10_000 : 45_000),
                   ...(signal ? [signal] : []),
                 ]),
-            maxTokens: bounded ? 512 : 8192,
+            maxTokens: bounded ? 512 : task === 'ideas' ? 2048 : 8192,
             ...(sessionId ? { sessionId } : {}),
             ...(bounded ? { maxRetries: 0, timeoutMs: 10_000 } : {}),
-            ...(turnBound && model.provider === 'compatible'
-              ? { timeoutMs: localModelSilenceMs }
-              : {}),
-            reasoning: effort === 'off' ? undefined : effort,
+            reasoning: activeEffort === 'off' ? undefined : activeEffort,
           });
         } finally {
           const metrics = piUsageMetrics(reply?.usage);
@@ -292,20 +303,44 @@ export function createPiMemoryCurator(options: {
           report?.(usage);
         }
         const target = runtime.getModel(reply.provider, reply.model) ?? model;
+        const call = {
+          model: target,
+          context,
+          message: reply,
+          startedAt,
+          request: requestFacts?.(reply),
+        };
         if (!untraced.has(task) && options.traces?.active())
           options.traces.record(
-            piModelTrace(
-              { model: target, context, message: reply, startedAt, request: requestFacts?.(reply) },
-              { source: 'curator', task, session_id: traceTurnId, turn_id: traceTurnId },
-            ),
+            piModelTrace(call, {
+              source: 'curator',
+              task,
+              session_id: traceTurnId,
+              turn_id: traceTurnId,
+            }),
           );
+        capturePiModelCall(options.traces, call, { source: 'curator', task });
         return reply;
       };
-      const reply = await retryAssistantCall(
-        complete,
-        { enabled: task !== 'vision' && !bounded, maxRetries: 2, baseDelayMs: 250 },
-        signal,
-      );
+      const retryOptions = {
+        enabled: options.retry !== false && task !== 'vision' && task !== 'ideas' && !bounded,
+        maxRetries: 2,
+        baseDelayMs: 250,
+      };
+      let reply = await retryAssistantCall(() => complete(), retryOptions, signal);
+      let retriedAfterLength = false;
+      if (
+        reply.stopReason === 'length' &&
+        task === 'review' &&
+        !hasTextCompanion &&
+        !signal?.aborted
+      ) {
+        const lighter = lightestEffort(getSupportedThinkingLevels(model));
+        if (lighter !== effort) {
+          retriedAfterLength = true;
+          reply = await retryAssistantCall(() => complete(lighter), retryOptions, signal);
+        }
+      }
       if (
         reply.stopReason === 'error' ||
         reply.stopReason === 'aborted' ||
@@ -314,23 +349,32 @@ export function createPiMemoryCurator(options: {
         const label =
           task === 'vision'
             ? 'The image model is unavailable.'
-            : task === 'classify' || task === 'attention'
+            : task === 'classify' || task === 'attention' || task === 'activity'
               ? 'The classification model is unavailable.'
               : task === 'review' || task === 'access'
                 ? 'The action review model is unavailable.'
                 : task === 'check'
                   ? 'The selected model is unavailable.'
                   : 'The memory model is unavailable.';
+        const retryNote = retriedAfterLength
+          ? ' Retried at lightest reasoning effort after stopping at the token limit.'
+          : '';
         const detail =
           reply.stopReason === 'error' && reply.errorMessage
-            ? ` The provider said: ${reply.errorMessage.trim().slice(0, 300)}`
+            ? `${retryNote} The provider said: ${reply.errorMessage.trim().slice(0, 300)}`
             : reply.stopReason === 'length'
-              ? ' The reply stopped at the token limit.'
-              : '';
+              ? `${retryNote} The reply stopped at the token limit.`
+              : retryNote;
         const status = [...(reply.errorMessage ?? '').matchAll(/\(HTTP (\d{3})\)/g)].at(-1)?.[1];
         throw Object.assign(
           new Error(`${label} Task: ${task}. Model: ${model.provider}/${model.id}.${detail}`),
-          status ? { providerStatus: Number(status) } : {},
+          { movesOn: failedBeforeAnswer(reply, requestFacts?.(reply)?.requestPhase) },
+          status
+            ? {
+                providerStatus: Number(status),
+                providerRetryable: isRetryableAssistantError(reply),
+              }
+            : {},
         );
       }
       return json(
@@ -338,5 +382,4 @@ export function createPiMemoryCurator(options: {
       );
     },
   };
-  return curator;
 }

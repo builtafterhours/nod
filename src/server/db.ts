@@ -11,9 +11,12 @@ function poolSize(value: string | undefined, fallback: number) {
   return size;
 }
 
-function createPool(config: pg.PoolConfig) {
+export function createPool(config: pg.PoolConfig) {
   const created = new pg.Pool({
     connectionTimeoutMillis: 10_000,
+    query_timeout: 30_000,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10_000,
     ...config,
   });
   created.on('error', (error) => logFailure('database_idle_error', error));
@@ -83,6 +86,11 @@ export async function initializeDatabase() {
     ALTER TABLE turns ADD COLUMN IF NOT EXISTS start_after timestamptz;
     ALTER TABLE turns ADD COLUMN IF NOT EXISTS withdrawn boolean NOT NULL DEFAULT false;
     ALTER TABLE turns ADD COLUMN IF NOT EXISTS context_exhausted boolean NOT NULL DEFAULT false;
+    ALTER TABLE turns ADD COLUMN IF NOT EXISTS outside_action_at timestamptz;
+    ALTER TABLE turns ADD COLUMN IF NOT EXISTS lease_expires_at timestamptz;
+    ALTER TABLE turns ADD COLUMN IF NOT EXISTS fence_token integer NOT NULL DEFAULT 0;
+    ALTER TABLE turns ADD COLUMN IF NOT EXISTS retry_count integer NOT NULL DEFAULT 0;
+    CREATE INDEX IF NOT EXISTS turns_running_lease ON turns(owner_id,lease_expires_at) WHERE status='running';
     CREATE INDEX IF NOT EXISTS turns_withdrawn_message ON turns(message_id) WHERE withdrawn;
     CREATE INDEX IF NOT EXISTS turns_reaction_message ON turns(owner_id,message_id) WHERE starts_with(source_id,'reaction-reply:');
     CREATE OR REPLACE FUNCTION turns_session() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
@@ -110,10 +118,17 @@ export async function initializeDatabase() {
     ALTER TABLE turn_events ADD COLUMN IF NOT EXISTS parent_run_id uuid;
     ALTER TABLE turn_events ADD COLUMN IF NOT EXISTS session_id uuid;
     ALTER TABLE turn_events ADD COLUMN IF NOT EXISTS browser_id text;
+    ALTER TABLE turn_events ADD COLUMN IF NOT EXISTS detail text;
     ALTER TABLE turn_events ADD COLUMN IF NOT EXISTS call_id uuid;
     ALTER TABLE turn_events ADD COLUMN IF NOT EXISTS site text;
     ALTER TABLE turn_events ADD COLUMN IF NOT EXISTS command jsonb;
     CREATE INDEX IF NOT EXISTS turn_events_call ON turn_events(turn_id,call_id) WHERE call_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS model_call_traces (
+      id uuid PRIMARY KEY, owner_id text NOT NULL, turn_id uuid NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+      call jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS model_call_traces_turn ON model_call_traces(turn_id,created_at);
+    CREATE INDEX IF NOT EXISTS model_call_traces_age ON model_call_traces(created_at);
     CREATE TABLE IF NOT EXISTS messages (
       id uuid PRIMARY KEY, owner_id text NOT NULL, role text NOT NULL, text text NOT NULL,
       display_text text,
@@ -132,9 +147,11 @@ export async function initializeDatabase() {
     ALTER TABLE messages ADD COLUMN IF NOT EXISTS display_text text;
     ALTER TABLE messages ADD COLUMN IF NOT EXISTS audio_caption text;
     ALTER TABLE messages ADD COLUMN IF NOT EXISTS suggestions jsonb;
+    CREATE INDEX IF NOT EXISTS messages_task_suggestions ON messages(thread_id) WHERE suggestions IS NOT NULL;
     ALTER TABLE messages ADD COLUMN IF NOT EXISTS presentation jsonb;
     ALTER TABLE messages ADD COLUMN IF NOT EXISTS answer_choices jsonb;
     ALTER TABLE messages ADD COLUMN IF NOT EXISTS question_answer jsonb;
+    ALTER TABLE messages ADD COLUMN IF NOT EXISTS card_choice boolean NOT NULL DEFAULT false;
     ALTER TABLE messages ADD COLUMN IF NOT EXISTS approval_answer boolean;
     ALTER TABLE messages ADD COLUMN IF NOT EXISTS no_reply_context boolean NOT NULL DEFAULT false;
     CREATE INDEX IF NOT EXISTS messages_question_answer_reply ON messages(reply_to_message_id) WHERE question_answer IS NOT NULL;
@@ -143,7 +160,7 @@ export async function initializeDatabase() {
     ALTER TABLE turns ADD COLUMN IF NOT EXISTS handoff_browser_id text;
     DROP INDEX IF EXISTS messages_hidden_thread;
     CREATE INDEX IF NOT EXISTS messages_hidden_thread_recent ON messages(owner_id,thread_id,hidden_at DESC,id DESC) WHERE hidden_at IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS messages_owner_agent_reaction_time ON messages(owner_id,assistant_reacted_at DESC) WHERE assistant_reacted_at IS NOT NULL;
+    DROP INDEX IF EXISTS messages_owner_agent_reaction_time;
     CREATE TABLE IF NOT EXISTS approvals (
       id uuid PRIMARY KEY, owner_id text NOT NULL, thread_id uuid REFERENCES threads(id),
       turn_id uuid REFERENCES turns(id), execution_turn_id uuid REFERENCES turns(id),
@@ -157,12 +174,33 @@ export async function initializeDatabase() {
     ALTER TABLE approvals ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now(),
       ADD COLUMN IF NOT EXISTS expected_revision integer,
       ADD COLUMN IF NOT EXISTS details jsonb,
-      ADD COLUMN IF NOT EXISTS title text;
+      ADD COLUMN IF NOT EXISTS title text,
+      ADD COLUMN IF NOT EXISTS decline text,
+      ADD COLUMN IF NOT EXISTS card_question text;
     CREATE INDEX IF NOT EXISTS approvals_turn ON approvals(turn_id);
     CREATE INDEX IF NOT EXISTS approvals_reply_pending ON approvals(owner_id,turn_id) WHERE status='pending';
     CREATE INDEX IF NOT EXISTS approvals_execution_turn ON approvals(execution_turn_id);
     CREATE INDEX IF NOT EXISTS approvals_confirmation_message ON approvals(confirmation_message_id);
     CREATE INDEX IF NOT EXISTS approvals_memory_save ON approvals(owner_id,source_message_id) WHERE action='NOD_memory_save';
+    CREATE TABLE IF NOT EXISTS card_offers (
+      id text NOT NULL, owner_id text NOT NULL, thread_id uuid NOT NULL REFERENCES threads(id),
+      kind text NOT NULL, payload jsonb NOT NULL,
+      valid_until timestamptz, created_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY(owner_id,thread_id,id)
+    );
+    CREATE INDEX IF NOT EXISTS card_offers_expiry ON card_offers(valid_until) WHERE valid_until IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS card_interactions (
+      id uuid PRIMARY KEY, owner_id text NOT NULL, thread_id uuid NOT NULL REFERENCES threads(id),
+      message_id uuid NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+      turn_id uuid REFERENCES turns(id), session_id uuid NOT NULL,
+      task_id uuid, task_revision integer,
+      options jsonb NOT NULL, multiple boolean NOT NULL DEFAULT false,
+      status text NOT NULL DEFAULT 'open' CHECK (status IN ('open','selected','fulfilled','superseded','expired','cancelled')),
+      selected_option_ids jsonb, valid_until timestamptz,
+      created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS card_interactions_message ON card_interactions(owner_id,message_id);
+    CREATE INDEX IF NOT EXISTS card_interactions_session_open ON card_interactions(owner_id,session_id) WHERE status='open';
     CREATE TABLE IF NOT EXISTS artifacts (
       id uuid PRIMARY KEY, owner_id text NOT NULL, thread_id uuid REFERENCES threads(id), name text NOT NULL,
       mime_type text NOT NULL, size integer NOT NULL, storage_path text NOT NULL,
@@ -188,16 +226,13 @@ export async function initializeDatabase() {
     ALTER TABLE preferences ADD COLUMN IF NOT EXISTS local_files_enabled boolean NOT NULL DEFAULT false;
     ALTER TABLE preferences ADD COLUMN IF NOT EXISTS computer_use boolean NOT NULL DEFAULT false;
     ALTER TABLE preferences ADD COLUMN IF NOT EXISTS computer_keep_out text[] NOT NULL DEFAULT '{}';
+    ALTER TABLE preferences ADD COLUMN IF NOT EXISTS phone_offer_dismissed boolean NOT NULL DEFAULT false;
+    ALTER TABLE preferences ADD COLUMN IF NOT EXISTS phone_offer_turn uuid REFERENCES turns(id) ON DELETE SET NULL;
     CREATE INDEX IF NOT EXISTS messages_owner_time ON messages(owner_id,created_at);
     CREATE INDEX IF NOT EXISTS messages_thread_time ON messages(thread_id,created_at);
-    CREATE TABLE IF NOT EXISTS draft_instructions (
-      id uuid PRIMARY KEY, owner_id text NOT NULL, thread_id uuid NOT NULL REFERENCES threads(id),
-      turn_id uuid NOT NULL REFERENCES turns(id), task_id uuid, connection_id uuid NOT NULL,
-      binding text NOT NULL, draft_id text, source_ids uuid[] NOT NULL,
-      target jsonb NOT NULL, complete boolean NOT NULL DEFAULT false,
-      created_at timestamptz NOT NULL DEFAULT now()
-    );
-    CREATE INDEX IF NOT EXISTS draft_instructions_scope ON draft_instructions(owner_id,thread_id,connection_id);
+    DROP TABLE IF EXISTS draft_instructions;
+    DROP TABLE IF EXISTS browser_connections;
+    DROP TABLE IF EXISTS credential_requests, credential_account_selections, password_manager_accounts;
     CREATE INDEX IF NOT EXISTS messages_turn_time ON messages(turn_id,created_at);
     CREATE INDEX IF NOT EXISTS messages_attachments ON messages USING gin (attachments jsonb_path_ops);
     CREATE INDEX IF NOT EXISTS messages_text_search ON messages USING gin (to_tsvector('english',text));

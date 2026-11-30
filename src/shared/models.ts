@@ -3,6 +3,7 @@ export const apiKeyModelProviders = [
   'anthropic',
   'google',
   'openrouter',
+  'hostinger',
   'amazon-bedrock',
   'google-vertex',
   'azure',
@@ -64,6 +65,22 @@ export type OpenAIRegion = keyof typeof openAIRegions;
 
 export function lightestEffort(efforts: ModelEffort[]) {
   return efforts.find((level) => ['off', 'minimal', 'low', 'medium'].includes(level)) ?? efforts[0];
+}
+
+export function checkEffort(efforts: ModelEffort[]) {
+  return efforts.includes('medium') ? 'medium' : efforts[0];
+}
+
+export function lighterEffort(efforts: ModelEffort[], current: ModelEffort): ModelEffort {
+  const rank = (level: ModelEffort) =>
+    ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].indexOf(level);
+  const chosen = rank(current);
+  const target =
+    efforts.find((level) => level === 'low') ??
+    efforts.find((level) => level === 'medium') ??
+    efforts.find((level) => level === 'minimal');
+  if (target && (chosen < 0 || rank(target) < chosen)) return target;
+  return efforts.includes(current) ? current : efforts[0];
 }
 
 export interface ModelChoice {
@@ -254,6 +271,7 @@ export interface ModelsResponse {
   selection: ModelSelection | null;
   selectionIssue?: ModelIssue;
   routes: ModelRoutes;
+  backups: ModelSelection[];
   light: ModelSelection | null;
   unpricedPreparationModel?: string;
 }
@@ -268,6 +286,7 @@ export const modelProviderNames = {
   anthropic: 'Anthropic',
   google: 'Google Gemini',
   openrouter: 'OpenRouter',
+  hostinger: 'Hostinger AI Router',
   elevenlabs: 'ElevenLabs',
   'amazon-bedrock': 'Amazon Bedrock',
   'google-vertex': 'Google Vertex AI',
@@ -338,6 +357,12 @@ export const modelProviderInfo: Record<
   openrouter: {
     keyUrl: 'openrouter.ai/settings/keys',
     env: 'OPENROUTER_API_KEY',
+    catalog: 'account',
+    common: true,
+  },
+  hostinger: {
+    keyUrl: 'hpanel.hostinger.com/ai-router',
+    env: 'HOSTINGER_AI_ROUTER_API_KEY',
     catalog: 'account',
     common: true,
   },

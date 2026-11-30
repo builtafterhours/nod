@@ -36,13 +36,19 @@ export const senderApps: Record<
   googledocs: { name: 'Google Docs', senders: ['comments-noreply@docs.google.com'] },
 };
 
+export const moreIdeasLead = 'If you want more ideas, just ask me.';
+
+export function senderOfferClose(count: number) {
+  return `Connect ${count === 1 ? 'it' : 'them'} and I can help with what happens there too.`;
+}
+
 export function moreIdeasLine(slugs: string[]) {
   const apps = slugs
     .filter((slug) => Object.hasOwn(senderApps, slug))
     .slice(0, 3)
     .map((slug) => senderApps[slug].name);
-  if (!apps.length) return 'If you want more ideas, just ask me.';
+  if (!apps.length) return moreIdeasLead;
   const names =
     apps.length === 1 ? apps[0] : `${apps.slice(0, -1).join(', ')} and ${apps[apps.length - 1]}`;
-  return `If you want more ideas, just ask me. You also get email from ${names}, so connecting ${apps.length === 1 ? 'it' : 'them'} would help me find more.`;
+  return `${moreIdeasLead} You also get email from ${names}. ${senderOfferClose(apps.length)}`;
 }

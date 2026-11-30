@@ -10,7 +10,13 @@ export type TrustBasis =
   | { kind: 'approved' };
 
 export interface TrustWords {
-  userMessages?: Array<{ id?: string; at: string; text: string; canAuthorize?: boolean }>;
+  userMessages?: Array<{
+    id?: string;
+    at: string;
+    text: string;
+    canAuthorize?: boolean;
+    replyTo?: string;
+  }>;
   assistantMessageBeforeLatestUserMessage?: string;
   scheduledInstructions?: ReadonlyArray<
     Omit<OwnerInput, 'id' | 'replyTo'> & { id?: string | null; replyTo?: { text: string } }
@@ -20,13 +26,6 @@ export interface TrustWords {
   timeZone?: string;
   standingInstruction?: string;
   userRules?: string;
-  messageDrafts?: Array<{
-    draftId: string | null;
-    connectionId: string;
-    target: Record<string, unknown>;
-    messages: Array<{ at: string; text: string; canAuthorize: false }>;
-    unavailable: boolean;
-  }>;
 }
 
 export function trustDecision(words: TrustWords) {
@@ -86,116 +85,174 @@ export function trustDecision(words: TrustWords) {
   };
 }
 
-const identifier = /[@/\\]|[\p{L}\p{N}]\p{M}*\.[\p{L}\p{N}]/u;
+const ownSettings = new Set([
+  'NOD_schedule_create',
+  'NOD_schedule_update',
+  'NOD_schedule_pause',
+  'NOD_schedule_cancel',
+  'NOD_limits_update',
+  'NOD_bug_report_send',
+  'NOD_notification_preferences_update',
+  'NOD_memory_forget',
+  'NOD_memory_control',
+  'NOD_model_select',
+]);
 
-const plain = (text: string) =>
-  text
-    .normalize('NFKD')
-    .split(/(\s+)/)
-    .map((word) => (identifier.test(word) ? word : word.replace(/(\p{L})[̀-ͯ]+/gu, '$1')))
-    .join('')
-    .normalize('NFC')
-    .toLowerCase()
-    .replace(/[“”«»„]/g, '"')
-    .replace(/[‘’‚]/g, "'")
-    .replace(/\s+/g, ' ')
-    .trim();
+export type TrustBasisRejection =
+  | 'missing_source'
+  | 'invalid_source'
+  | 'out_of_range'
+  | 'not_authorizable'
+  | 'read_disallowed'
+  | 'source_unavailable'
+  | 'replacement_requires_message';
+
+function isOpenAction(name: string, args: Record<string, unknown>) {
+  const command = args.command;
+  return (
+    opensContent(name) ||
+    ['NOD_sign_in', 'NOD_vault_allow'].includes(name) ||
+    (name === 'NOD_browser' &&
+      (args.step === 'upload' ||
+        (command &&
+          typeof command === 'object' &&
+          'action' in command &&
+          command.action === 'upload')))
+  );
+}
+
+function rulesAllowed(name: string, args: Record<string, unknown>) {
+  return (
+    name !== 'NOD_bug_report_send' &&
+    !(
+      name === 'NOD_notification_preferences_update' &&
+      ['rules', 'currentRules', 'notificationRule', 'currentNotificationRule'].some(
+        (key) => key in args,
+      )
+    )
+  );
+}
+
+export function validTrustSources(
+  words: TrustWords & { action?: { name: string; arguments?: Record<string, unknown> } },
+  options?: { replacesInstruction?: boolean },
+): string[] {
+  const name = words.action?.name ?? '';
+  const args = words.action?.arguments ?? {};
+  const opens = isOpenAction(name, args);
+  const settings = ownSettings.has(name);
+  const replaces = Boolean(options?.replacesInstruction);
+  const sources: string[] = [];
+  if (!replaces && !opens && !settings) sources.push('read');
+  words.userMessages?.forEach((entry, index) => {
+    if (entry.id && entry.canAuthorize !== false && entry.text.trim())
+      sources.push(`message:${index}`);
+  });
+  words.scheduledInstructions?.forEach((entry, index) => {
+    if (entry.canAuthorize !== false && entry.text.trim()) sources.push(`schedule:${index}`);
+  });
+  if (!replaces && !settings && words.scheduledApproval?.id) sources.push('scheduleApproval');
+  if (!replaces && !settings && words.standingInstruction) sources.push('standing');
+  if (!replaces && words.userRules && rulesAllowed(name, args)) sources.push('rules');
+  return sources;
+}
+
+export function trustResponseSchema(sources: string[]): Record<string, unknown> {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['run', 'source', 'rule'],
+    properties: {
+      run: { type: 'boolean' },
+      source: sources.length
+        ? { anyOf: [{ type: 'string', enum: sources }, { type: 'null' }] }
+        : { type: 'null' },
+      rule: { type: 'boolean' },
+    },
+  };
+}
+
+export function evaluateTrustBasis(
+  answer: unknown,
+  words: TrustWords & { action?: { name: string; arguments?: Record<string, unknown> } },
+  options?: { replacesInstruction?: boolean },
+): { basis: TrustBasis } | { basis: undefined; reason?: TrustBasisRejection } {
+  if (!answer || typeof answer !== 'object') return { basis: undefined };
+  const { run, because, source } = answer as {
+    run?: unknown;
+    because?: unknown;
+    source?: unknown;
+  };
+  if (run !== true) return { basis: undefined };
+  const cited =
+    typeof source === 'string'
+      ? source
+      : because === 'read'
+        ? 'read'
+        : because === 'schedule approval'
+          ? 'scheduleApproval'
+          : undefined;
+  if (!cited) return { basis: undefined, reason: 'missing_source' };
+  const name = words.action?.name ?? '';
+  const args = words.action?.arguments ?? {};
+  const opens = isOpenAction(name, args);
+  const settings = ownSettings.has(name);
+  const replaces = Boolean(options?.replacesInstruction);
+  const quote = (text: string) => text.slice(0, 300);
+  if (cited === 'read') {
+    if (replaces) return { basis: undefined, reason: 'replacement_requires_message' };
+    return opens || settings
+      ? { basis: undefined, reason: 'read_disallowed' }
+      : { basis: { kind: 'read' } };
+  }
+  if (cited === 'scheduleApproval') {
+    if (replaces) return { basis: undefined, reason: 'replacement_requires_message' };
+    return !settings && words.scheduledApproval?.id
+      ? { basis: { kind: 'scheduleApproval', approvalId: words.scheduledApproval.id } }
+      : { basis: undefined, reason: 'source_unavailable' };
+  }
+  const message = /^message:(0|[1-9]\d*)$/.exec(cited);
+  if (message) {
+    const entry = words.userMessages?.[Number(message[1])];
+    if (!entry) return { basis: undefined, reason: 'out_of_range' };
+    return entry.id && entry.canAuthorize !== false && entry.text.trim()
+      ? { basis: { kind: 'message', messageId: entry.id, quote: quote(entry.text) } }
+      : { basis: undefined, reason: 'not_authorizable' };
+  }
+  const scheduled = /^schedule:(0|[1-9]\d*)$/.exec(cited);
+  if (scheduled) {
+    const entry = words.scheduledInstructions?.[Number(scheduled[1])];
+    if (!entry) return { basis: undefined, reason: 'out_of_range' };
+    return entry.canAuthorize !== false && entry.text.trim()
+      ? {
+          basis: {
+            kind: 'schedule',
+            quote: quote(entry.text),
+            ...(entry.id ? { messageId: entry.id } : {}),
+          },
+        }
+      : { basis: undefined, reason: 'not_authorizable' };
+  }
+  if (cited === 'standing') {
+    if (replaces) return { basis: undefined, reason: 'replacement_requires_message' };
+    return !settings && words.standingInstruction
+      ? { basis: { kind: 'standing', quote: quote(words.standingInstruction) } }
+      : { basis: undefined, reason: 'source_unavailable' };
+  }
+  if (cited === 'rules') {
+    if (replaces) return { basis: undefined, reason: 'replacement_requires_message' };
+    return words.userRules && rulesAllowed(name, args)
+      ? { basis: { kind: 'rule', quote: quote(words.userRules) } }
+      : { basis: undefined, reason: 'source_unavailable' };
+  }
+  return { basis: undefined, reason: 'invalid_source' };
+}
 
 export function trustBasis(
   answer: unknown,
   words: TrustWords & { action?: { name: string; arguments?: Record<string, unknown> } },
 ): TrustBasis | undefined {
-  if (!answer || typeof answer !== 'object') return undefined;
-  const { run, because, terms, source } = answer as {
-    run?: unknown;
-    because?: unknown;
-    terms?: unknown;
-    source?: unknown;
-  };
-  if (
-    terms !== undefined &&
-    (!Array.isArray(terms) ||
-      terms.some((term) => !term || typeof term !== 'object' || term.same !== true))
-  )
-    return undefined;
-  if (run !== true || typeof because !== 'string') return undefined;
-  const action = words.action;
-  const settings = [
-    'NOD_schedule_create',
-    'NOD_schedule_update',
-    'NOD_schedule_pause',
-    'NOD_schedule_cancel',
-    'NOD_limits_update',
-    'NOD_bug_report_send',
-    'NOD_notification_preferences_update',
-    'NOD_memory_forget',
-    'NOD_memory_control',
-    'NOD_model_select',
-  ].includes(action?.name ?? '');
-  const command = action?.arguments?.command;
-  const requiresQuote =
-    settings ||
-    ['NOD_sign_in', 'NOD_browser_session', 'NOD_vault_allow'].includes(action?.name ?? '') ||
-    opensContent(action?.name) ||
-    (action?.name === 'NOD_browser' &&
-      (action.arguments?.step === 'upload' ||
-        (command &&
-          typeof command === 'object' &&
-          'action' in command &&
-          command.action === 'upload')));
-  if (because === 'read') return requiresQuote ? undefined : { kind: 'read' };
-  if (because === 'schedule approval')
-    return !settings && words.scheduledApproval?.id
-      ? { kind: 'scheduleApproval', approvalId: words.scheduledApproval.id }
-      : undefined;
-  const quote = because
-    .trim()
-    .replace(/^["'“”«»„‘’‚.…]+|["'“”«»„‘’‚.!?…]+$/gu, '')
-    .trim();
-  const needle = plain(quote);
-  if (!needle) return undefined;
-  const said = (text: string | undefined) => text !== undefined && plain(text).includes(needle);
-  const kept = quote.slice(0, 300);
-  if (source !== undefined) {
-    const match = typeof source === 'string' && /^message:(0|[1-9]\d*)$/.exec(source);
-    if (match) {
-      const index = Number(match[1]);
-      return words.userMessages?.[index]?.id &&
-        words.userMessages?.[index]?.canAuthorize !== false &&
-        said(words.userMessages?.[index]?.text)
-        ? { kind: 'message', messageId: words.userMessages[index]!.id!, quote: kept }
-        : undefined;
-    }
-    const scheduled = typeof source === 'string' && /^schedule:(0|[1-9]\d*)$/.exec(source);
-    if (scheduled) {
-      const message = words.scheduledInstructions?.[Number(scheduled[1])];
-      return message?.canAuthorize !== false && said(message?.text)
-        ? { kind: 'schedule', quote: kept, ...(message?.id ? { messageId: message.id } : {}) }
-        : undefined;
-    }
-    if (!settings && source === 'standing' && said(words.standingInstruction))
-      return { kind: 'standing', quote: kept };
-    if (!settings && source === 'rules' && said(words.userRules))
-      return { kind: 'rule', quote: kept };
-    return undefined;
-  }
-  const index =
-    words.userMessages?.findLastIndex(
-      (message) => message.canAuthorize !== false && said(message.text),
-    ) ?? -1;
-  if (index >= 0)
-    return words.userMessages?.[index]?.id
-      ? { kind: 'message', messageId: words.userMessages[index]!.id!, quote: kept }
-      : undefined;
-  const scheduled = words.scheduledInstructions?.findLast(
-    (message) => message.canAuthorize !== false && said(message.text),
-  );
-  if (scheduled)
-    return { kind: 'schedule', quote: kept, ...(scheduled.id ? { messageId: scheduled.id } : {}) };
-  if (said(words.standingInstruction))
-    return settings ? undefined : { kind: 'standing', quote: kept };
-  if (said(words.userRules)) return settings ? undefined : { kind: 'rule', quote: kept };
-  return undefined;
+  return evaluateTrustBasis(answer, words).basis;
 }
 
 export function becauseOf(

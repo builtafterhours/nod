@@ -61,6 +61,9 @@ export default defineConfig({
   site,
   base: prefix || '/',
   trailingSlash: 'always',
+  redirects: {
+    '/trust/browser-sessions/': withBase('/use/browser/#one-browser-a-tab-for-each-job'),
+  },
   devToolbar: { enabled: false },
   markdown: {
     processor: satteri({
@@ -111,6 +114,7 @@ export default defineConfig({
         section('Connect', 'connect'),
         section('How Nod works', 'how-it-works'),
         section('Deploy and operate', 'deploy'),
+        section('Windows development', 'windows'),
         section('Contribute', 'contribute'),
       ],
       plugins: [

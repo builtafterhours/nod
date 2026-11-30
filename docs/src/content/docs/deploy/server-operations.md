@@ -96,7 +96,7 @@ The restore command restores file ownership and the original Vault key. It stops
 
 If configuration validation fails before data is restored, the command removes the newly created `.env` so you can correct the backup configuration and retry. A failure after restoration starts keeps the new project for inspection.
 
-Open Nod with the saved token. Check conversation history, workspace files, model settings, and channel status. Check a saved credential through the private form without sending its value to chat. Review schedules before leaving the server running.
+Open Nod with the saved token. Check conversation history, workspace files, model settings, and channel status. Open a saved login in **Vault** to check that it opens, without sending its value to chat. Review schedules before leaving the server running.
 
 A restore returns data to the backup's point in time. It does not undo messages or actions that happened afterwards.
 
@@ -121,7 +121,7 @@ The `source-revision` file records the installed bundle revision. Don't change `
 
 ## Prepare a private server release
 
-After maintainer approval, run the **Self-host bundle** workflow on `main` with **draft_release** selected. Package, container and deployment changes start bundle checks on pushes and pull requests. The workflow also runs each week and on request. These runs leave the release option off and only create temporary workflow artifacts.
+After maintainer approval, run the **Self-host bundle** workflow on `main` with **draft_release** selected. Package, container and deployment changes start bundle checks on pushes to `main`. The workflow also runs each week and on request. These runs leave the release option off and only create temporary workflow artifacts.
 
 Both native architecture builds, server checks and standalone installer checks must pass before the release job runs. That job uses the existing `release` environment and its protection rules. It verifies each archive's checksum, source commit and architecture, creates `server-<full-source-commit>`, uploads both bundles and checks GitHub's asset digests. The result is an unpublished draft in the private repository.
 

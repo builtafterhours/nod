@@ -20,9 +20,20 @@ on:
     paths:
       - '.github/workflows/linux-desktop.yml'
       - 'desktop/flatpak/**'
+      - 'desktop/rpm/**'
+      - 'desktop/assets/**'
       - 'desktop/scripts/*linux*.mjs'
+      - 'desktop/scripts/rpm-release.mjs'
       - 'desktop/scripts/*linux*.py'
+      - 'desktop/scripts/runtime-pack.mjs'
+      - 'desktop/scripts/runtime-inputs.mjs'
+      - 'desktop/scripts/release-tools.mjs'
+      - 'desktop/scripts/runtime-build-lock.json'
+      - 'desktop/runtime/assets.mjs'
+      - 'desktop/runtime/database.mjs'
+      - 'desktop/scripts/postgres-binaries.mjs'
       - 'desktop/test/*linux*.test.mjs'
+      - 'desktop/test/runtime-assets.test.mjs'
 
 permissions:
   contents: read
@@ -60,8 +71,8 @@ jobs:
             desktop/pnpm-lock.yaml
       - name: Install build tools and Flatpak runtimes
         run: |
-          sudo apt-get update
-          sudo apt-get install -y dbus flatpak flatpak-builder python3-dbusmock zstd
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -o Acquire::Retries=3 -y dbus flatpak flatpak-builder python3-dbusmock zstd
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
@@ -78,7 +89,7 @@ jobs:
           echo "NOD_DESKTOP_VERSION=${RELEASE_VERSION:-$(node -p 'JSON.parse(require("fs").readFileSync("desktop/package.json")).version')}" >> "$GITHUB_ENV"
           echo "NOD_RELEASE_SOURCE=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
       - name: Set up Docker build cache
-        uses: useblacksmith/setup-docker-builder@06dd9c83a5d541274d2e3ac67625560979275267
+        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
         with:
           cache-key: n8n-io/nod/desktop-images-linux-x64
       - name: Build the workspace image
@@ -104,6 +115,21 @@ jobs:
           pnpm run desktop:test
           pnpm run build
           node desktop/scripts/prepare-runtime.mjs --prebuilt-images
+      - name: Pack the Linux runtime
+        env:
+          NOD_RUNTIME_RELEASE_BASE_URL: ${{ (github.ref == 'refs/heads/main' && inputs.source != '') && format('https://github.com/{0}/releases/download/nod-v{1}', github.repository, inputs.version) || '' }}
+          NOD_RUNTIME_RELEASE_TAG: ${{ (github.ref == 'refs/heads/main' && inputs.source != '') && format('nod-v{0}', inputs.version) || '' }}
+        run: node desktop/scripts/runtime-pack.mjs
+      - name: Save the Linux runtime pack
+        if: github.ref == 'refs/heads/main' && inputs.source != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: desktop-runtime-pack-linux-x64
+          path: .local/desktop-runtime-release/*
+          include-hidden-files: true
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
       - name: Package the Linux app
         env:
           NOD_RELEASE_BUILD: ${{ github.ref == 'refs/heads/main' && inputs.source != '' }}
@@ -125,10 +151,21 @@ jobs:
             await pool.end();
             const sharp = (await import("sharp")).default;
             await sharp({ create: { width: 2, height: 2, channels: 4, background: "#ff0000" } }).png().toBuffer();
+            const { mkdtemp } = await import("node:fs/promises");
+            const { tmpdir } = await import("node:os");
+            const { join } = await import("node:path");
+            const { openDatabase } = await import("./desktop/runtime/database.mjs");
+            const database = await openDatabase({ dataRoot: await mkdtemp(join(tmpdir(), "nod-flatpak-")), resourcesPath: process.cwd() });
+            const { default: pg } = await import("pg");
+            const client = new pg.Client({ connectionString: database.url });
+            await client.connect();
+            await client.query("CREATE TABLE flatpak_check (value text)");
+            await client.end();
+            await database.close();
           '
       - name: Check power services through the installed Flatpak
         run: /usr/bin/python3 desktop/scripts/check-linux-power.py
-      - name: Split and verify release files
+      - name: Check the release files
         run: |
           NOD_FLATPAK_COMMIT="$(flatpak info --user --show-commit io.n8n.Nod)"
           export NOD_FLATPAK_COMMIT
@@ -140,7 +177,22 @@ jobs:
           path: |
             dist/desktop/linux-x64/release-linux-x64.json
             dist/desktop/linux-x64/SHA256SUMS-linux-x64
-            dist/desktop/linux-x64/nod-linux-x64.flatpak.part*
+            dist/desktop/linux-x64/nod-linux-x64.flatpak
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+      - name: Build and install the Fedora RPM
+        if: inputs.source == ''
+        run: |
+          docker run --rm -e NOD_DESKTOP_VERSION -v "$PWD:$PWD" -w "$PWD" registry.fedoraproject.org/fedora:45@sha256:92837d4834c1cff45cc2d534b655489b8e536271de1897932117e396cc9980c5 desktop/rpm/build-rpm.sh
+      - name: Save the Fedora RPM
+        if: inputs.source == ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: desktop-linux-x64-rpm
+          path: |
+            dist/desktop/rpm/nod-linux-x64.rpm
+            dist/desktop/rpm/SHA256SUMS-linux-x64-rpm
           compression-level: 0
           retention-days: 3
           if-no-files-found: error

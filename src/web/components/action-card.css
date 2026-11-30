@@ -139,6 +139,10 @@
   margin: 0;
   font-weight: 500;
 }
+.choice-card-title .message-text strong,
+.chat-page .message .choice-card-title .message-text strong {
+  font-weight: 600;
+}
 .choice-card-list {
   display: flex;
   flex-direction: column;
@@ -165,30 +169,6 @@
 .choice-card-input input::placeholder {
   color: var(--muted-foreground);
 }
-.choice-card-send {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  color: var(--primary-foreground);
-  background: var(--primary);
-  cursor: pointer;
-}
-.choice-card-send[data-idle] {
-  visibility: hidden;
-}
-.choice-card-send[aria-disabled='true'] {
-  opacity: 0.45;
-  cursor: default;
-}
-.choice-card-send:focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 2px;
-}
 .choice-card-written {
   flex: 1;
   min-width: 0;
@@ -208,6 +188,28 @@
   justify-content: flex-end;
   gap: 8px;
   padding: 16px;
+}
+.choice-card-skip {
+  min-height: 40px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  background: transparent;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex: none;
+  cursor: pointer;
+}
+.choice-card-skip[aria-disabled='true'] {
+  opacity: 0.45;
+  cursor: default;
+}
+.choice-card-skip:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
 }
 .choice-card-done {
   min-height: 40px;
@@ -232,19 +234,23 @@
 .choice-card-row {
   box-sizing: border-box;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 12px;
   width: 100%;
   min-height: 48px;
-  padding: 8px 14px;
+  padding: 11px 14px;
   border: 0;
   border-top: 1px solid var(--border);
   color: var(--foreground);
   background: var(--surface);
   font: inherit;
   font-size: 15px;
-  line-height: 20px;
+  line-height: 21px;
   text-align: left;
+}
+.choice-card-input {
+  align-items: center;
+  padding-block: 8px;
 }
 .choice-card-row:first-child {
   border-top: 0;
@@ -297,12 +303,16 @@ button.choice-card-row[aria-disabled='true'] {
   button.choice-card-row:hover:not([aria-disabled='true']) {
     background: var(--control-hover);
   }
+  .choice-card-skip:hover:not([aria-disabled='true']) {
+    color: var(--foreground);
+    background: var(--control-hover);
+  }
   .choice-card-done:hover:not([aria-disabled='true']) {
     background: var(--primary-hover);
   }
 }
 @media (max-width: 640px), (any-pointer: coarse) {
-  :is(.action-card-actions .button, .choice-card-done) {
+  :is(.action-card-actions .button, .choice-card-done, .choice-card-skip) {
     min-height: 44px;
   }
 }
@@ -347,6 +357,17 @@ button.choice-card-row[aria-disabled='true'] {
   border-radius: 16px;
   background: transparent;
   overflow: visible;
+}
+.chat-page .message .message-bubble > .message-body:has(> .action-card) > .message-text {
+  width: fit-content;
+  max-width: 100%;
+  padding: 10px 16px;
+  border-radius: 22px;
+  background: var(--surface-subtle);
+  margin-bottom: 8px;
+}
+.chat-page .message .message-bubble > .message-body:has(> .action-card) > .message-text:empty {
+  display: none;
 }
 .message-body > .action-card {
   margin-top: 0;

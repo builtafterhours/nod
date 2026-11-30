@@ -91,8 +91,7 @@ export function createPersonalService(dependencies: PersonalDependencies) {
       .view()
       .connections.find((row) => row.id === input.connectionId && row.status === 'connected');
     const choice = connection?.models.find((model) => model.id === input.modelId);
-    const effort =
-      input.effort ?? (connection && choice && defaultEffort(connection.provider, choice));
+    const effort = input.effort ?? (connection && choice && defaultEffort(choice));
     if (!connection || !choice || !effort || !choice.efforts.includes(effort))
       throw new Error('Choose an available model and effort from models_get.');
     const selection = { connectionId: connection.id, modelId: choice.id, effort };
@@ -256,7 +255,7 @@ export function createPersonalService(dependencies: PersonalDependencies) {
     }
     if (action === 'schedule_list') return schedules.list();
     if (action === 'schedule_record_observation')
-      return schedules.recordObservation(provenance?.turnId ?? '', args);
+      return schedules.recordObservation(provenance?.turnId ?? '', args, options?.client);
     if (action === 'schedule_create') return schedules.create(args, provenance, options?.client);
     if (action === 'schedule_update') {
       const { id, ...input } = args;
@@ -381,6 +380,28 @@ export function createPersonalService(dependencies: PersonalDependencies) {
       changed(memory?.forgetArchived(request.body), 'forget'),
     );
     const skillName = (params: unknown) => (params as { name: string }).name;
+    app.get('/api/memory/skills/:name/history', async (request) => {
+      if (!learnedSkills) return { history: [] };
+      const name = skillName(request.params);
+      const loaded = await memory?.load();
+      const skill = loaded?.skills.find((item) => item.name === name);
+      if (!skill)
+        throw Object.assign(new Error('This skill is no longer in memory.'), { statusCode: 404 });
+      return {
+        name: skill.name,
+        version: skill.version ?? 1,
+        stale: Boolean(skill.stale),
+        overlayFor: skill.overlayFor ?? null,
+        history: skill.history ?? [],
+      };
+    });
+    app.post('/api/memory/skills/:name/restore', (request) => {
+      const { version } = z
+        .object({ version: z.number().int().positive() })
+        .strict()
+        .parse(request.body);
+      return changed(learnedSkills?.restore(skillName(request.params), version));
+    });
     app.patch('/api/memory/skills/:name', (request) =>
       changed(learnedSkills?.change(skillName(request.params), request.body)),
     );
