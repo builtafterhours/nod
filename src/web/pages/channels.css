@@ -32,7 +32,7 @@
   border: 1px solid var(--border);
   border-radius: var(--input-radius);
   background: var(--surface-overlay);
-  box-shadow: var(--shadow-menu);
+  box-shadow: 0 4px 18px var(--shadow-overlay);
   font-size: var(--text-control);
   line-height: 1.5;
 }
