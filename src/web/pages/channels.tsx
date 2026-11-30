@@ -6,6 +6,7 @@ import {
   ArrowRight,
   Bot,
   CircleCheck,
+  CircleHelp,
   ExternalLink,
   Settings,
   Unlink,
@@ -29,6 +30,7 @@ import {
   Input,
   Loading,
   Notice,
+  Switch,
 } from '../components/ui';
 
 const providers = [
@@ -385,6 +387,7 @@ function ChannelCard({
 }
 
 export function Channels() {
+  const richSlackId = useId();
   const [editing, setEditing] = useState<ChannelProvider | null>(null);
   const {
     data,
@@ -822,38 +825,80 @@ export function Channels() {
                 data-analytics-private
               >
                 {[
-                  ['botToken', 'Bot token', 'xoxb-', true],
-                  ['appToken', 'App-level token', 'xapp-', true],
-                  ['teamId', 'Workspace ID', 'T...', false],
-                  ['allowedUserId', 'Your Slack member ID', 'U...', false],
-                ].map(([name, label, placeholder, secret]) => (
-                  <Field key={String(name)} label={String(label)}>
+                  {
+                    name: 'botToken',
+                    label: 'Bot token',
+                    placeholder: 'xoxb-',
+                    secret: true,
+                    help: 'Lets Nod read and reply in your DM as the bot. Find the xoxb- token under OAuth & Permissions after installing your Slack app.',
+                  },
+                  {
+                    name: 'appToken',
+                    label: 'App-level token',
+                    placeholder: 'xapp-',
+                    secret: true,
+                    help: 'Opens the Socket Mode connection so Nod can receive Slack events. Create the xapp- token under Basic Information with connections:write.',
+                  },
+                  {
+                    name: 'teamId',
+                    label: 'Workspace ID',
+                    placeholder: 'T…',
+                    help: 'Restricts the connection to your workspace. Copy the T-prefixed ID from the Slack workspace URL.',
+                  },
+                  {
+                    name: 'allowedUserId',
+                    label: 'Your Slack member ID',
+                    placeholder: 'U…',
+                    help: 'Restricts incoming DMs to your Slack account. Open your Slack profile menu and choose Copy member ID.',
+                  },
+                ].map(({ name, label, placeholder, secret, help }) => (
+                  <Field
+                    key={name}
+                    label={label}
+                    labelAction={
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="channel-field-help"
+                        aria-label={`${label} help`}
+                        title={help}
+                      >
+                        <CircleHelp size={16} aria-hidden="true" />
+                      </Button>
+                    }
+                  >
                     <Input
                       type={secret ? 'password' : 'text'}
-                      value={fields[String(name)] ?? ''}
-                      placeholder={updatingSlack ? 'Saved' : String(placeholder)}
+                      value={fields[name] ?? ''}
+                      placeholder={updatingSlack ? 'Saved' : placeholder}
                       autoComplete="off"
                       required={!updatingSlack}
                       disabled={busy || !settings?.ready}
                       onChange={(event) =>
-                        setFields((current) => ({ ...current, [String(name)]: event.target.value }))
+                        setFields((current) => ({ ...current, [name]: event.target.value }))
                       }
                     />
                   </Field>
                 ))}
-                <label className="channel-policy">
-                  <Checkbox
+                <div className="channel-slack-option">
+                  <div className="channel-slack-option-copy">
+                    <h3 id={`${richSlackId}-label`}>Rich Slack</h3>
+                    <p id={`${richSlackId}-description`}>
+                      Keep replies in threads and show task progress in Slack. Requires agent setup
+                      in your Slack app.
+                    </p>
+                  </div>
+                  <Switch
+                    aria-labelledby={`${richSlackId}-label`}
+                    aria-describedby={`${richSlackId}-description`}
                     checked={fields.richEnabled === 'true'}
                     disabled={busy || !settings?.ready}
-                    onChange={(event) =>
-                      setFields((current) => ({
-                        ...current,
-                        richEnabled: String(event.target.checked),
-                      }))
+                    onCheckedChange={(checked) =>
+                      setFields((current) => ({ ...current, richEnabled: String(checked) }))
                     }
                   />
-                  <span>Rich Slack (requires agent setup)</span>
-                </label>
+                </div>
                 {(error || loadError) && <Notice kind="error">{error || loadError}</Notice>}
                 <div className="dialog-actions">
                   <Button type="submit" disabled={busy || !settings?.ready} aria-busy={busy}>

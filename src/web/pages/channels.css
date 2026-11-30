@@ -2,10 +2,55 @@
   container-type: inline-size;
 }
 
-.channel-wizard-step > form,
-.channel-slack-form {
+.channel-wizard-step > form {
   display: grid;
   gap: 20px;
+}
+
+.channel-slack-form {
+  display: grid;
+  gap: 14px;
+}
+
+.channel-slack-form .field-label-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.channel-slack-form .channel-field-help {
+  width: 24px;
+  height: 24px;
+  color: var(--muted-foreground);
+}
+
+.channel-slack-option {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--input-radius);
+}
+
+.channel-slack-option-copy {
+  display: grid;
+  gap: 4px;
+  font-size: var(--text-control);
+  line-height: 1.5;
+}
+
+.channel-slack-option h3 {
+  font-weight: 600;
+}
+
+.channel-slack-option p {
+  color: var(--muted-foreground);
+}
+
+.channel-slack-option .switch {
+  flex: none;
 }
 
 .channel-modes {

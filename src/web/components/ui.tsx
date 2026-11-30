@@ -129,8 +129,10 @@ export function Field({
   label,
   children,
   hint,
+  labelAction,
 }: {
   label: string;
+  labelAction?: React.ReactNode;
   children: React.ReactNode;
   hint?: string;
 }) {
@@ -154,12 +156,22 @@ export function Field({
     labelledControl = attributes.id!;
     return React.cloneElement(child, attributes);
   });
+  const fieldLabel = (
+    <label id={field.labelId} htmlFor={labelledControl} className="field-label">
+      {label}
+    </label>
+  );
   return (
     <FieldLabelContext.Provider value={field}>
       <div className="field">
-        <label id={field.labelId} htmlFor={labelledControl} className="field-label">
-          {label}
-        </label>
+        {labelAction ? (
+          <div className="field-label-row">
+            {fieldLabel}
+            {labelAction}
+          </div>
+        ) : (
+          fieldLabel
+        )}
         {controls}
         {hint && (
           <span id={field.hintId} className="field-hint">
