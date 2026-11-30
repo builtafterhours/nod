@@ -1,6 +1,7 @@
 import { PageTitle } from '../components/page-title';
 import { useEffect, useId, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
+import * as Popover from '@radix-ui/react-popover';
 import {
   ArrowLeft,
   ArrowRight,
@@ -387,7 +388,7 @@ function ChannelCard({
 }
 
 export function Channels() {
-  const richSlackId = useId();
+  const slackFormId = useId();
   const [editing, setEditing] = useState<ChannelProvider | null>(null);
   const {
     data,
@@ -856,16 +857,31 @@ export function Channels() {
                     key={name}
                     label={label}
                     labelAction={
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="channel-field-help"
-                        aria-label={`${label} help`}
-                        title={help}
-                      >
-                        <CircleHelp size={16} aria-hidden="true" />
-                      </Button>
+                      <Popover.Root>
+                        <Popover.Trigger asChild>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="channel-field-help"
+                            aria-label={`${label} help`}
+                          >
+                            <CircleHelp size={16} aria-hidden="true" />
+                          </Button>
+                        </Popover.Trigger>
+                        <Popover.Portal>
+                          <Popover.Content
+                            className="channel-field-help-panel"
+                            align="start"
+                            sideOffset={6}
+                            collisionPadding={12}
+                            aria-label={`${label} help`}
+                            aria-describedby={`${slackFormId}-${name}-help`}
+                          >
+                            <p id={`${slackFormId}-${name}-help`}>{help}</p>
+                          </Popover.Content>
+                        </Popover.Portal>
+                      </Popover.Root>
                     }
                   >
                     <Input
@@ -883,15 +899,15 @@ export function Channels() {
                 ))}
                 <div className="channel-slack-option">
                   <div className="channel-slack-option-copy">
-                    <h3 id={`${richSlackId}-label`}>Rich Slack</h3>
-                    <p id={`${richSlackId}-description`}>
+                    <h3 id={`${slackFormId}-label`}>Rich Slack</h3>
+                    <p id={`${slackFormId}-description`}>
                       Keep replies in threads and show task progress in Slack. Requires agent setup
                       in your Slack app.
                     </p>
                   </div>
                   <Switch
-                    aria-labelledby={`${richSlackId}-label`}
-                    aria-describedby={`${richSlackId}-description`}
+                    aria-labelledby={`${slackFormId}-label`}
+                    aria-describedby={`${slackFormId}-description`}
                     checked={fields.richEnabled === 'true'}
                     disabled={busy || !settings?.ready}
                     onCheckedChange={(checked) =>

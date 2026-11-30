@@ -19,9 +19,22 @@
 }
 
 .channel-slack-form .channel-field-help {
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   color: var(--muted-foreground);
+}
+
+.channel-field-help-panel {
+  z-index: 60;
+  width: max-content;
+  max-width: min(300px, calc(100vw - 24px));
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--input-radius);
+  background: var(--surface-overlay);
+  box-shadow: var(--shadow-menu);
+  font-size: var(--text-control);
+  line-height: 1.5;
 }
 
 .channel-slack-option {
