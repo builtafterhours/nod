@@ -65,7 +65,6 @@ import {
   ToolFailureError,
   type ModelFailure,
 } from '../ports/agent.ts';
-import { ScheduledAppReadError } from '../ports/integrations.ts';
 import { isMessageReaction, reactionEmoji } from '../shared/emoji.ts';
 import { defaultPreferences, isQuietTime } from './preferences.ts';
 import { formattingLocale, timeZoneRegion } from '../shared/date-locale.ts';
@@ -2346,7 +2345,6 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
     };
   const replies: Array<{ id: string; text: string; source: string }> = [];
   let replyCommitted = false;
-  let appFileStaged = false;
   let taskStarted = false;
   let explicitAudio = false;
   const published = new Map<string, Artifact>();
@@ -2880,10 +2878,9 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
         });
         operation.throwIfAborted();
         if (result && typeof result === 'object' && appConfirmation in result) return result;
-        const saved = await saveIntegrationFiles(result, async (file) => {
-          appFileStaged = true;
-          return workspaceReference(await stage(randomUUID(), file.name, file.bytes, operation));
-        });
+        const saved = await saveIntegrationFiles(result, async (file) =>
+          workspaceReference(await stage(randomUUID(), file.name, file.bytes, operation)),
+        );
         const value = await inline(action, saved.value, operation, nested);
         return saved.images.length
           ? { content: [{ type: 'text', text: JSON.stringify(value) }, ...saved.images] }
@@ -3048,7 +3045,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
       },
       publishBrowserFile: attachFile,
     });
-    if (!['succeeded', 'waiting_credentials', 'waiting_user'].includes(result.status))
+    if (!['succeeded', 'failed', 'waiting_credentials', 'waiting_user'].includes(result.status))
       throw new Error('Invalid turn result.');
     if (taskContext && result.status === 'succeeded' && result.result)
       await post(result.result, shared.splice(0));
@@ -3124,6 +3121,10 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
       }
     }
     await current(async (client) => {
+      if (result.status === 'failed') {
+        await finishTurn(client, turnId, 'failed', { error: result.error });
+        return;
+      }
       if (result.status === 'succeeded') {
         await cardInteractions.fulfillSession(client, turn.session_id);
         if (!(await finishTurn(client, turnId, 'succeeded'))) return;
@@ -3269,11 +3270,8 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
           waiting: pool.waitingCount,
         },
       });
-      const scheduledRead = error instanceof ScheduledAppReadError ? error : undefined;
       const retryableReadOnly =
-        (failure === 'offline' ||
-          failure === 'model' ||
-          (turn.source === 'schedule' && !appFileStaged && scheduledRead?.retryAt !== undefined)) &&
+        (failure === 'offline' || failure === 'model') &&
         !replyCommitted &&
         !taskStarted &&
         ownerMessageIds.length <= 1 &&
@@ -3291,15 +3289,13 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
                AND u.outside_action_at IS NULL
                AND NOT EXISTS (SELECT 1 FROM turns x JOIN chain c ON c.id=x.id WHERE x.outside_action_at IS NOT NULL)
                AND NOT EXISTS (SELECT 1 FROM approvals a JOIN chain c ON c.id IN (a.turn_id,a.execution_turn_id)
-                 WHERE a.owner_id=u.owner_id AND ($5::boolean OR a.status IN ('confirmed','executing','uncertain','completed')))
+                 WHERE a.owner_id=u.owner_id AND a.status IN ('confirmed','executing','uncertain','completed'))
                AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.owner_id=u.owner_id AND t.turn_id=u.id)
              FOR UPDATE`,
-            [turnId, ownerId, threadId, fenceToken ?? null, Boolean(scheduledRead)],
+            [turnId, ownerId, threadId, fenceToken ?? null],
           );
           if (!safe.rowCount) return false;
-          const retryAt = new Date(
-            Math.max(Date.now() + readOnlyRetryDelayMs, scheduledRead?.retryAt ?? 0),
-          );
+          const retryAt = new Date(Date.now() + readOnlyRetryDelayMs);
           await client.query(
             `UPDATE turns SET status='queued',retry_count=retry_count+1,started_at=NULL,
              lease_expires_at=NULL,fence_token=fence_token+1,start_after=$3
@@ -3319,10 +3315,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
       await failTurn(turnId, dependencies.present, text, {
         failure,
         expected:
-          Boolean(scheduledRead) ||
-          error instanceof ToolFailureError ||
-          error instanceof OutputLimitError ||
-          host?.expected,
+          error instanceof ToolFailureError || error instanceof OutputLimitError || host?.expected,
         type: errorType(error),
         next: alternative ?? (server ? offlineHint : undefined),
         contextExhausted: error instanceof ContextLimitError,
@@ -3330,9 +3323,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
           ? { ...offline, ...(server ? { link: 'server' as const } : {}) }
           : failure === 'model'
             ? { reason: [text, alternative].filter(Boolean).join(' '), link: 'models' }
-            : scheduledRead
-              ? { reason: text }
-              : undefined,
+            : undefined,
       });
     }
   } finally {

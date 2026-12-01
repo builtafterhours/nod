@@ -342,8 +342,8 @@ export function createAgentRuntime(dependencies: {
     let contextExhausted = false;
     let modelFailure: ModelFailure | undefined;
     let modelIncomplete: 'output' | 'context' | undefined;
-    let scheduledReadFailure: ScheduledAppReadError | undefined;
-    let scheduledToolsReadOnly = true;
+    let scheduledReadFailure: string | undefined;
+    let scheduleCompleted = false;
     const progress = toolProgress();
     let completed = false;
     let lastReply = '';
@@ -578,7 +578,6 @@ export function createAgentRuntime(dependencies: {
     };
     const assertActive = () => {
       signal.throwIfAborted();
-      if (scheduledReadFailure) throw scheduledReadFailure;
       if (stopped || status !== 'succeeded') throw new Error('This execution segment has stopped.');
       if (finalDelivered) throw new Error('The final answer is already delivered.');
     };
@@ -640,12 +639,6 @@ export function createAgentRuntime(dependencies: {
       const label = name.replaceAll('_', ' ');
       const pending = (async () => {
         assertActive();
-        if (
-          name !== 'apps' &&
-          name !== 'codemode' &&
-          !(name === 'manage_apps' && (params as { action?: unknown })?.action === 'list')
-        )
-          scheduledToolsReadOnly = false;
         const revision = requestRevision;
         if (context.proactivity) {
           const safe =
@@ -744,15 +737,24 @@ export function createAgentRuntime(dependencies: {
           assertActive();
           await context.emit('tool_start', label, event({ command }));
           assertActive();
+          const reply =
+            name === 'send_message'
+              ? (params as { intent?: unknown; scheduleCompleted?: unknown } | null)
+              : null;
+          if (reply?.scheduleCompleted && (!scheduledReadFailure || reply.intent !== 'final'))
+            throw new Error(
+              'scheduleCompleted is only for a final result that fulfills a schedule after a connection service refusal.',
+            );
           const output = await untilAborted(nestedCalls.run(nested, execute), signal);
           signal.throwIfAborted();
           if (name === 'computer') learnComputerApps(params, output);
           if (
-            name === 'send_message' &&
-            (params as { intent?: unknown } | null)?.intent === 'final'
+            reply?.intent === 'final' &&
+            (output as ReplyDelivery).delivered &&
+            revision === requestRevision
           ) {
-            const delivery = output as ReplyDelivery;
-            if (delivery.delivered && revision === requestRevision) finalDelivered = true;
+            finalDelivered = true;
+            scheduleCompleted = reply.scheduleCompleted === true;
           }
           if (
             name === 'send_message' ||
@@ -848,8 +850,12 @@ export function createAgentRuntime(dependencies: {
                 ),
               );
           end({ status: signal.aborted ? 'cancelled' : 'failed', error: failure });
-          if (!signal.aborted && error instanceof ScheduledAppReadError)
-            scheduledReadFailure ??= new ScheduledAppReadError(failure, error.retryAt);
+          if (!signal.aborted && error instanceof ScheduledAppReadError) {
+            scheduledReadFailure ??= failure;
+            throw new Error(
+              `${failure}\nContinue with any available fallback. If you fulfill the schedule another way, use send_message with intent "final" and scheduleCompleted true. Use empty text if no reply is needed. If this refusal still prevents completion, report the blocker. The run will be marked failed.`,
+            );
+          }
           if (
             !signal.aborted &&
             !stopped &&
@@ -1482,7 +1488,6 @@ export function createAgentRuntime(dependencies: {
         timeZone: context.timeZone,
         runTool: sandboxTool(execution, workspace.path),
         shouldStop: (results) => {
-          if (scheduledReadFailure) return true;
           if (deferredPause && !results?.some((result) => result.error !== undefined)) {
             const pending = deferredPause;
             deferredPause = undefined;
@@ -1708,11 +1713,6 @@ export function createAgentRuntime(dependencies: {
         );
       }
       signal.throwIfAborted();
-      if (scheduledReadFailure)
-        throw new ScheduledAppReadError(
-          scheduledReadFailure.message,
-          scheduledToolsReadOnly ? scheduledReadFailure.retryAt : undefined,
-        );
       const toolFailure = progress.failure(dependencies.redactError ?? String);
       if (toolFailure) throw toolFailure;
       const paused = () =>
@@ -1754,6 +1754,8 @@ export function createAgentRuntime(dependencies: {
           : '';
       waitingForUser = status !== 'succeeded';
       completed = true;
+      if (status === 'succeeded' && scheduledReadFailure && !scheduleCompleted)
+        return { status: 'failed', error: scheduledReadFailure };
       return {
         status,
         ...(result ? { result } : {}),

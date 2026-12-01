@@ -261,14 +261,7 @@ export interface IntegrationBackoff {
   status: number;
   code?: IntegrationConnectionError['code'];
 }
-export class ScheduledAppReadError extends Error {
-  constructor(
-    message: string,
-    readonly retryAt?: number,
-  ) {
-    super(message);
-  }
-}
+export class ScheduledAppReadError extends Error {}
 export interface SentEmail {
   from: string;
   to: string[];

@@ -1,61 +1,72 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { ScheduleRun } from '../src/shared/contracts.ts';
 import { startNod } from './e2e-harness.ts';
 
 test(
-  'a timed Gmail read retries once after service backoff and reports an unrecovered refusal',
+  'a timed run reports a connection refusal unless it completes through a fallback',
   { skip: !process.env.TEST_DATABASE_URL, timeout: 45_000 },
   async (t) => {
-    for (const appOutage of ['recover', 'persist', 'after-reply'] as const) {
-      await t.test(appOutage, async (t) => {
-        const nod = await startNod({ appOutage });
-        t.after(() => nod.close());
-        await nod.api('POST', '/api/schedules', {
+    const nod = await startNod({ appOutage: true, nodeEnv: 'development' });
+    t.after(() => nod.close());
+    for (const [name, fallback, quiet] of [
+      ['unresolved refusal fails the run', false, false],
+      ['browser fallback completes the run', true, false],
+      ['browser fallback can complete quietly', true, true],
+    ] as const) {
+      await t.test(name, async () => {
+        const { id } = await nod.api<{ id: string }>('POST', '/api/schedules', {
           title: 'Synthetic Gmail',
-          prompt: 'Read synthetic Gmail tools.',
+          prompt: [
+            'Check fixture Gmail.',
+            fallback && 'Use the fixture page if Gmail is unavailable.',
+            quiet && 'Keep the result quiet.',
+          ]
+            .filter(Boolean)
+            .join(' '),
           kind: 'once',
           runAt: new Date(Date.now() + 1_000).toISOString(),
           timeZone: 'UTC',
         });
+        const history = () =>
+          nod.api<{ runs: ScheduleRun[] }>('GET', `/api/schedule-runs?scheduleId=${id}`);
         await nod.until(async () =>
-          Boolean(
-            (
-              await nod.query(
-                "SELECT 1 FROM turns WHERE source='schedule' AND finished_at IS NOT NULL",
-              )
-            ).length,
+          (await history()).runs.some(
+            ({ status }) => status === 'succeeded' || status === 'failed',
           ),
         );
-        const runs = await nod.query<{
-          status: string;
-          retry_count: number;
-          error: string | null;
-          recovered: boolean;
-          waited: boolean | null;
-        }>(`
-          SELECT u.status,u.retry_count,u.error,
-            EXISTS(SELECT 1 FROM turn_events e WHERE e.turn_id=u.id AND e.type='tool_complete' AND e.summary='apps') AS recovered,
-            u.started_at >= (SELECT min(e.created_at) FROM turn_events e WHERE e.turn_id=u.id AND e.type='tool_failed') + interval '2.7 seconds' AS waited
-          FROM schedule_runs r JOIN turns u ON u.id=r.turn_id AND u.owner_id=r.owner_id
-        `);
+        const { runs } = await history();
         assert.equal(runs.length, 1);
         const [run] = runs;
-        assert.equal(run!.status, appOutage === 'recover' ? 'succeeded' : 'failed');
-        assert.equal(run!.retry_count, appOutage === 'after-reply' ? 0 : 1);
-        assert.equal(run!.waited, appOutage !== 'after-reply');
-        assert.equal(run!.recovered, appOutage === 'recover');
-        if (appOutage !== 'recover') {
+        assert.equal(run!.status, fallback ? 'succeeded' : 'failed');
+        if (fallback) {
+          assert.equal(run!.error, null);
+          assert.equal(run!.messageText, quiet ? null : 'Checked the fallback page.');
+        } else {
           assert.match(
             run!.error ?? '',
             /service_unavailable.*HTTP 503|HTTP 503.*service_unavailable/,
           );
-          await nod.until(async () =>
-            Boolean(
-              (await nod.query("SELECT 1 FROM messages WHERE presentation->>'outcome'='failed'"))
-                .length,
-            ),
-          );
+          assert.equal(run!.messageText, 'The connection service blocked the Gmail check.');
         }
+        const [execution] = await nod.query<{
+          retry_count: number;
+          app_failures: number;
+          browser_completed: boolean;
+        }>(
+          `
+          SELECT u.retry_count,
+            (SELECT count(*)::int FROM turn_events e WHERE e.turn_id=u.id AND e.type='tool_failed' AND e.summary='apps') AS app_failures,
+            EXISTS(SELECT 1 FROM turn_events e WHERE e.turn_id=u.id AND e.type='tool_complete' AND e.summary='browser open') AS browser_completed
+          FROM turns u WHERE u.id=$1
+        `,
+          [run!.turnId],
+        );
+        assert.deepEqual(execution, {
+          retry_count: 0,
+          app_failures: 1,
+          browser_completed: fallback,
+        });
       });
     }
   },

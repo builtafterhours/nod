@@ -123,26 +123,46 @@ for (const id of ids) await tools.nod({ action: 'schedule_pause', args: { id } }
       };
     return { text: `Done: ${instruction}` };
   }
-  if (background && pending.some(({ text }) => text.includes('Read synthetic Gmail tools.'))) {
+  const gmailCheck =
+    background && pending.findLast(({ text }) => text.includes('Check fixture Gmail.'));
+  if (gmailCheck) {
     const requestCalls = current
-      .slice(current.findLastIndex((entry) => entry.role === 'user') + 1)
+      .filter((entry) => entry.role === 'assistant')
       .flatMap((entry) => (Array.isArray(entry.content) ? entry.content : []));
-    if (
-      process.env.NOD_E2E_APP_OUTAGE === 'after-reply' &&
-      !requestCalls.some((part) => part.name === 'send_message')
-    )
-      return { call: { name: 'send_message', arguments: { text: 'Checking synthetic Gmail.' } } };
     if (!requestCalls.some((part) => part.name === 'apps'))
       return {
         call: {
           name: 'apps',
-          arguments: { action: 'SEARCH_TOOLS', args: { query: 'GMAIL_LIST_LABELS' } },
+          arguments: { action: 'SEARCH_TOOLS', args: { query: 'GMAIL_GET_PROFILE' } },
         },
       };
+    if (gmailCheck.text.includes('Use the fixture page if Gmail is unavailable.')) {
+      if (!requestCalls.some((part) => part.name === 'nod_browser'))
+        return {
+          call: { name: 'nod_browser', arguments: { action: 'open', url: 'https://example.com/' } },
+        };
+      if (
+        current.some(
+          (entry) => entry.role === 'toolResult' && textOf(entry).includes('Fixture page'),
+        )
+      )
+        return {
+          call: {
+            name: 'send_message',
+            arguments: {
+              text: gmailCheck.text.includes('Keep the result quiet.')
+                ? ''
+                : 'Checked the fallback page.',
+              intent: 'final',
+              scheduleCompleted: true,
+            },
+          },
+        };
+    }
     return {
       call: {
         name: 'send_message',
-        arguments: { text: 'Checked synthetic Gmail tools.', intent: 'final' },
+        arguments: { text: 'The connection service blocked the Gmail check.', intent: 'final' },
       },
     };
   }
@@ -236,15 +256,8 @@ async function serve() {
     throw new Error('Speech is not part of the scripted harness.');
   };
   const integration = createIntegrationFixture(`http://localhost:${port}`, () => {});
-  const outage = process.env.NOD_E2E_APP_OUTAGE;
-  if (outage) {
-    const createSession = integration.provider.createSession;
-    let until = 0;
-    integration.provider.connectionBackoff = () =>
-      until > Date.now() ? { until, status: 503, code: 'service_unavailable' } : undefined;
-    integration.provider.createSession = async (...args) => {
-      if (outage === 'recover' && until) return createSession(...args);
-      until = Date.now() + 3_000;
+  if (process.env.NOD_E2E_APP_OUTAGE === '1') {
+    integration.provider.createSession = async () => {
       throw new IntegrationConnectionError('unavailable', 'session', 503, 'service_unavailable');
     };
   }
@@ -342,7 +355,7 @@ export async function startNod(
   options: {
     checker?: boolean;
     nodeEnv?: string;
-    appOutage?: 'recover' | 'persist' | 'after-reply';
+    appOutage?: boolean;
   } = {},
 ) {
   const base = new URL(process.env.TEST_DATABASE_URL!);
@@ -376,7 +389,7 @@ export async function startNod(
         PORT: String(port),
         NODE_ENV: options.nodeEnv ?? 'test',
         ...(options.checker ? { NOD_E2E_CHECKER: '1' } : {}),
-        ...(options.appOutage ? { NOD_E2E_APP_OUTAGE: options.appOutage } : {}),
+        ...(options.appOutage ? { NOD_E2E_APP_OUTAGE: '1' } : {}),
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });

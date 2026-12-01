@@ -467,6 +467,12 @@ export const toolDefinitions = {
       presentation: Type.Optional(presentation),
       replyToMessageId: Type.Optional(Type.String({ pattern: '^[0-9a-fA-F-]{36}$' })),
       intent: Type.Optional(literals(['update', 'final', 'handoff'])),
+      scheduleCompleted: Type.Optional(
+        Type.Literal(true, {
+          description:
+            'Use with final when a fallback fulfills a schedule after a connection refusal.',
+        }),
+      ),
     }),
     true,
   ),
@@ -1437,6 +1443,12 @@ export function nodTools(
           : [],
     },
     bind(toolDefinitions.send_message, async (p) => {
+      if (p.scheduleCompleted && !p.text.trim() && p.presentation === undefined)
+        return {
+          delivered: true,
+          presentation: 'none',
+          message: 'Recorded that the scheduled work is complete.',
+        };
       const visual =
         p.presentation === undefined
           ? undefined

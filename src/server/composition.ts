@@ -3137,8 +3137,7 @@ async function initializeApplication(
             keptOut: await localFiles.keepOut(turn, String(args.path ?? ''), client),
           }));
         }
-        const origin = (await turnOrigin(turn.turnId))?.source;
-        const readWork = origin === 'user' ? 'read' : 'background';
+        const readWork = (await turnOrigin(turn.turnId))?.source === 'user' ? 'read' : 'background';
         const executeApp = async (
           input: Record<string, unknown>,
           binding: string | undefined,
@@ -3166,10 +3165,7 @@ async function initializeApplication(
               if (refusal.success) {
                 const status = refusal.data.upstreamStatus ?? refusal.data.status;
                 if (status === 429 || status === 503)
-                  throw new ScheduledAppReadError(
-                    safeIntegrationFailure(error),
-                    adapters.integrations.connectionBackoff?.()?.until ?? Date.now(),
-                  );
+                  throw new ScheduledAppReadError(safeIntegrationFailure(error));
               }
             }
             throw error;
