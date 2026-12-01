@@ -7,7 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import type { fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
 import pg from 'pg';
+import { IntegrationConnectionError } from '../src/ports/integrations.ts';
 
 type Part = { type: string; text?: string; name?: string; arguments?: Record<string, unknown> };
 type Entry = { role: string; content: string | Part[]; stopReason?: string };
@@ -51,7 +53,11 @@ const requestData = (text: string) => {
   }
 };
 
-function scriptedReply(messages: Entry[]) {
+function scriptedReply(messages: Entry[]): {
+  hold?: string;
+  call?: { name: string; arguments: Parameters<typeof fauxToolCall>[1] };
+  text?: string;
+} {
   const finished = messages.findLastIndex(
     (entry) => entry.role === 'assistant' && entry.stopReason === 'stop',
   );
@@ -116,6 +122,29 @@ for (const id of ids) await tools.nod({ action: 'schedule_pause', args: { id } }
         }),
       };
     return { text: `Done: ${instruction}` };
+  }
+  if (background && pending.some(({ text }) => text.includes('Read synthetic Gmail tools.'))) {
+    const requestCalls = current
+      .slice(current.findLastIndex((entry) => entry.role === 'user') + 1)
+      .flatMap((entry) => (Array.isArray(entry.content) ? entry.content : []));
+    if (
+      process.env.NOD_E2E_APP_OUTAGE === 'after-reply' &&
+      !requestCalls.some((part) => part.name === 'send_message')
+    )
+      return { call: { name: 'send_message', arguments: { text: 'Checking synthetic Gmail.' } } };
+    if (!requestCalls.some((part) => part.name === 'apps'))
+      return {
+        call: {
+          name: 'apps',
+          arguments: { action: 'SEARCH_TOOLS', args: { query: 'GMAIL_LIST_LABELS' } },
+        },
+      };
+    return {
+      call: {
+        name: 'send_message',
+        arguments: { text: 'Checked synthetic Gmail tools.', intent: 'final' },
+      },
+    };
   }
   if (background)
     return calls.some((call) => call.includes('send_message'))
@@ -207,6 +236,18 @@ async function serve() {
     throw new Error('Speech is not part of the scripted harness.');
   };
   const integration = createIntegrationFixture(`http://localhost:${port}`, () => {});
+  const outage = process.env.NOD_E2E_APP_OUTAGE;
+  if (outage) {
+    const createSession = integration.provider.createSession;
+    let until = 0;
+    integration.provider.connectionBackoff = () =>
+      until > Date.now() ? { until, status: 503, code: 'service_unavailable' } : undefined;
+    integration.provider.createSession = async (...args) => {
+      if (outage === 'recover' && until) return createSession(...args);
+      until = Date.now() + 3_000;
+      throw new IntegrationConnectionError('unavailable', 'session', 503, 'service_unavailable');
+    };
+  }
   const checker = {
     id: 'scripted-checker',
     configured: true,
@@ -297,7 +338,13 @@ async function freePort() {
   return port;
 }
 
-export async function startNod(options: { checker?: boolean; nodeEnv?: string } = {}) {
+export async function startNod(
+  options: {
+    checker?: boolean;
+    nodeEnv?: string;
+    appOutage?: 'recover' | 'persist' | 'after-reply';
+  } = {},
+) {
   const base = new URL(process.env.TEST_DATABASE_URL!);
   const suffix = randomUUID().replaceAll('-', '').slice(0, 16);
   const schema = `e2e_${suffix}`;
@@ -329,6 +376,7 @@ export async function startNod(options: { checker?: boolean; nodeEnv?: string } 
         PORT: String(port),
         NODE_ENV: options.nodeEnv ?? 'test',
         ...(options.checker ? { NOD_E2E_CHECKER: '1' } : {}),
+        ...(options.appOutage ? { NOD_E2E_APP_OUTAGE: options.appOutage } : {}),
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });

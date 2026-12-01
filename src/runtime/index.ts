@@ -36,6 +36,7 @@ import {
 } from '../ports/agent.ts';
 import type { Computer, Workspace, WorkspaceSession } from '../ports/computer.ts';
 import { BrowserActionError } from '../ports/computer.ts';
+import { ScheduledAppReadError } from '../ports/integrations.ts';
 import { threadIdentity } from '../ports/thread-identity.ts';
 import {
   compactHistory,
@@ -341,6 +342,8 @@ export function createAgentRuntime(dependencies: {
     let contextExhausted = false;
     let modelFailure: ModelFailure | undefined;
     let modelIncomplete: 'output' | 'context' | undefined;
+    let scheduledReadFailure: ScheduledAppReadError | undefined;
+    let scheduledToolsReadOnly = true;
     const progress = toolProgress();
     let completed = false;
     let lastReply = '';
@@ -575,6 +578,7 @@ export function createAgentRuntime(dependencies: {
     };
     const assertActive = () => {
       signal.throwIfAborted();
+      if (scheduledReadFailure) throw scheduledReadFailure;
       if (stopped || status !== 'succeeded') throw new Error('This execution segment has stopped.');
       if (finalDelivered) throw new Error('The final answer is already delivered.');
     };
@@ -636,6 +640,12 @@ export function createAgentRuntime(dependencies: {
       const label = name.replaceAll('_', ' ');
       const pending = (async () => {
         assertActive();
+        if (
+          name !== 'apps' &&
+          name !== 'codemode' &&
+          !(name === 'manage_apps' && (params as { action?: unknown })?.action === 'list')
+        )
+          scheduledToolsReadOnly = false;
         const revision = requestRevision;
         if (context.proactivity) {
           const safe =
@@ -838,6 +848,8 @@ export function createAgentRuntime(dependencies: {
                 ),
               );
           end({ status: signal.aborted ? 'cancelled' : 'failed', error: failure });
+          if (!signal.aborted && error instanceof ScheduledAppReadError)
+            scheduledReadFailure ??= new ScheduledAppReadError(failure, error.retryAt);
           if (
             !signal.aborted &&
             !stopped &&
@@ -1470,6 +1482,7 @@ export function createAgentRuntime(dependencies: {
         timeZone: context.timeZone,
         runTool: sandboxTool(execution, workspace.path),
         shouldStop: (results) => {
+          if (scheduledReadFailure) return true;
           if (deferredPause && !results?.some((result) => result.error !== undefined)) {
             const pending = deferredPause;
             deferredPause = undefined;
@@ -1695,6 +1708,11 @@ export function createAgentRuntime(dependencies: {
         );
       }
       signal.throwIfAborted();
+      if (scheduledReadFailure)
+        throw new ScheduledAppReadError(
+          scheduledReadFailure.message,
+          scheduledToolsReadOnly ? scheduledReadFailure.retryAt : undefined,
+        );
       const toolFailure = progress.failure(dependencies.redactError ?? String);
       if (toolFailure) throw toolFailure;
       const paused = () =>

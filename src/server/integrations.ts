@@ -197,6 +197,7 @@ function requestFailure(prefix: string, error: unknown) {
   return Object.assign(
     new IntegrationError(failure(prefix, error), 502),
     status.success ? { upstreamStatus: status.data.status } : {},
+    notRunMarker.safeParse(error).success ? { notRun: true } : {},
   );
 }
 function messageIdentity(data: Record<string, unknown>, field: 'message' | 'thread') {
@@ -409,7 +410,7 @@ export async function createIntegrations(pool: Pool, options: IntegrationOptions
       new IntegrationError(
         `The connection service ${wait.status === 429 ? 'is rate limiting this install' : 'is unavailable'} (${reason}), so Nod is not calling it until ${new Date(wait.until).toISOString()}. ${
           work === 'background'
-            ? 'Nod did not read this source. Do not retry this source now; it is checked again after that time.'
+            ? 'Nod did not read this source. Do not retry this source now.'
             : 'Nod did not send this action. It can run after that time.'
         }`,
         wait.status,

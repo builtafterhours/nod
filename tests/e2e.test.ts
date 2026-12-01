@@ -3,6 +3,65 @@ import test from 'node:test';
 import { startNod } from './e2e-harness.ts';
 
 test(
+  'a timed Gmail read retries once after service backoff and reports an unrecovered refusal',
+  { skip: !process.env.TEST_DATABASE_URL, timeout: 45_000 },
+  async (t) => {
+    for (const appOutage of ['recover', 'persist', 'after-reply'] as const) {
+      await t.test(appOutage, async (t) => {
+        const nod = await startNod({ appOutage });
+        t.after(() => nod.close());
+        await nod.api('POST', '/api/schedules', {
+          title: 'Synthetic Gmail',
+          prompt: 'Read synthetic Gmail tools.',
+          kind: 'once',
+          runAt: new Date(Date.now() + 1_000).toISOString(),
+          timeZone: 'UTC',
+        });
+        await nod.until(async () =>
+          Boolean(
+            (
+              await nod.query(
+                "SELECT 1 FROM turns WHERE source='schedule' AND finished_at IS NOT NULL",
+              )
+            ).length,
+          ),
+        );
+        const runs = await nod.query<{
+          status: string;
+          retry_count: number;
+          error: string | null;
+          recovered: boolean;
+          waited: boolean | null;
+        }>(`
+          SELECT u.status,u.retry_count,u.error,
+            EXISTS(SELECT 1 FROM turn_events e WHERE e.turn_id=u.id AND e.type='tool_complete' AND e.summary='apps') AS recovered,
+            u.started_at >= (SELECT min(e.created_at) FROM turn_events e WHERE e.turn_id=u.id AND e.type='tool_failed') + interval '2.7 seconds' AS waited
+          FROM schedule_runs r JOIN turns u ON u.id=r.turn_id AND u.owner_id=r.owner_id
+        `);
+        assert.equal(runs.length, 1);
+        const [run] = runs;
+        assert.equal(run!.status, appOutage === 'recover' ? 'succeeded' : 'failed');
+        assert.equal(run!.retry_count, appOutage === 'after-reply' ? 0 : 1);
+        assert.equal(run!.waited, appOutage !== 'after-reply');
+        assert.equal(run!.recovered, appOutage === 'recover');
+        if (appOutage !== 'recover') {
+          assert.match(
+            run!.error ?? '',
+            /service_unavailable.*HTTP 503|HTTP 503.*service_unavailable/,
+          );
+          await nod.until(async () =>
+            Boolean(
+              (await nod.query("SELECT 1 FROM messages WHERE presentation->>'outcome'='failed'"))
+                .length,
+            ),
+          );
+        }
+      });
+    }
+  },
+);
+
+test(
   'end to end, every request keeps its own work through bursts, steering, stops and a crash',
   { skip: !process.env.TEST_DATABASE_URL, timeout: 240_000 },
   async (t) => {
