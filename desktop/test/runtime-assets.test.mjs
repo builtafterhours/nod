@@ -3479,6 +3479,7 @@ async function macRuntimePrepare(home, assets, overrides = {}) {
     retainStopExecutable,
     waitFor,
     stageGuestImage,
+    importComputerImage,
     guestDiskIsEmpty,
   } = await import('../runtime/index.mjs');
   const { guestConfiguration, guestSwap, protectGuest, restartFailedEngine } =
@@ -3518,6 +3519,7 @@ async function macRuntimePrepare(home, assets, overrides = {}) {
       availablePort,
       retainStopExecutable,
       stageGuestImage,
+      importComputerImage,
       guestDiskIsEmpty,
       fileHash: assetHash,
       execute,
@@ -3532,6 +3534,35 @@ async function macRuntimePrepare(home, assets, overrides = {}) {
     },
   );
 }
+
+test('a queued image import checks remaining host space after the previous load and can retry', async (t) => {
+  const { importComputerImage } = await import('../runtime/index.mjs');
+  const directory = await mkdtemp(join(tmpdir(), 'nod-image-import-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const archive = join(directory, 'image');
+  await writeFile(archive, 'synthetic archive');
+  let free = 1024 ** 3;
+  let loads = 0;
+  const options = {
+    directory,
+    archive,
+    item: {},
+    inspectDisk: async () => ({ bavail: free, bsize: 1 }),
+    load: async () => {
+      await new Promise((resolve) => setImmediate(resolve));
+      free = 143 * 1024 ** 2;
+      loads++;
+    },
+  };
+  const first = importComputerImage(options);
+  const second = importComputerImage(options);
+  await first;
+  await assert.rejects(second, { code: 'RUNTIME_DISK_SPACE' });
+  assert.equal(loads, 1);
+  free = 1024 ** 3;
+  await importComputerImage(options);
+  assert.equal(loads, 2);
+});
 
 test('guest images publish only verified complete bytes and keep the previous image after a failed or cancelled copy', async (t) => {
   const { stageGuestImage } = await import('../runtime/index.mjs');

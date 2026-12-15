@@ -11,6 +11,8 @@ import {
   rename,
   rm,
   rmdir,
+  stat,
+  statfs,
   writeFile,
 } from 'node:fs/promises';
 import { cpus as hostCpus, homedir, totalmem } from 'node:os';
@@ -38,6 +40,37 @@ export { availablePort, execute, installRuntimeArchive } from './assets.mjs';
 
 const preparing = new Map();
 const shellQuote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+
+let imageImport = Promise.resolve();
+
+export function importComputerImage({
+  directory,
+  archive,
+  item,
+  signal,
+  load,
+  inspectDisk = statfs,
+}) {
+  const importing = imageImport.then(async () => {
+    signal?.throwIfAborted();
+    const { size } = await stat(archive);
+    const unpacked = item.unpackedBytes ?? size * 8;
+    const required = 2 * Math.max(size, unpacked) + 512 * 1024 ** 2;
+    const { bavail, bsize } = await inspectDisk(directory);
+    const missing = required - bavail * bsize;
+    if (missing > 0)
+      throw Object.assign(
+        new Error(
+          `Free at least ${(Math.ceil((missing / 1024 ** 3) * 100) / 100).toFixed(2)} GiB on the drive containing Nod's private computer, then retry the image import.`,
+        ),
+        { code: 'RUNTIME_DISK_SPACE' },
+      );
+    signal?.throwIfAborted();
+    return load();
+  });
+  imageImport = importing.catch(() => {});
+  return importing;
+}
 
 async function fileHash(path) {
   const hash = createHash('sha256');
@@ -491,18 +524,25 @@ async function prepare(options, onComputerStart, progress = {}) {
     await runtimeAssets.ready(item.file);
     if ((await fileHash(join(assets, item.file))) !== item.sha256)
       throw new Error('A Nod computer image is damaged. Reinstall this build.');
-    await runLima(
-      [
-        'shell',
-        vm,
-        'sudo',
-        '/usr/local/bin/docker',
-        'load',
-        '--input',
-        `/opt/nod-assets/${item.file}`,
-      ],
-      { timeout: 600_000 },
-    );
+    await importComputerImage({
+      directory: join(limaHome, vm),
+      archive: join(assets, item.file),
+      item,
+      signal,
+      load: () =>
+        runLima(
+          [
+            'shell',
+            vm,
+            'sudo',
+            '/usr/local/bin/docker',
+            'load',
+            '--input',
+            `/opt/nod-assets/${item.file}`,
+          ],
+          { timeout: 600_000 },
+        ),
+    });
     if ((await runDocker(['image', 'inspect', '--format', '{{.Id}}', item.reference])) !== item.id)
       throw new Error('The loaded Nod image does not match its manifest.');
   };
@@ -532,6 +572,8 @@ async function prepare(options, onComputerStart, progress = {}) {
 
 function validImage(item) {
   if (
+    (item.unpackedBytes !== undefined &&
+      (!Number.isSafeInteger(item.unpackedBytes) || item.unpackedBytes <= 0)) ||
     !['workspace', 'browser', 'postgres'].includes(item.name) ||
     !/^sha256:[a-f0-9]{64}$/.test(item.id) ||
     !/^images\/(workspace|browser|postgres)\.tar\.zst$/.test(item.file)
@@ -624,7 +666,14 @@ export async function preloadRuntimeImages({ dataRoot, assets, signal }) {
     if (installed === item.id) continue;
     if ((await assetHash(join(assets, item.file), signal)) !== item.sha256)
       throw new Error('A Nod computer image is damaged. Reinstall this build.');
-    await runDocker(['load', '--input', join(assets, item.file)], { timeout: 600_000 });
+    const archive = join(assets, item.file);
+    await importComputerImage({
+      directory: join(state.limaHome, 'nod'),
+      archive,
+      item,
+      signal,
+      load: () => runDocker(['load', '--input', archive], { timeout: 600_000 }),
+    });
     loaded.push(item.name);
   }
   return loaded;

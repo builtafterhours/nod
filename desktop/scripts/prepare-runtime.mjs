@@ -255,6 +255,7 @@ if (hostOnly) {
       name: item.name,
       reference: item.tag,
       id: `sha256:${configurationHash}`,
+      unpackedBytes: inspection.Size,
       file,
       sha256: await hash(target),
     });

@@ -2766,7 +2766,7 @@ function preloadPendingUpdate() {
   if (!pendingPreload || !computerState?.environment) return;
   const assets = pendingPreload;
   pendingPreload = undefined;
-  void preloadUpdateImages(assets);
+  void preloadUpdateImages(assets).catch((error) => writeDiagnostic(error.message).catch(() => {}));
 }
 
 function reportUpdateStatus(phase, progress) {
@@ -3216,9 +3216,10 @@ async function preloadUpdateImages(assets, signal) {
   const { preloadRuntimeImages } = await import(
     pathToFileURL(join(engineRoot, 'desktop/runtime/index.mjs')).href
   );
-  await preloadRuntimeImages({ dataRoot: profileRoot, assets, signal }).catch(
-    (error) => void writeDiagnostic(error.message).catch(() => {}),
-  );
+  await preloadRuntimeImages({ dataRoot: profileRoot, assets, signal }).catch(async (error) => {
+    if (error.code === 'RUNTIME_DISK_SPACE') throw error;
+    await writeDiagnostic(error.message).catch(() => {});
+  });
 }
 
 async function restartForUpdate() {

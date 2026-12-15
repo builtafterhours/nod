@@ -127,6 +127,8 @@ On macOS, unlock your Mac keychain, then quit and reopen Nod. On Windows, sign i
 
 On a Mac, the message says how much free space Nod needs and how much more to free. Nod needs room for the extracted runtime plus 512 MiB. Free that space, then retry. Your conversations and settings are kept.
 
+On macOS and Linux, Nod also checks the drive containing the private computer before importing each missing container image during startup or an update. If Nod asks for more space, free the amount shown on that drive and retry.
+
 On Windows, the message reads "Nod needs more free disk space to prepare its private computer." Allow at least 20 GB, then select **Try again**.
 
 ### Setup fails or stops partway
