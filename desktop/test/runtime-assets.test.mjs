@@ -4436,7 +4436,8 @@ test('Mac image loading keeps verified files through late pack failure and expli
         let loaded = false;
         const prepare = await macRuntimePrepare(options.root, assets.root, {
           openRuntimeAssets: async () => assets,
-          execute: async (command, args) => {
+          execute: async (command, args, { env }) => {
+            if (args[0] === 'create') await mkdir(join(env.LIMA_HOME, 'nod'));
             if (args[0] === 'image') {
               if (loaded) return image.id;
               throw new Error('Synthetic image is not installed.');
