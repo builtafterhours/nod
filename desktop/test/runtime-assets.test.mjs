@@ -3546,8 +3546,11 @@ test('a queued image import checks remaining host space after the previous load 
   const options = {
     directory,
     archive,
-    item: {},
-    inspectDisk: async () => ({ bavail: free, bsize: 1 }),
+    item: { name: 'workspace' },
+    inspectDisk: async (path) => {
+      assert.equal(path, directory);
+      return { bavail: BigInt(free), bsize: 1n };
+    },
     load: async () => {
       await new Promise((resolve) => setImmediate(resolve));
       free = 143 * 1024 ** 2;
@@ -3560,6 +3563,10 @@ test('a queued image import checks remaining host space after the previous load 
   await assert.rejects(second, { code: 'RUNTIME_DISK_SPACE' });
   assert.equal(loads, 1);
   free = 1024 ** 3;
+  await assert.rejects(
+    importComputerImage({ ...options, item: { name: 'workspace', unpackedBytes: free } }),
+    { code: 'RUNTIME_DISK_SPACE' },
+  );
   await importComputerImage(options);
   assert.equal(loads, 2);
 });

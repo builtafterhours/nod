@@ -12,7 +12,6 @@ import {
   rm,
   rmdir,
   stat,
-  statfs,
   writeFile,
 } from 'node:fs/promises';
 import { cpus as hostCpus, homedir, totalmem } from 'node:os';
@@ -32,6 +31,7 @@ import {
   availablePort,
   execute,
   findRuntimeAssets,
+  freeSpace,
   openRuntimeAssets,
   removeUnusedRuntimes,
 } from './assets.mjs';
@@ -43,25 +43,17 @@ const shellQuote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
 
 let imageImport = Promise.resolve();
 
-export function importComputerImage({
-  directory,
-  archive,
-  item,
-  signal,
-  load,
-  inspectDisk = statfs,
-}) {
+export function importComputerImage({ directory, archive, item, signal, load, inspectDisk }) {
   const importing = imageImport.then(async () => {
     signal?.throwIfAborted();
     const { size } = await stat(archive);
     const unpacked = item.unpackedBytes ?? size * 8;
     const required = 2 * Math.max(size, unpacked) + 512 * 1024 ** 2;
-    const { bavail, bsize } = await inspectDisk(directory);
-    const missing = required - bavail * bsize;
-    if (missing > 0)
+    const missing = BigInt(required) - (await freeSpace(directory, inspectDisk));
+    if (missing > 0n)
       throw Object.assign(
         new Error(
-          `Free at least ${(Math.ceil((missing / 1024 ** 3) * 100) / 100).toFixed(2)} GiB on the drive containing Nod's private computer, then retry the image import.`,
+          `Nod needs more space to import the ${item.name} image. Free at least ${(Math.ceil((Number(missing) / 1024 ** 3) * 100) / 100).toFixed(2)} GiB on the drive containing Nod's private computer, then retry the image import.`,
         ),
         { code: 'RUNTIME_DISK_SPACE' },
       );

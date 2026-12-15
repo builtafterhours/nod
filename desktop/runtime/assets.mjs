@@ -426,7 +426,7 @@ async function reusableFiles(root, release, signal) {
   return reused;
 }
 
-async function freeSpace(directory, inspectDisk) {
+export async function freeSpace(directory, inspectDisk = statfs) {
   const { bavail, bsize } = await inspectDisk(directory, { bigint: true });
   return bavail > 0n ? bavail * bsize : 0n;
 }
