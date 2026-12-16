@@ -236,6 +236,19 @@ for (const id of ids) await tools.nod({ action: 'schedule_pause', args: { id } }
     const requestCalls = current
       .filter((entry) => entry.role === 'assistant')
       .flatMap((entry) => (Array.isArray(entry.content) ? entry.content : []));
+    if (
+      gmailCheck.text.includes('Open a task card first.') &&
+      !calls.some((call) => call.includes('\\"start\\"'))
+    )
+      return {
+        call: tool('task', {
+          action: 'start',
+          title: 'Synthetic Gmail check',
+          message: 'Checking fixture Gmail.',
+          doneWhen: 'The fixture inbox is checked',
+          now: 'Working',
+        }),
+      };
     if (!requestCalls.some((part) => part.name === 'apps'))
       return {
         call: {
@@ -274,7 +287,14 @@ for (const id of ids) await tools.nod({ action: 'schedule_pause', args: { id } }
       return {
         call: {
           name: 'send_message',
-          arguments: { text: 'The connection service blocked the Gmail check.', intent: 'final' },
+          arguments: {
+            text: current.some(
+              (entry) => entry.role === 'toolResult' && textOf(entry).includes('HTTP 503'),
+            )
+              ? 'The connection service blocked the Gmail check.'
+              : 'Checked fixture Gmail.',
+            intent: 'final',
+          },
         },
       };
     return { text: '' };
@@ -393,19 +413,25 @@ async function serve() {
     integration.provider.createSession = async () => {
       throw new IntegrationConnectionError('unavailable', 'session', 503, 'service_unavailable');
     };
-  if (outage === 'search') {
+  if (outage === 'search' || outage === 'search-once') {
     const createSession = integration.provider.createSession.bind(integration.provider);
-    integration.provider.createSession = async (...args) => ({
-      ...(await createSession(...args)),
-      search: async () => {
-        throw new IntegrationConnectionError(
-          'unavailable',
-          'session',
-          503,
-          'security_service_unavailable',
-        );
-      },
-    });
+    let refused = false;
+    integration.provider.createSession = async (...args) => {
+      const session = await createSession(...args);
+      return {
+        ...session,
+        search: async (...query: Parameters<typeof session.search>) => {
+          if (outage === 'search-once' && refused) return session.search(...query);
+          refused = true;
+          throw new IntegrationConnectionError(
+            'unavailable',
+            'session',
+            503,
+            outage === 'search' ? 'security_service_unavailable' : 'service_unavailable',
+          );
+        },
+      };
+    };
   }
   const checker = {
     id: 'scripted-checker',
@@ -552,7 +578,7 @@ export async function startNod(
     checker?: boolean;
     memory?: boolean;
     nodeEnv?: string;
-    appOutage?: 'session' | 'search';
+    appOutage?: 'session' | 'search' | 'search-once';
   } = {},
 ) {
   const base = new URL(process.env.TEST_DATABASE_URL!);

@@ -3125,6 +3125,7 @@ async function initializeApplication(
         };
         const turnAlreadyCommitted = async () =>
           turnStreamedReply(turn.turnId) || (await turnStartedSideEffect(turn.turnId));
+        const scheduledRunActed = () => turnStartedSideEffect(turn.turnId, false);
         const executeApp = async (
           input: Record<string, unknown>,
           binding: string | undefined,
@@ -3183,7 +3184,7 @@ async function initializeApplication(
             if (
               !refusal.coded ||
               hasWorkspaceFiles(input) ||
-              (await turnAlreadyCommitted()) ||
+              (await scheduledRunActed()) ||
               !(await confirmReadRetryIsReadOnly(input, options.signal, false))
             )
               throw unresolved;
@@ -3197,7 +3198,7 @@ async function initializeApplication(
               await withTurnLock(
                 { turnId: turn.turnId, signal: options.signal, fenceToken: scheduledFence },
                 async () => {
-                  if (await turnAlreadyCommitted()) throw unresolved;
+                  if (await scheduledRunActed()) throw unresolved;
                 },
               );
             };

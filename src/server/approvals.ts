@@ -304,7 +304,7 @@ export async function turnOrigin(turnId: string) {
   }
 }
 
-export async function turnStartedSideEffect(turnId: string) {
+export async function turnStartedSideEffect(turnId: string, replies = true) {
   return Boolean(
     (
       await pool.query<{ started: boolean }>(
@@ -312,10 +312,10 @@ export async function turnStartedSideEffect(turnId: string) {
            EXISTS (SELECT 1 FROM turns WHERE id=$1 AND owner_id=$2 AND outside_action_at IS NOT NULL)
            OR EXISTS (SELECT 1 FROM approvals WHERE owner_id=$2 AND (turn_id=$1 OR execution_turn_id=$1)
              AND status IN ('pending','confirmed','executing','uncertain','completed','declined','expired'))
-           OR EXISTS (SELECT 1 FROM tasks WHERE owner_id=$2 AND turn_id=$1)
-           OR EXISTS (SELECT 1 FROM messages WHERE owner_id=$2 AND turn_id=$1 AND role='assistant')
+           OR ($3 AND EXISTS (SELECT 1 FROM tasks WHERE owner_id=$2 AND turn_id=$1))
+           OR ($3 AND EXISTS (SELECT 1 FROM messages WHERE owner_id=$2 AND turn_id=$1 AND role='assistant'))
            AS started`,
-        [turnId, ownerId],
+        [turnId, ownerId, replies],
       )
     ).rows[0]?.started,
   );

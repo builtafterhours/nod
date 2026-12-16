@@ -53,6 +53,7 @@ test(
     const { turnOrigin } = await import('../src/server/approvals.ts');
     const { createPhoneOffer } = await import('../src/server/phone-offer.ts');
     const { createSleepNotice } = await import('../src/server/sleep-notice.ts');
+    const { scheduleStartSpreadMs } = await import('../src/server/schedules.ts');
     const ownerId = 'local-development';
     let clock = new Date('2035-10-26T12:00:00.000Z');
     type Data = { scheduleId: string; revision: number; scheduledFor: string };
@@ -1064,6 +1065,7 @@ test(
             ).statusCode,
             409,
           );
+          const offsets = new Set<number>();
           for (const [frequency, day, expected] of [
             ['daily', '1', '2035-10-27T09:30:00.000Z'],
             ['weekdays', '1', '2035-10-29T10:30:00.000Z'],
@@ -1079,7 +1081,9 @@ test(
             assert.equal(response.statusCode, 200, response.body);
             assert.equal(response.json<Schedule>().nextRun, expected);
             const job = await jobFor(schedule.id);
-            assert.equal(job.startAfter.toISOString(), expected);
+            const offset = job.startAfter.getTime() - Date.parse(expected);
+            assert.ok(offset >= 0 && offset < scheduleStartSpreadMs, String(offset));
+            offsets.add(offset);
             await deliver([job]);
             assert.equal((await runs(schedule.id))[0].scheduledFor, expected);
             if (frequency === 'monthly')
@@ -1089,6 +1093,7 @@ test(
               );
             await request('DELETE', `/api/schedules/${schedule.id}`);
           }
+          assert.ok(offsets.size > 1);
           const customCron = '15 8 1,15 * 1-5';
           const custom = await create({ cron: customCron });
           const draft = readSchedule(custom.cron!);
@@ -1099,10 +1104,10 @@ test(
           assert.equal(response.statusCode, 200, response.body);
           assert.equal(response.json<Schedule>().cron, customCron);
           assert.equal(response.json<Schedule>().timeZone, 'America/New_York');
-          assert.equal(
-            (await jobFor(custom.id)).startAfter.toISOString(),
-            response.json<Schedule>().nextRun,
-          );
+          const customOffset =
+            (await jobFor(custom.id)).startAfter.getTime() -
+            Date.parse(response.json<Schedule>().nextRun!);
+          assert.ok(customOffset >= 0 && customOffset < scheduleStartSpreadMs);
           await request('DELETE', `/api/schedules/${custom.id}`);
 
           for (const [date, timeZone, expected] of [

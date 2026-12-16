@@ -88,6 +88,45 @@ test(
 );
 
 test(
+  'a timed run that opened its task card retries a briefly refused tool search and succeeds',
+  { skip: !process.env.TEST_DATABASE_URL, timeout: 75_000 },
+  async () => {
+    const nod = await startNod({ appOutage: 'search-once', nodeEnv: 'development' });
+    try {
+      const { id } = await nod.api<{ id: string }>('POST', '/api/schedules', {
+        title: 'Synthetic Gmail',
+        prompt: 'Check fixture Gmail. Open a task card first.',
+        kind: 'once',
+        runAt: new Date(Date.now() + 1_000).toISOString(),
+        timeZone: 'UTC',
+      });
+      const history = () =>
+        nod.api<{ runs: ScheduleRun[] }>('GET', `/api/schedule-runs?scheduleId=${id}`);
+      await nod.until(async () =>
+        (await history()).runs.some(
+          ({ status, messageText }) =>
+            status === 'succeeded' || (status === 'failed' && messageText),
+        ),
+      );
+      const [run] = (await history()).runs;
+      assert.equal(run!.error, null);
+      assert.equal(run!.status, 'succeeded');
+      assert.equal(run!.messageText, 'Checked fixture Gmail.');
+      assert.deepEqual(
+        await nod.query<{ tasks: number }>(
+          'SELECT count(*)::int AS tasks FROM tasks WHERE turn_id=$1',
+          [run!.turnId],
+        ),
+        [{ tasks: 1 }],
+      );
+      assert.deepEqual(await nod.violations(), []);
+    } finally {
+      await nod.close();
+    }
+  },
+);
+
+test(
   'end to end, every request keeps its own work through bursts, steering, stops and a crash',
   { skip: !process.env.TEST_DATABASE_URL, timeout: 240_000 },
   async (t) => {

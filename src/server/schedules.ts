@@ -44,6 +44,7 @@ import {
 const queue = 'scheduled-task';
 const skippedCountLimit = 100;
 const settleAfterWakeMs = 90_000;
+export const scheduleStartSpreadMs = 90_000;
 const runTurn = `JOIN LATERAL (
   SELECT u.* FROM turns u WHERE u.owner_id=r.owner_id AND (u.id=r.turn_id OR u.session_id=r.turn_id)
     AND (u.id=r.turn_id OR NOT (u.status='succeeded' AND u.started_at IS NULL
@@ -405,11 +406,18 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     return `\nThis run was due at ${format.format(due)} and started at ${format.format(started)}.${gap}`;
   }
 
+  function spreadStart(schedule: ScheduleRow, due: Date) {
+    if (schedule.kind !== 'recurring') return due;
+    const offset =
+      createHash('sha256').update(schedule.id).digest().readUInt32BE(0) % scheduleStartSpreadMs;
+    return new Date(due.getTime() + offset);
+  }
+
   async function enqueue(
     client: PoolClient,
     schedule: ScheduleRow,
     due: Date | null,
-    startAfter = due,
+    startAfter?: Date,
   ) {
     let jobId: string | null = null;
     if (due) {
@@ -421,7 +429,7 @@ export function createSchedules(dependencies: ScheduleDependencies) {
           scheduledFor: due.toISOString(),
         },
         {
-          startAfter: startAfter ?? due,
+          startAfter: startAfter ?? spreadStart(schedule, due),
           retryLimit: 5,
           retryDelay: 15,
           retryBackoff: true,

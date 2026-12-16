@@ -2714,6 +2714,44 @@ export const approvalCases = inParts(
               assert.deepEqual(await approvalsFor(turn), []);
             });
 
+            await t.test(
+              'a task card and progress message in the run do not block the retry',
+              async () => {
+                appRefusal = { status: 503, code: 'service_unavailable' };
+                const before = executedApps.length;
+                const prompt = `Synthetic retry after progress ${randomUUID()}`;
+                plans.set(prompt, {
+                  tool: 'apps',
+                  action: 'GMAIL_GET_DRAFT',
+                  args: { draft_id: 'synthetic-draft' },
+                });
+                const turn = await enqueueTurn(prompt, {
+                  source: 'task',
+                  parentTurnId: parent,
+                  background: true,
+                });
+                const threadId = (
+                  await pool.query('SELECT thread_id FROM turns WHERE id=$1', [turn])
+                ).rows[0].thread_id;
+                await pool.query(
+                  `INSERT INTO tasks(id,owner_id,turn_id,title,done_when,now_text,state)
+                   VALUES($1,$2,$3,'Synthetic scheduled task','Done.','Working.','open')`,
+                  [randomUUID(), ownerId, turn],
+                );
+                await pool.query(
+                  `INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text)
+                   VALUES($1,$2,$3,$4,'assistant','Checking the synthetic inbox.')`,
+                  [randomUUID(), ownerId, threadId, turn],
+                );
+                for (let attempt = 0; attempt < 300 && executedApps.length === before; attempt++)
+                  await delay(10);
+                assert.equal(executedApps.length, before + 1);
+                appRefusal = undefined;
+                await waitFor(turn, 'succeeded');
+                assert.equal(executedApps.length, before + 2);
+              },
+            );
+
             await t.test('a 503 without a connection-service code is not retried', async () => {
               appRefusal = { status: 503 };
               const before = executedApps.length;
